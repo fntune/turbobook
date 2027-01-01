@@ -1,6 +1,6 @@
 //! Google Colab runtime lifecycle, hybrid credential discovery, and file transfer bridge.
 //!
-//! The embedded Python helper (`colab_worker.py`) handles HTTPS, OAuth, and Jupyter proxy I/O.
+//! The embedded Python helper (`colab_http.py` + `colab_api.py`) handles HTTPS, OAuth, and Drive/file I/O.
 //! It can use the installed Google Colab CLI for personal Colab sessions.
 
 use crate::{
@@ -27,7 +27,11 @@ const COLAB_DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(120);
 const COLAB_TRANSFER_API_TIMEOUT: Duration = Duration::from_secs(155);
 const COLAB_OAUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
-pub const COLAB_SCRIPT: &str = include_str!("../runtime/turbobook_runtime/colab_worker.py");
+pub const COLAB_API_SCRIPT: &str = concat!(
+    include_str!("../runtime/turbobook_runtime/colab_http.py"),
+    "\n",
+    include_str!("../runtime/turbobook_runtime/colab_api.py"),
+);
 
 pub const GCLOUD_AUTH_COMMAND: &str = "gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/drive";
 
@@ -601,7 +605,7 @@ fn run_colab_bridge_with_deadline(
     }
     let deadline_ms = deadline_epoch_ms(deadline);
     let mut child = Command::new(py)
-        .args(["-I", "-u", "-c", COLAB_SCRIPT, "--api"])
+        .args(["-I", "-u", "-c", COLAB_API_SCRIPT, "--api"])
         .env("TB_DEADLINE_EPOCH_MS", deadline_ms.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1294,10 +1298,25 @@ mod tests {
     fn embedded_colab_script_fits_within_linux_argv_limit() {
         // Linux enforces MAX_ARG_STRLEN (128 KiB) on each argv element passed to `python -c`.
         assert!(
-            COLAB_SCRIPT.len() < 120 * 1024,
-            "embedded colab_worker.py is {} bytes; must stay below 120 KiB safety budget",
-            COLAB_SCRIPT.len()
+            COLAB_API_SCRIPT.len() < 120 * 1024,
+            "embedded COLAB_API_SCRIPT is {} bytes; must stay below 120 KiB safety budget",
+            COLAB_API_SCRIPT.len()
         );
+    }
+
+    #[test]
+    fn embedded_colab_api_script_runs_outside_checkout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let python = crate::python::resolve_python(None, dir.path())?;
+        let data = run_colab_bridge_with_timeout(
+            &python,
+            "auth_status",
+            br#"{"action":"auth_status","params":{"token":"test-token"}}"#,
+            Duration::from_secs(10),
+        )?;
+        assert_eq!(data.get("authenticated"), Some(&json!(true)), "{data}");
+        assert_eq!(data.get("source"), Some(&json!("explicit")), "{data}");
+        Ok(())
     }
 
     #[test]

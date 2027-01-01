@@ -22,9 +22,20 @@ use std::{
 };
 
 const SCRIPT: &str = concat!(
+    include_str!("../runtime/turbobook_runtime/deadlines.py"),
+    "\n",
     include_str!("../runtime/turbobook_runtime/tables.py"),
     "\n",
+    include_str!("../runtime/turbobook_runtime/sql_core.py"),
+    "\n",
     include_str!("../runtime/turbobook_runtime/worker.py"),
+);
+const COLAB_BRIDGE_SCRIPT: &str = concat!(
+    include_str!("../runtime/turbobook_runtime/deadlines.py"),
+    "\n",
+    include_str!("../runtime/turbobook_runtime/colab_http.py"),
+    "\n",
+    include_str!("../runtime/turbobook_runtime/colab_bridge.py"),
 );
 const SNAPSHOT_CODEC: &str = concat!(
     include_str!("../runtime/turbobook_runtime/exploration_state.py"),
@@ -36,7 +47,14 @@ const COLAB_FORMATTERS: &str = concat!(
     "\nregister_table_formatter(shell)\n",
     include_str!("../runtime/turbobook_runtime/charts.py"),
 );
+const COLAB_SQL_CORE: &str = concat!(
+    include_str!("../runtime/turbobook_runtime/sql_core.py"),
+    "\n",
+    include_str!("../runtime/turbobook_runtime/colab_sql.py"),
+);
 const EXPLORE: &str = concat!(
+    include_str!("../runtime/turbobook_runtime/deadlines.py"),
+    "\n",
     include_str!("../runtime/turbobook_runtime/exploration.py"),
     "\n",
     include_str!("../runtime/turbobook_runtime/charts.py"),
@@ -665,9 +683,9 @@ impl Worker {
             installed.as_deref().unwrap_or(python),
             cwd,
             WorkerLaunch {
-                script: crate::colab::COLAB_SCRIPT,
+                script: COLAB_BRIDGE_SCRIPT,
                 python_flags: &["-I"],
-                arguments: &[SNAPSHOT_CODEC, COLAB_FORMATTERS],
+                arguments: &[SNAPSHOT_CODEC, COLAB_FORMATTERS, COLAB_SQL_CORE],
                 initial_frame: Some(connect),
                 deadline: effective_deadline,
             },
@@ -1379,11 +1397,21 @@ mod tests {
     #[test]
     fn embedded_worker_script_fits_within_linux_argv_limit() {
         // Linux enforces MAX_ARG_STRLEN (128 KiB) on each argv element passed to `python -c`.
-        assert!(
-            SCRIPT.len() < 120 * 1024,
-            "embedded worker.py is {} bytes; must stay below 120 KiB safety budget",
-            SCRIPT.len()
-        );
+        for (name, script) in [
+            ("SCRIPT", SCRIPT),
+            ("COLAB_API_SCRIPT", crate::colab::COLAB_API_SCRIPT),
+            ("COLAB_BRIDGE_SCRIPT", COLAB_BRIDGE_SCRIPT),
+            ("SNAPSHOT_CODEC", SNAPSHOT_CODEC),
+            ("COLAB_FORMATTERS", COLAB_FORMATTERS),
+            ("COLAB_SQL_CORE", COLAB_SQL_CORE),
+            ("EXPLORE", EXPLORE),
+        ] {
+            assert!(
+                script.len() < 120 * 1024,
+                "embedded {name} is {} bytes; must stay below 120 KiB safety budget",
+                script.len()
+            );
+        }
     }
 
     #[test]
@@ -1407,6 +1435,52 @@ mod tests {
             receiver.recv_timeout(Duration::from_secs(5))?,
             WorkerEvent::Finished { run, outcome: Outcome::Succeeded, .. } if run == "result"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_colab_bridge_script_starts_outside_checkout() -> Result<()> {
+        let cwd = tempfile::tempdir()?;
+        let python = crate::python::resolve_python(None, cwd.path())?;
+        let (mut parent, child_sock) = UnixStream::pair()?;
+        let child_fd = child_sock.as_raw_fd();
+        parent.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut command = Command::new(&python);
+        command
+            .args([
+                "-I",
+                "-u",
+                "-c",
+                COLAB_BRIDGE_SCRIPT,
+                &child_fd.to_string(),
+                SNAPSHOT_CODEC,
+                COLAB_FORMATTERS,
+                COLAB_SQL_CORE,
+            ])
+            .current_dir(cwd.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(child_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
+        drop(child_sock);
+        parent.write_all(b"{\"command\":\"unexpected\"}\n")?;
+        parent.flush()?;
+        let mut line = String::new();
+        BufReader::new(&parent).read_line(&mut line)?;
+        let frame: Value = serde_json::from_str(&line)?;
+        assert_eq!(
+            frame.get("event").and_then(Value::as_str),
+            Some("startup_error")
+        );
+        let _ = child.wait()?;
         Ok(())
     }
 

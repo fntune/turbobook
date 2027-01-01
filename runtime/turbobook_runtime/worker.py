@@ -1,19 +1,20 @@
 """Embedded interpreter for the Rust session host.
 
-The session host embeds tables.py before this script.
+The session host embeds deadlines.py, tables.py, and sql_core.py before this script.
 """
 
-import ast, base64, builtins, codecs, contextlib, datetime, functools, getpass, inspect, io, json, keyword, math, os, queue, re, reprlib, resource, shlex, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time, traceback, types, weakref
+import ast, base64, builtins, codecs, contextlib, functools, getpass, importlib, inspect, io, json, keyword, math, os, queue, re, reprlib, resource, shlex, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time, traceback, types, weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from enum import IntEnum
 from typing import Any, NoReturn
 
-if "_capture_table" not in globals():
-    if __name__ == "__main__":
-        from tables import MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TABLE_MIME, _capture_table, _clip, _encode, _pandas_table, _polars_table
-    else:
-        from runtime.turbobook_runtime.tables import MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TABLE_MIME, _capture_table, _clip, _encode, _pandas_table, _polars_table
+if "_inspection_deadline" not in globals() or "_capture_table" not in globals() or "_split_sqlite_statements" not in globals():
+    _mod_prefix = f"{__package__}." if __package__ else ("" if __name__ == "__main__" else "runtime.turbobook_runtime.")
+    for _mod_name, _check in (("deadlines", "_inspection_deadline"), ("tables", "_capture_table"), ("sql_core", "_split_sqlite_statements")):
+        if _check not in globals():
+            _m = importlib.import_module(f"{_mod_prefix}{_mod_name}")
+            globals().update({k: getattr(_m, k) for k in dir(_m) if not (k.startswith("__") and k.endswith("__"))})
+    del _mod_prefix, _mod_name, _check, _m
 
 MAX_FRAME = 8 * 1024 * 1024
 MAX_STREAM_BYTES = 1024 * 1024
@@ -27,19 +28,6 @@ MAX_SVG_BYTES = 2 * 1024 * 1024
 MAX_RICH_TEXT_BYTES = 256 * 1024
 MAX_JSON_BYTES = 512 * 1024
 MAX_VARS, MAX_COMPLETIONS, MAX_WIDGETS, MAX_STDIN_PROMPT_BYTES = 200, 100, 256, 4096
-_INSP_TTL = {"inspect_vars": 8.0, "complete": 8.0, "introspect_schema": 10.0}
-def _fin(v: Any) -> float | None:
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
-        try:
-            if math.isfinite(f := float(v)): return f
-        except OverflowError: pass
-    return None
-def _insp_dl(m: dict[str, Any], d: float, t0: float | None = None) -> float:
-    t, o, n = _fin(m.get("timeout_ms")), _fin(m.get("deadline_offset_ms")), time.monotonic()
-    dl = n + (min(d, max(0.0, t / 1e3)) if t is not None else d)
-    return min(dl, n if o <= 0 else t0 + o / 1e3) if t0 is not None and o is not None else dl
-def _insp_exp(c: str, r: str) -> dict[str, Any]:
-    return {"event": "variables", "request_id": r, "variables": []} if c == "inspect_vars" else ({"event": "completions", "request_id": r, "items": []} if c == "complete" else {"event": "schema", "request_id": r, "tables": [], "error": "Kernel inspection timed out."})
 WIDGET_MIME = "application/vnd.turbobook.widget+json"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -374,7 +362,10 @@ class _TextStream(io.TextIOBase):
 
 def _is_worker_frame(tb: types.TracebackType) -> bool:
     frame = tb.tb_frame
-    return frame.f_code.co_filename == _WORKER_FILE and frame.f_globals is _WORKER_GLOBALS
+    fname, fglob = frame.f_code.co_filename, frame.f_globals
+    return (fname == _WORKER_FILE and fglob is _WORKER_GLOBALS) or (
+        fname == _SQL_CORE_FILE and fglob is _SQL_CORE_GLOBALS
+    )
 
 
 def _is_asyncio_frame(tb: types.TracebackType) -> bool:
@@ -467,6 +458,8 @@ def _error(error: BaseException) -> dict[str, Any]:
 
 _WORKER_FILE = _error.__code__.co_filename
 _WORKER_GLOBALS = globals()
+_SQL_CORE_FILE = _split_sqlite_statements.__code__.co_filename
+_SQL_CORE_GLOBALS = _split_sqlite_statements.__globals__
 
 
 # Lazy Matplotlib Pyplot Hook
@@ -531,151 +524,92 @@ _SHELL_ASSIGN_RE = re.compile(r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*!(
 _MAGIC_HELPER = "__turbobook_magic__"
 
 
-def _advance_line_state(
-    line: str,
-    triple_quote: str | None,
-    bracket_depth: int,
-) -> tuple[str | None, int, bool]:
-    """Track Python triple-quoted strings, brackets, and trailing backslash continuation."""
-    i = 0
-    n = len(line)
-    in_single_quote: str | None = None
-    in_comment = False
-
+def _advance_line_state(line: str, triple_quote: str | None, bracket_depth: int) -> tuple[str | None, int, bool]:
+    i, n, in_single_quote, in_comment = 0, len(line), None, False
     while i < n:
         ch = line[i]
         if triple_quote is not None:
             if ch == "\\" and i + 1 < n:
                 i += 2
-                continue
-            if line[i : i + 3] == triple_quote:
-                triple_quote = None
-                i += 3
-                continue
-            i += 1
+            elif line[i : i + 3] == triple_quote:
+                triple_quote, i = None, i + 3
+            else:
+                i += 1
             continue
-
         if in_single_quote is not None:
             if ch == "\\" and i + 1 < n:
                 i += 2
-                continue
-            if ch == in_single_quote:
-                in_single_quote = None
-            i += 1
+            else:
+                if ch == in_single_quote:
+                    in_single_quote = None
+                i += 1
             continue
-
         if ch == "#":
             in_comment = True
             break
         if ch in ("'", '"'):
             if line[i : i + 3] == ch * 3:
-                triple_quote = ch * 3
-                i += 3
+                triple_quote, i = ch * 3, i + 3
             else:
-                in_single_quote = ch
-                i += 1
+                in_single_quote, i = ch, i + 1
             continue
         if ch in "([{":
             bracket_depth += 1
         elif ch in ")]}":
             bracket_depth = max(0, bracket_depth - 1)
         i += 1
-
     stripped = line.rstrip(" \t\r\n")
-    continued = (
-        triple_quote is None
-        and not in_comment
-        and stripped.endswith("\\")
-        and (len(stripped) - len(stripped.rstrip("\\"))) % 2 == 1
-    )
+    continued = triple_quote is None and not in_comment and stripped.endswith("\\") and (len(stripped) - len(stripped.rstrip("\\"))) % 2 == 1
     return triple_quote, bracket_depth, continued
 
 
 def _preprocess_source(source: str) -> tuple[str | None, str, str]:
-    """Preprocess cell magics, line magics, and shell escapes.
-
-    Returns (cell_magic_name, cell_magic_arg, body_or_python_source).
-    When cell_magic_name is None, the 3rd element is valid Python source preserving line numbers.
-    """
     lines = source.splitlines(keepends=True)
     if not lines:
         return None, "", source
-
-    # Check for cell magic (%%time / %%timeit / etc.) on the first non-blank line.
-    first_non_blank = next((idx for idx, ln in enumerate(lines) if ln.strip()), None)
-    if first_non_blank is not None:
-        first_line = lines[first_non_blank].rstrip("\r\n")
-        match = _CELL_MAGIC_RE.match(first_line)
-        if match:
-            magic_name = match.group(1)
-            magic_arg = (match.group(2) or "").strip()
-            body = "".join(lines[first_non_blank + 1 :])
-            return magic_name, magic_arg, body
+    first = next((idx for idx, ln in enumerate(lines) if ln.strip()), None)
+    if first is not None and (match := _CELL_MAGIC_RE.match(lines[first].rstrip("\r\n"))):
+        return match.group(1), (match.group(2) or "").strip(), "".join(lines[first + 1 :])
 
     out_lines: list[str] = []
     triple_quote: str | None = None
-    bracket_depth = 0
-    continued = False
-    i = 0
-    total = len(lines)
-
+    bracket_depth, continued, i, total = 0, False, 0, len(lines)
     while i < total:
         raw_line = lines[i]
-        line_ending = "\n" if raw_line.endswith("\n") else ""
-        stripped_nl = raw_line.rstrip("\r\n")
-
+        nl, stripped = ("\n" if raw_line.endswith("\n") else ""), raw_line.rstrip("\r\n")
         if triple_quote is None and bracket_depth == 0 and not continued:
-            shell_match = _SHELL_LINE_RE.match(stripped_nl)
-            if shell_match:
-                indent = shell_match.group(1)
-                cmd_parts = [shell_match.group(2)]
-                extra_lines = 0
-                while cmd_parts[-1].endswith("\\") and i + 1 < total:
-                    cmd_parts[-1] = cmd_parts[-1][:-1]
-                    i += 1
-                    extra_lines += 1
-                    cmd_parts.append(lines[i].rstrip("\r\n"))
-                cmd = "".join(cmd_parts).strip()
-                out_lines.append(f"{indent}{_MAGIC_HELPER}.shell({cmd!r}){line_ending}")
-                out_lines.extend("\n" for _ in range(extra_lines))
+            if m := _SHELL_LINE_RE.match(stripped):
+                indent, parts, extra = m.group(1), [m.group(2)], 0
+                while parts[-1].endswith("\\") and i + 1 < total:
+                    parts[-1], i, extra = parts[-1][:-1], i + 1, extra + 1
+                    parts.append(lines[i].rstrip("\r\n"))
+                out_lines.append(f"{indent}{_MAGIC_HELPER}.shell({''.join(parts).strip()!r}){nl}")
+                out_lines.extend("\n" for _ in range(extra))
                 i += 1
                 continue
-
-            assign_match = _SHELL_ASSIGN_RE.match(stripped_nl)
-            if assign_match:
-                indent, var_name, cmd_text = assign_match.groups()
-                out_lines.append(f"{indent}{var_name} = {_MAGIC_HELPER}.shell({cmd_text.strip()!r}, True){line_ending}")
+            if m := _SHELL_ASSIGN_RE.match(stripped):
+                indent, var, cmd = m.groups()
+                out_lines.append(f"{indent}{var} = {_MAGIC_HELPER}.shell({cmd.strip()!r}, True){nl}")
                 i += 1
                 continue
-
-            magic_assign_match = _MAGIC_ASSIGN_RE.match(stripped_nl)
-            if magic_assign_match:
-                indent, var_name, magic_name, magic_arg = magic_assign_match.groups()
-                out_lines.append(f"{indent}{var_name} = {_MAGIC_HELPER}.line({magic_name!r}, {(magic_arg or '').strip()!r}){line_ending}")
+            if m := _MAGIC_ASSIGN_RE.match(stripped):
+                indent, var, name, arg = m.groups()
+                out_lines.append(f"{indent}{var} = {_MAGIC_HELPER}.line({name!r}, {(arg or '').strip()!r}){nl}")
                 i += 1
                 continue
-
-            magic_match = _LINE_MAGIC_RE.match(stripped_nl)
-            if magic_match:
-                indent, magic_name, magic_arg = magic_match.groups()
-                out_lines.append(f"{indent}{_MAGIC_HELPER}.line({magic_name!r}, {(magic_arg or '').strip()!r}){line_ending}")
+            if m := _LINE_MAGIC_RE.match(stripped):
+                indent, name, arg = m.groups()
+                out_lines.append(f"{indent}{_MAGIC_HELPER}.line({name!r}, {(arg or '').strip()!r}){nl}")
                 i += 1
                 continue
-
         out_lines.append(raw_line)
-        triple_quote, bracket_depth, continued = _advance_line_state(
-            stripped_nl, triple_quote, bracket_depth
-        )
+        triple_quote, bracket_depth, continued = _advance_line_state(stripped, triple_quote, bracket_depth)
         i += 1
-
     return None, "", "".join(out_lines)
 
 
 def _interpolate_shell(cmd: str, namespace: dict[str, Any]) -> str:
-    """Interpolate {var} / {expr} from namespace in shell commands; preserve {{}} and non-Python braces."""
-    out: list[str] = []
-    i = 0
-    n = len(cmd)
+    out, i, n = [], 0, len(cmd)
     while i < n:
         ch = cmd[i]
         if ch == "{":
@@ -683,22 +617,14 @@ def _interpolate_shell(cmd: str, namespace: dict[str, Any]) -> str:
                 out.append("{")
                 i += 2
                 continue
-            depth = 1
-            j = i + 1
+            depth, j = 1, i + 1
             while j < n and depth > 0:
-                if cmd[j] == "{":
-                    depth += 1
-                elif cmd[j] == "}":
-                    depth -= 1
+                depth += 1 if cmd[j] == "{" else (-1 if cmd[j] == "}" else 0)
                 j += 1
             if depth == 0:
-                expr = cmd[i + 1 : j - 1].strip()
-                if expr:
+                if expr := cmd[i + 1 : j - 1].strip():
                     try:
-                        if expr in namespace:
-                            val = namespace[expr]
-                        else:
-                            val = eval(expr, namespace)
+                        val = namespace[expr] if expr in namespace else eval(expr, namespace)
                     except Exception:
                         out.append(cmd[i:j])
                     else:
@@ -721,13 +647,10 @@ def _format_duration(seconds: float) -> str:
         return f"{seconds * 1e9:.1f} ns"
     if seconds < 1e-3:
         return f"{seconds * 1e6:.2f} µs"
-    if seconds < 1.0:
-        return f"{seconds * 1e3:.2f} ms"
-    return f"{seconds:.3f} s"
+    return f"{seconds * 1e3:.2f} ms" if seconds < 1.0 else f"{seconds:.3f} s"
 
 
 def _parse_timeit_args(arg: str) -> tuple[int, int, bool, bool, str]:
-    """Parse optional -n N, -r R, -q, -o flags from a %timeit / %%timeit argument line."""
     number, repeat, quiet, return_result, rest = 0, 5, False, False, arg.lstrip()
     while rest.startswith("-"):
         if m := re.match(r"^-([nr])\s*(\d+)(?:\s+(.*)|$)", rest):
@@ -737,10 +660,7 @@ def _parse_timeit_args(arg: str) -> tuple[int, int, bool, bool, str]:
                 repeat = max(1, int(m.group(2)))
             rest = (m.group(3) or "").lstrip()
         elif m := re.match(r"^-([qo])(?:\s+(.*)|$)", rest):
-            if m.group(1) == "q":
-                quiet = True
-            else:
-                return_result = True
+            quiet, return_result = (True, return_result) if m.group(1) == "q" else (quiet, True)
             rest = (m.group(2) or "").lstrip()
         else:
             break
@@ -768,46 +688,25 @@ def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
 
 
 class _MagicRunner:
-    """Executes line/cell magics and shell escapes on behalf of _Worker."""
-
     def __init__(self, worker: "_Worker") -> None:
-        self._worker = worker
-        self._oldpwd: str | None = None
+        self._worker, self._oldpwd = worker, None
 
-    def _run_subprocess(
-        self,
-        args: str | Sequence[str],
-        *,
-        shell: bool,
-        capture_output: bool = False,
-        env: dict[str, str] | None = None,
-    ) -> list[str] | None:
+    def _run_subprocess(self, args: str | Sequence[str], *, shell: bool, capture_output: bool = False, env: dict[str, str] | None = None) -> list[str] | None:
         capture = self._worker.capture
         self._worker._interrupt(0, None)
-        proc = subprocess.Popen(
-            args,
-            shell=shell,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
-        )
-        captured_chunks: list[str] = []
-        captured_bytes = 0
+        proc = subprocess.Popen(args, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+        captured_chunks, captured_bytes = [], 0
 
         def _pump(pipe: Any, stream_name: str, collect: bool) -> None:
             nonlocal captured_bytes
-            fd = pipe.fileno()
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            fd, decoder = pipe.fileno(), codecs.getincrementaldecoder("utf-8")(errors="replace")
 
             def _emit(text: str) -> None:
                 nonlocal captured_bytes
                 if not text:
                     return
                 if collect:
-                    rem = MAX_STREAM_BYTES - captured_bytes
-                    if rem > 0:
+                    if (rem := MAX_STREAM_BYTES - captured_bytes) > 0:
                         enc = text.encode("utf-8")
                         if len(enc) <= rem:
                             captured_chunks.append(text)
@@ -829,20 +728,15 @@ class _MagicRunner:
                     pipe.close()
 
         assert proc.stdout is not None and proc.stderr is not None
-        t_out = threading.Thread(
-            target=_pump, args=(proc.stdout, "stdout", capture_output), daemon=True
-        )
+        t_out = threading.Thread(target=_pump, args=(proc.stdout, "stdout", capture_output), daemon=True)
         t_err = threading.Thread(target=_pump, args=(proc.stderr, "stderr", False), daemon=True)
         t_out.start()
         t_err.start()
-
         try:
             while proc.poll() is None:
                 self._worker._interrupt(0, None)
-                try:
+                with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=0.05)
-                except subprocess.TimeoutExpired:
-                    pass
         except BaseException:
             _terminate_process_group(proc)
             raise
@@ -851,10 +745,7 @@ class _MagicRunner:
                 _terminate_process_group(proc)
             t_out.join(timeout=2.0)
             t_err.join(timeout=2.0)
-
-        if capture_output:
-            return "".join(captured_chunks).splitlines()
-        return None
+        return "".join(captured_chunks).splitlines() if capture_output else None
 
     def _write_stdout(self, text: str, capture: _Capture | None) -> None:
         if capture is not None:
@@ -863,24 +754,17 @@ class _MagicRunner:
             sys.stdout.write(text)
 
     def _split_magic_args(self, arg: str) -> list[str]:
-        expanded = _interpolate_shell(arg, self._worker.namespace)
-        return shlex.split(expanded) if expanded else []
+        return shlex.split(exp) if (exp := _interpolate_shell(arg, self._worker.namespace)) else []
 
     def shell(self, cmd: str, capture_output: bool = False) -> list[str] | None:
-        expanded = _interpolate_shell(cmd, self._worker.namespace)
-        return self._run_subprocess(expanded, shell=True, capture_output=capture_output)
+        return self._run_subprocess(_interpolate_shell(cmd, self._worker.namespace), shell=True, capture_output=capture_output)
 
     def _time_source(self, source: str, capture: _Capture | None) -> Any:
         t_cpu0, t_wall0 = os.times(), time.perf_counter()
         value = self._worker._exec_python(source, capture, display_final=False)
         t_wall1, t_cpu1 = time.perf_counter(), os.times()
-        user_dt, sys_dt = max(0.0, t_cpu1.user - t_cpu0.user), max(0.0, t_cpu1.system - t_cpu0.system)
-        self._write_stdout(
-            f"CPU times: user {_format_duration(user_dt)}, sys: {_format_duration(sys_dt)}, "
-            f"total: {_format_duration(user_dt + sys_dt)}\n"
-            f"Wall time: {_format_duration(max(0.0, t_wall1 - t_wall0))}\n",
-            capture,
-        )
+        u_dt, s_dt = max(0.0, t_cpu1.user - t_cpu0.user), max(0.0, t_cpu1.system - t_cpu0.system)
+        self._write_stdout(f"CPU times: user {_format_duration(u_dt)}, sys: {_format_duration(s_dt)}, total: {_format_duration(u_dt + s_dt)}\nWall time: {_format_duration(max(0.0, t_wall1 - t_wall0))}\n", capture)
         return value
 
     def _timeit_source(self, arg: str, body: str | None, capture: _Capture | None) -> Any:
@@ -888,11 +772,9 @@ class _MagicRunner:
         setup_src, stmt_src = ("", rest) if body is None else (rest, body)
         if not stmt_src.strip():
             raise ValueError("%timeit requires a statement to time")
-
         ns = dict(self._worker.namespace)
         if setup_src.strip():
             exec(compile(setup_src, "<timeit-setup>", "exec", dont_inherit=True), ns)
-
         stmt_code = compile(stmt_src, "<timeit>", "exec", dont_inherit=True)
 
         def _run_n(loops: int) -> float:
@@ -906,35 +788,22 @@ class _MagicRunner:
                 self._worker._interrupt(0, None)
                 if _run_n(number) >= 0.02:
                     break
-
         timings = []
         for _ in range(repeat):
             self._worker._interrupt(0, None)
             timings.append(_run_n(number) / number)
-
-        mean = statistics.fmean(timings)
-        stdev = statistics.stdev(timings) if len(timings) > 1 else 0.0
-        loops_word = "loop" if number == 1 else "loops"
+        mean, stdev = statistics.fmean(timings), (statistics.stdev(timings) if len(timings) > 1 else 0.0)
         if not quiet:
-            self._write_stdout(
-                f"{_format_duration(mean)} ± {_format_duration(stdev)} per loop "
-                f"(mean ± std. dev. of {repeat} runs, {number:,} {loops_word} each)\n",
-                capture,
-            )
-        if return_result:
-            return {"mean_seconds": mean, "stdev_seconds": stdev, "loops": number, "repeat": repeat, "timings": timings}
-        return None
+            self._write_stdout(f"{_format_duration(mean)} ± {_format_duration(stdev)} per loop (mean ± std. dev. of {repeat} runs, {number:,} {'loop' if number == 1 else 'loops'} each)\n", capture)
+        return {"mean_seconds": mean, "stdev_seconds": stdev, "loops": number, "repeat": repeat, "timings": timings} if return_result else None
 
     def cell(self, name: str, arg: str, body: str, capture: _Capture) -> Any:
         if name == "time":
-            value = self._time_source(body, capture)
-            if value is not None:
-                if not (isinstance(value, _Widget) and capture.widget_displayed(value)):
-                    capture.display(value)
+            if (value := self._time_source(body, capture)) is not None and not (isinstance(value, _Widget) and capture.widget_displayed(value)):
+                capture.display(value)
             return None
         if name == "timeit":
-            value = self._timeit_source(arg, body, capture)
-            if value is not None:
+            if (value := self._timeit_source(arg, body, capture)) is not None:
                 capture.display(value)
             return None
         raise ValueError(f"Unknown cell magic: %%{name}")
@@ -945,13 +814,10 @@ class _MagicRunner:
             if not arg:
                 raise ValueError("%time requires a statement")
             return self._time_source(arg, capture)
-
         if name == "timeit":
             return self._timeit_source(arg, None, capture)
-
         if name == "pwd":
             return os.getcwd()
-
         if name == "cd":
             target = arg.strip()
             if not target:
@@ -969,14 +835,11 @@ class _MagicRunner:
                 dest = os.path.expanduser(os.path.expandvars(dest))
             prev = os.getcwd()
             os.chdir(dest)
-            self._oldpwd = prev
-            os.environ["OLDPWD"] = prev
-            new_cwd = os.getcwd()
-            os.environ["PWD"] = new_cwd
+            self._oldpwd = os.environ["OLDPWD"] = prev
+            new_cwd = os.environ["PWD"] = os.getcwd()
             if capture is not None:
                 capture.stream("stdout", new_cwd + "\n")
             return None
-
         if name == "env":
             if not arg:
                 return dict(os.environ)
@@ -988,50 +851,39 @@ class _MagicRunner:
                     capture.stream("stdout", f"env: {key}={parts[1]}\n")
                 return None
             return os.environ[key]
-
         if name == "whos":
             items = _inspect_variables(self._worker.namespace)
             if not items:
                 text = "Interactive namespace is empty.\n"
             else:
-                name_w = max(len("Variable"), max(len(v["name"]) for v in items))
-                type_w = max(len("Type"), max(len(v["type_name"]) for v in items))
-                header = f"{'Variable':<{name_w}}  {'Type':<{type_w}}  Data/Info"
-                sep = "-" * min(len(header) + 12, 72)
-                rows = [header, sep]
+                nw = max(len("Variable"), max(len(v["name"]) for v in items))
+                tw = max(len("Type"), max(len(v["type_name"]) for v in items))
+                hdr = f"{'Variable':<{nw}}  {'Type':<{tw}}  Data/Info"
+                rows = [hdr, "-" * min(len(hdr) + 12, 72)]
                 for v in items:
-                    info = v["preview"]
-                    if v["shape"]:
-                        info = f"{v['shape']}  {info}"
-                    rows.append(f"{v['name']:<{name_w}}  {v['type_name']:<{type_w}}  {info}")
+                    info = f"{v['shape']}  {v['preview']}" if v["shape"] else v["preview"]
+                    rows.append(f"{v['name']:<{nw}}  {v['type_name']:<{tw}}  {info}")
                 text = "\n".join(rows) + "\n"
             if capture is not None:
                 capture.stream("stdout", text)
             return None
-
         if name == "reset":
             self._worker._reset_namespace()
             return None
-
         if name == "pip":
             self._run_subprocess([sys.executable, "-m", "pip", *self._split_magic_args(arg)], shell=False)
             return None
-
         if name == "uv":
-            uv_bin = shutil.which("uv")
-            if uv_bin is None:
+            if (uv_bin := shutil.which("uv")) is None:
                 raise FileNotFoundError("uv executable not found on PATH")
-            parsed = self._split_magic_args(arg)
-            env = {**os.environ, "UV_PYTHON": sys.executable}
+            parsed, env = self._split_magic_args(arg), {**os.environ, "UV_PYTHON": sys.executable}
             if len(parsed) >= 2 and parsed[0] == "pip" and "--python" not in parsed and "-p" not in parsed:
                 parsed = [parsed[0], parsed[1], "--python", sys.executable, *parsed[2:]]
             self._run_subprocess([uv_bin, *parsed], shell=False, env=env)
             return None
-
         if name in ("matplotlib", "pylab"):
             os.environ["MPLBACKEND"] = "Agg"
             return None
-
         raise ValueError(f"Unknown line magic: %{name}")
 
 
@@ -1184,49 +1036,28 @@ def _classify_value(value: Any, *, on_instance: bool = False) -> tuple[str, str]
     return ("field" if on_instance else "variable"), type(value).__name__
 
 
-def _complete_code(
-    namespace: dict[str, Any], code: str, line: int, col: int
-) -> list[dict[str, Any]]:
+def _complete_code(namespace: dict[str, Any], code: str, line: int, col: int) -> list[dict[str, Any]]:
     lines = code.split("\n")
-    if line < 0 or line >= len(lines):
-        before = ""
-    else:
-        before = lines[line][: max(0, col)]
-
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    before = lines[line][: max(0, col)] if 0 <= line < len(lines) else ""
+    items, seen = [], set()
 
     def _add(label: str, kind: str, detail: str | None, insert_text: str | None = None) -> None:
-        if label in seen or len(items) >= MAX_COMPLETIONS:
-            return
-        seen.add(label)
-        items.append(
-            {
-                "label": label,
-                "kind": kind,
-                "detail": detail,
-                "insert_text": insert_text if insert_text is not None else label,
-                "source": "runtime",
-            }
-        )
+        if label not in seen and len(items) < MAX_COMPLETIONS:
+            seen.add(label)
+            items.append({"label": label, "kind": kind, "detail": detail, "insert_text": label if insert_text is None else insert_text, "source": "runtime"})
 
-    # 1. Subscript completions: DataFrame columns (df["col) and dict keys (d["key)
-    sub_match = _SUBSCRIPT_COMPLETE_RE.search(before)
-    if sub_match:
-        expr, _quote, prefix = sub_match.group(1), sub_match.group(2), sub_match.group(3)
-        found, obj = _resolve_expr(expr, namespace)
+    if m := _SUBSCRIPT_COMPLETE_RE.search(before):
+        found, obj = _resolve_expr(m.group(1), namespace)
         if not found:
             return []
-        cols = _var_columns(obj)
-        if cols:
+        prefix = m.group(3)
+        if cols := _var_columns(obj):
             for col_name, dtype in cols:
                 if col_name.startswith(prefix):
                     _add(col_name, "column", dtype)
             return items
         if isinstance(obj, Mapping):
-            count = 0
-            for key, val in obj.items():
-                count += 1
+            for count, (key, val) in enumerate(obj.items(), 1):
                 if count > 500:
                     break
                 if isinstance(key, str) and key.startswith(prefix):
@@ -1235,33 +1066,23 @@ def _complete_code(
             return items
         return []
 
-    # 2. Attribute chains: obj.<Tab>, np.lin<Tab>, df.<Tab>
-    attr_match = _ATTR_COMPLETE_RE.search(before)
-    if attr_match:
-        expr, prefix = attr_match.group(1), attr_match.group(2)
-        found, obj = _resolve_expr(expr, namespace)
+    if m := _ATTR_COMPLETE_RE.search(before):
+        found, obj = _resolve_expr(m.group(1), namespace)
         if not found:
             return []
-        show_private = prefix.startswith("_")
-
-        # Include DataFrame columns first for df.<Tab>
+        prefix, show_private = m.group(2), m.group(2).startswith("_")
         for col_name, dtype in _var_columns(obj):
-            if col_name.isidentifier() and col_name.startswith(prefix):
-                if show_private or not col_name.startswith("_"):
-                    _add(col_name, "column", f"column ({dtype})")
-
+            if col_name.isidentifier() and col_name.startswith(prefix) and (show_private or not col_name.startswith("_")):
+                _add(col_name, "column", f"column ({dtype})")
         try:
             names = sorted(set(dir(obj)))
         except Exception:
             names = []
-
         on_instance = not isinstance(obj, (type, types.ModuleType))
         for name in names:
             if len(items) >= MAX_COMPLETIONS:
                 break
-            if not show_private and name.startswith("_"):
-                continue
-            if not name.startswith(prefix):
+            if (not show_private and name.startswith("_")) or not name.startswith(prefix):
                 continue
             try:
                 static = inspect.getattr_static(obj, name)
@@ -1279,29 +1100,23 @@ def _complete_code(
             _add(name, kind, detail)
         return items
 
-    # 3. Global & builtin identifiers + Python keywords
     ident_match = _IDENT_COMPLETE_RE.search(before)
     prefix = ident_match.group(1) if ident_match else ""
     show_private = prefix.startswith("_")
-
     for scope in (namespace, vars(builtins)) if prefix else (namespace,):
         for name in sorted(scope.keys()):
             if len(items) >= MAX_COMPLETIONS:
                 break
-            if name == _MAGIC_HELPER or (not show_private and name.startswith("_")):
-                continue
-            if prefix and not name.startswith(prefix):
+            if name == _MAGIC_HELPER or (not show_private and name.startswith("_")) or (prefix and not name.startswith(prefix)):
                 continue
             kind, detail = _classify_value(scope[name], on_instance=False)
             _add(name, kind, detail)
-
     if prefix:
         for kw in sorted(keyword.kwlist):
             if len(items) >= MAX_COMPLETIONS:
                 break
             if kw.startswith(prefix):
                 _add(kw, "keyword", "keyword")
-
     return items
 
 
@@ -1352,264 +1167,7 @@ class _TurbobookAPI:
         self._worker._display(val)
 
 
-# SQL Cell Execution & Schema Introspection
-
-
-def _sql_tail_state(sql: str) -> int:
-    """Return 0 if only whitespace/complete comments, 1 if in unclosed --, 2 if SQL token, 3 if unclosed /*."""
-    i = 0
-    n = len(sql)
-    while i < n:
-        ch = sql[i]
-        if ch.isspace():
-            i += 1
-        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
-            nl = sql.find("\n", i + 2)
-            if nl < 0:
-                return 1
-            i = nl + 1
-        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
-            end = sql.find("*/", i + 2)
-            if end < 0:
-                return 3
-            i = end + 2
-        else:
-            return 2
-    return 0
-
-
-class _TrigState(IntEnum):
-    NONE = -1
-    START = 0
-    CREATE = 1
-    TEMP = 2
-    TRIGGER = 3
-    BODY = 4
-    EXPLAIN = 5
-    QUERY = 6
-
-
-_TRIG_HEADER = (
-    _TrigState.START,
-    _TrigState.CREATE,
-    _TrigState.TEMP,
-    _TrigState.EXPLAIN,
-    _TrigState.QUERY,
-)
-
-
-def _split_sqlite_statements(sql: str) -> list[str]:
-    import sqlite3
-
-    out: list[str] = []
-    n, i, start, tok, trig, depth, dot, bs = len(sql), 0, 0, False, _TrigState.START, 0, False, False
-    while i < n:
-        ch = sql[i]
-        if ch.isspace():
-            i += 1
-        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
-            nl = sql.find("\n", i + 2)
-            i = n if nl < 0 else nl + 1
-        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
-            end = sql.find("*/", i + 2)
-            if end < 0:
-                tok, i = True, n
-            else:
-                i = end + 2
-        elif ch in ("'", '"', "`"):
-            tok, dot, bs = True, False, False
-            if trig in _TRIG_HEADER:
-                trig = _TrigState.NONE
-            i += 1
-            while i < n:
-                j = sql.find(ch, i)
-                if j < 0:
-                    i = n
-                    break
-                i = j + 2 if j + 1 < n and sql[j + 1] == ch else j + 1
-                if i == j + 1:
-                    break
-        elif ch == "[":
-            tok, dot, bs = True, False, False
-            if trig in _TRIG_HEADER:
-                trig = _TrigState.NONE
-            end = sql.find("]", i + 1)
-            i = n if end < 0 else end + 1
-        elif ch == ";":
-            dot = False
-            if tok:
-                if depth == 0:
-                    if sqlite3.complete_statement(sql[start : i + 1]):
-                        out.append(sql[start:i].strip())
-                        start, tok, trig, depth, bs = i + 1, False, _TrigState.START, 0, False
-                    elif trig == _TrigState.BODY:
-                        depth, bs = 1, True
-                elif trig == _TrigState.BODY:
-                    depth, bs = 1, True
-            else:
-                start, trig, depth, bs = i + 1, _TrigState.START, 0, False
-            i += 1
-        elif ch.isalpha() or ch == "_":
-            j = i + 1
-            while j < n and (sql[j].isalnum() or sql[j] in "_$"):
-                j += 1
-            w, tok = sql[i:j].upper(), True
-            if not dot:
-                if trig == _TrigState.START:
-                    trig = _TrigState.CREATE if w == "CREATE" else (_TrigState.EXPLAIN if w == "EXPLAIN" else _TrigState.NONE)
-                elif trig == _TrigState.EXPLAIN:
-                    trig = _TrigState.QUERY if w == "QUERY" else (_TrigState.CREATE if w == "CREATE" else _TrigState.NONE)
-                elif trig == _TrigState.QUERY:
-                    trig = _TrigState.START if w == "PLAN" else _TrigState.NONE
-                elif trig == _TrigState.CREATE:
-                    trig = _TrigState.TRIGGER if w == "TRIGGER" else (_TrigState.TEMP if w in ("TEMP", "TEMPORARY") else _TrigState.NONE)
-                elif trig == _TrigState.TEMP:
-                    trig = _TrigState.TRIGGER if w == "TRIGGER" else _TrigState.NONE
-                elif trig == _TrigState.TRIGGER and w == "BEGIN":
-                    trig, depth, bs = _TrigState.BODY, 1, True
-                elif trig == _TrigState.BODY:
-                    if w == "CASE":
-                        depth += 1
-                    elif w == "END":
-                        if depth > 1:
-                            depth -= 1
-                        elif depth == 1 and bs:
-                            depth = 0
-                    bs = False
-            else:
-                bs = False
-            dot, i = False, j
-        elif ch.isdigit():
-            tok, dot, bs = True, False, False
-            if trig in _TRIG_HEADER:
-                trig = _TrigState.NONE
-            j = i + 1
-            while j < n and (sql[j].isalnum() or sql[j] == "_"):
-                j += 1
-            i = j
-        else:
-            tok, dot, bs = True, ch == ".", False
-            if trig in _TRIG_HEADER:
-                trig = _TrigState.NONE
-            i += 1
-    if tok and start < n:
-        out.append(sql[start:].strip())
-    return out
-
-
-def _split_sql_statements(sql: str) -> list[str]:
-    stmts, buf, i, n = [], [], 0, len(sql)
-    in_lc = in_bc = False
-    quote: str | None = None
-    dtag: str | None = None
-    while i < n:
-        ch, nxt = sql[i], sql[i + 1] if i + 1 < n else ""
-        if in_lc:
-            buf.append(ch)
-            if ch == "\n":
-                in_lc = False
-            i += 1
-        elif in_bc:
-            if ch == "*" and nxt == "/":
-                buf.append("*/")
-                in_bc, i = False, i + 2
-            else:
-                buf.append(ch)
-                i += 1
-        elif dtag is not None:
-            if sql.startswith(dtag, i):
-                buf.append(dtag)
-                i, dtag = i + len(dtag), None
-            else:
-                buf.append(ch)
-                i += 1
-        elif quote is not None:
-            buf.append(ch)
-            if ch == quote:
-                if nxt == quote:
-                    buf.append(nxt)
-                    i += 2
-                    continue
-                quote = None
-            i += 1
-        elif ch == "-" and nxt == "-":
-            buf.append("--")
-            in_lc, i = True, i + 2
-        elif ch == "/" and nxt == "*":
-            buf.append("/*")
-            in_bc, i = True, i + 2
-        elif ch in ("'", '"'):
-            buf.append(ch)
-            quote, i = ch, i + 1
-        elif ch == "$" and (m_tag := re.match(r"^\$[A-Za-z0-9_]*\$", sql[i:])):
-            dtag = m_tag.group(0)
-            buf.append(dtag)
-            i += len(dtag)
-        elif ch == ";":
-            stmt = "".join(buf).strip()
-            if stmt and _sql_tail_state(stmt) >= 2:
-                stmts.append(stmt)
-            buf, i = [], i + 1
-        else:
-            buf.append(ch)
-            i += 1
-    tail = "".join(buf).strip()
-    if tail and _sql_tail_state(tail) >= 2:
-        stmts.append(tail)
-    return stmts
-
-
-def _infer_column_types(col_names: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
-    inferred, sample = [], rows[:100]
-    for col_idx in range(len(col_names)):
-        seen: set[str] = set()
-        for row in sample:
-            if col_idx >= len(row) or (val := row[col_idx]) is None:
-                continue
-            seen.add(
-                "boolean" if isinstance(val, bool)
-                else "integer" if isinstance(val, int)
-                else "real" if isinstance(val, float)
-                else "blob" if isinstance(val, (bytes, bytearray, memoryview))
-                else "timestamp" if isinstance(val, (datetime.date, datetime.datetime))
-                else "text"
-            )
-        inferred.append("null" if not seen else next(iter(seen)) if len(seen) == 1 else "real" if seen == {"integer", "real"} else "text")
-    return inferred
-
-
-def _dedupe_column_names(names: Sequence[str]) -> list[str]:
-    counts: dict[str, int] = {}
-    unique: list[str] = []
-    for name in names:
-        n = counts.get(name, 0)
-        counts[name] = n + 1
-        unique.append(name if n == 0 else f"{name}_{n}")
-    return unique
-
-
-def _build_bound_result(
-    col_names: Sequence[str], col_types: Sequence[str], rows: Sequence[Sequence[Any]]
-) -> Any:
-    # Prefer Pandas if cleanly importable, then Polars, else lightweight _TableResult (list of dicts).
-    try:
-        import pandas as pd  # type: ignore[import-not-found]
-
-        return pd.DataFrame(rows, columns=list(col_names))
-    except Exception:
-        pass
-
-    try:
-        import polars as pl  # type: ignore[import-not-found]
-
-        unique_names = _dedupe_column_names(col_names)
-        if not rows:
-            return pl.DataFrame({name: [] for name in unique_names})
-        return pl.DataFrame(rows, schema=unique_names, orient="row", strict=False)
-    except Exception:
-        pass
-
-    return _TableResult(col_names, col_types, rows)
+# SQL Cell Execution & Schema Introspection (shared core in sql_core.py)
 
 
 def _normalize_connection(connection: dict[str, Any] | None) -> dict[str, Any]:
@@ -1628,30 +1186,6 @@ def _expand_db_path(path: str | None) -> str:
     if path.startswith("file:"):
         return path
     return os.path.expanduser(os.path.expandvars(path))
-
-
-_SQL_KW = frozenset(
-    "add all alter analyse analyze and anti any array as asc asof asymmetric at authorization autoincrement "
-    "between binary both by case cast check collate collation column commit concurrently constraint create "
-    "cross default deferrable delete desc describe distinct do drop else end escape except exists false fetch "
-    "for foreign freeze from full glob group having ilike in index initially inner insert intersect into is "
-    "isnull join lambda lateral leading left like limit natural not nothing notnull null offset on only or "
-    "order outer overlaps pivot pivot_longer pivot_wider placing positional primary qualify references "
-    "returning right select semi set show similar some summarize symmetric table tablesample then to trailing "
-    "transaction true union unique unpack unpivot update using values variadic verbose when where window with".split()
-)
-
-
-def _is_plain_sql_ident(s: str) -> bool:
-    return bool(s) and s[0].isascii() and (s[0].isalpha() or s[0] == "_") and all(c.isascii() and (c.isalnum() or c == "_") for c in s) and s.lower() not in _SQL_KW
-
-
-def _quote_sql_ident(s: str) -> str:
-    return '"' + s.replace('"', '""') + '"'
-
-
-def _format_sql_table_name(parts: tuple[str, ...]) -> str:
-    return ".".join(p if _is_plain_sql_ident(p) else _quote_sql_ident(p) for p in parts)
 
 
 def _extract_conn_url(spec: dict[str, Any]) -> str | None:
@@ -1684,71 +1218,16 @@ def _conn_kwargs(host: str, port: Any, user: Any, password: Any, *, user_key: st
     return kw
 
 
-def _duckdb_has_tx_api(conn: Any) -> bool:
-    return callable(getattr(conn, "extract_statements", None)) and callable(getattr(conn, "rollback", None))
-
-
-def _duckdb_in_tx(conn: Any) -> bool:
-    if not _duckdb_has_tx_api(conn):
-        return False
-    try:
-        r1 = conn.execute("SELECT txid_current()").fetchall()
-        r2 = conn.execute("SELECT txid_current()").fetchall()
-        return len(r1) == 1 and len(r2) == 1 and r1[0][0] == r2[0][0]
-    except Exception as err:
-        m = str(err).lower()
-        return "transaction" in m or "aborted" in m
-
-
-def _duckdb_temp_views(conn: Any) -> set[str] | None:
-    if not _duckdb_has_tx_api(conn):
-        return None
-    try:
-        rows = conn.execute("SELECT view_name FROM duckdb_views() WHERE database_name='temp' AND schema_name='main'").fetchall()
-        return {str(r[0]) for r in rows}
-    except Exception:
-        return None
-
-
 class _SqlEngine:
     def __init__(self) -> None:
         self._memory_conns: dict[tuple[str, str], Any] = {}
         self._duckdb_registered: dict[int, set[str]] = {}
 
-    def _namespace_dataframes(self, namespace: dict[str, Any]) -> dict[str, Any]:
-        pa_table = getattr(sys.modules.get("pyarrow"), "Table", ())
-        return {k: v for k, v in list(namespace.items()) if k.isidentifier() and not k.startswith("_") and (_is_pandas_df(v) or _is_polars_df(v) or isinstance(v, pa_table))}
-
-    def _save_duckdb_tracked(self, conn: Any, tracked: set[str]) -> None:
-        if tracked:
-            self._duckdb_registered[id(conn)] = tracked
-        else:
-            self._duckdb_registered.pop(id(conn), None)
-
-    def _prune_unregistered(self, conn: Any, unreg: set[str], tracked: set[str], in_tx: bool, errors: dict[str, Exception] | None = None) -> None:
-        if unreg and not in_tx:
-            views = _duckdb_temp_views(conn)
-            for name in unreg:
-                if views is None or name not in views:
-                    tracked.discard(name)
-                elif errors is not None:
-                    errors[name] = RuntimeError("view remained registered in DuckDB catalog")
-
     def _reconcile_duckdb(self, conn: Any, namespace: dict[str, Any] | None = None, *, clear_all: bool = False) -> None:
-        tracked = self._duckdb_registered.get(id(conn))
-        if not tracked:
-            return
-        in_tx = _duckdb_in_tx(conn)
-        keep = set() if clear_all or namespace is None else set(self._namespace_dataframes(namespace))
-        rem, unreg = set(tracked), set()
-        for name in list(rem):
-            if name in keep:
-                continue
-            with contextlib.suppress(Exception):
-                conn.unregister(name)
-                unreg.add(name)
-        self._prune_unregistered(conn, unreg, rem, in_tx)
-        self._save_duckdb_tracked(conn, rem)
+        _reconcile_duckdb_registry(conn, self._duckdb_registered, namespace, clear_all=clear_all)
+
+    def _register_namespace_dataframes(self, conn: Any, namespace: dict[str, Any], *, track: bool = True) -> None:
+        _sync_duckdb_registry(conn, self._duckdb_registered, namespace, track=track)
 
     def reset_namespace_bindings(self) -> None:
         for (kind, _), conn in list(self._memory_conns.items()):
@@ -1781,37 +1260,8 @@ class _SqlEngine:
             ) from err
         conn, should_close = self._open_local_conn("duckdb", spec, duckdb.connect)
         if namespace is not None:
-            self._register_namespace_dataframes(conn, namespace, track=not should_close)
+            _sync_duckdb_registry(conn, self._duckdb_registered, namespace, track=not should_close)
         return conn, should_close
-
-    def _register_namespace_dataframes(self, conn: Any, namespace: dict[str, Any], *, track: bool = True) -> None:
-        current = self._namespace_dataframes(namespace)
-        if not track:
-            for k, v in current.items():
-                with contextlib.suppress(Exception):
-                    conn.register(k, v)
-            return
-        tracked, in_tx = set(self._duckdb_registered.get(id(conn), set())), _duckdb_in_tx(conn)
-        unreg, unreg_err, reg_err = set(), {}, {}
-        for k in list(tracked):
-            try:
-                conn.unregister(k)
-                unreg.add(k)
-            except Exception as err:
-                unreg_err[k] = err
-        self._prune_unregistered(conn, unreg, tracked, in_tx, unreg_err)
-        for k, v in current.items():
-            try:
-                conn.register(k, v)
-                tracked.add(k)
-                unreg_err.pop(k, None)
-            except Exception as err:
-                reg_err[k] = err
-        self._save_duckdb_tracked(conn, tracked)
-        if unreg_err:
-            bad = next(iter(unreg_err))
-            detail = reg_err.get(bad) or unreg_err[bad]
-            raise RuntimeError(f"Failed to synchronize DuckDB DataFrame view {bad!r}: {detail}") from detail
 
     def _open_external_conn(self, spec: dict[str, Any]) -> tuple[Any, str]:
         kind, extra, url = spec["type"], dict(spec.get("extra") or {}), _extract_conn_url(spec)
@@ -1820,68 +1270,45 @@ class _SqlEngine:
         if url and kind in {"mysql", "clickhouse"}:
             import urllib.parse
 
-            parsed = urllib.parse.urlsplit(url)
-            if parsed.hostname and not spec.get("host"):
-                host = parsed.hostname
-            if parsed.port and not port:
-                port = parsed.port
-            if parsed.username and not user:
-                user = urllib.parse.unquote(parsed.username)
-            if parsed.password is not None and password is None:
-                password = urllib.parse.unquote(parsed.password)
-            if parsed.path.lstrip("/") and not database:
-                database = parsed.path.lstrip("/")
+            p = urllib.parse.urlsplit(url)
+            host = p.hostname if p.hostname and not spec.get("host") else host
+            port = p.port if p.port and not port else port
+            user = urllib.parse.unquote(p.username) if p.username and not user else user
+            password = urllib.parse.unquote(p.password) if p.password is not None and password is None else password
+            database = p.path.lstrip("/") if p.path.lstrip("/") and not database else database
 
         if kind == "postgres":
-            pg_kwargs = _conn_kwargs(host, port, user, password, sslmode=ssl_mode)
-            pg_kwargs["dbname"] = database
+            pg_kw = {**_conn_kwargs(host, port, user, password, sslmode=ssl_mode), "dbname": database}
             for mod_name in ("psycopg", "psycopg2"):
-                try:
+                with contextlib.suppress(ImportError):
                     mod = __import__(mod_name)
-                    return (mod.connect(url) if url else mod.connect(**pg_kwargs)), "dbapi"
-                except ImportError:
-                    pass
+                    return (mod.connect(url) if url else mod.connect(**pg_kw)), "dbapi"
             return self._open_sqlalchemy(spec, "postgresql", "psycopg[binary]")
-
         if kind == "mysql":
-            my_kwargs = _conn_kwargs(host, port, user, password)
-            my_kwargs["database"] = database
+            my_kw = {**_conn_kwargs(host, port, user, password), "database": database}
             for mod_name in ("pymysql", "mysql.connector"):
-                try:
-                    mod = __import__(mod_name, fromlist=["connect"])
-                    return mod.connect(**my_kwargs), "dbapi"
-                except ImportError:
-                    pass
+                with contextlib.suppress(ImportError):
+                    return __import__(mod_name, fromlist=["connect"]).connect(**my_kw), "dbapi"
             return self._open_sqlalchemy(spec, "mysql+pymysql", "pymysql")
-
         if kind == "snowflake":
-            try:
+            with contextlib.suppress(ImportError):
                 import snowflake.connector  # type: ignore[import-not-found]
 
-                kwargs = {f: v for f in ("account", "user", "password", "warehouse", "database", "authenticator", "role", "schema") if (v := spec.get(f) or extra.get(f)) is not None}
-                return snowflake.connector.connect(**kwargs), "dbapi"
-            except ImportError:
-                pass
+                kw = {f: v for f in ("account", "user", "password", "warehouse", "database", "authenticator", "role", "schema") if (v := spec.get(f) or extra.get(f)) is not None}
+                return snowflake.connector.connect(**kw), "dbapi"
             return self._open_sqlalchemy(spec, "snowflake", "snowflake-connector-python")
-
         if kind == "bigquery":
-            try:
+            with contextlib.suppress(ImportError):
                 from google.cloud import bigquery  # type: ignore[import-not-found]
 
                 return bigquery.Client(project=(spec.get("project") or database or extra.get("project")) or None), "bigquery"
-            except ImportError:
-                pass
             return self._open_sqlalchemy(spec, "bigquery", "google-cloud-bigquery")
-
         if kind == "clickhouse":
-            try:
+            with contextlib.suppress(ImportError):
                 import clickhouse_connect  # type: ignore[import-not-found]
 
                 return clickhouse_connect.get_client(**_conn_kwargs(host, port, user, password, user_key="username", database=database)), "clickhouse_connect"
-            except ImportError:
-                pass
             return self._open_sqlalchemy(spec, "clickhouse", "clickhouse-connect")
-
         raise ValueError(f"Unsupported SQL connection type: {kind!r}")
 
     def _open_sqlalchemy(self, spec: dict[str, Any], dialect: str, install_hint: str) -> tuple[Any, str]:
@@ -1904,120 +1331,45 @@ class _SqlEngine:
             raise RuntimeError(f"Failed to connect to {kind!r} via SQLAlchemy ({err}). You may need '%pip install {install_hint}'.") from err
         return (engine, conn), "sqlalchemy"
 
-    def execute(
-        self,
-        sql: str,
-        connection: dict[str, Any] | None,
-        namespace: dict[str, Any],
-        into: str | None,
-        capture: _Capture,
-    ) -> None:
+    def execute(self, sql: str, connection: dict[str, Any] | None, namespace: dict[str, Any], into: str | None, capture: _Capture) -> None:
         spec = _normalize_connection(connection)
         kind = spec["type"]
-        if kind == "sqlite":
-            statements = _split_sqlite_statements(sql)
-        elif kind == "duckdb":
-            statements = []
-        else:
-            statements = _split_sql_statements(sql)
+        statements = _split_sqlite_statements(sql) if kind == "sqlite" else ([] if kind == "duckdb" else _split_sql_statements(sql))
         if kind != "duckdb" and not statements:
             return
-
         bind_into = bool(into and into.isidentifier())
-        col_names: list[str] = []
-        col_types: list[str] = []
-        rows: list[tuple[Any, ...]] = []
-        total_rows = 0
-        row_count_exact = True
-        rowcount: int = -1
-
-        def _fetch(cursor: Any) -> tuple[list[tuple[Any, ...]], int, bool]:
-            if not bind_into and callable(getattr(cursor, "fetchmany", None)):
-                fetched = [tuple(r) for r in cursor.fetchmany(MAX_TABLE_ROWS + 1)]
-                has_more = len(fetched) > MAX_TABLE_ROWS
-                preview_rows = fetched[:MAX_TABLE_ROWS]
-                return preview_rows, len(preview_rows), not has_more
-            fetched = [tuple(r) for r in cursor.fetchall()]
-            return (fetched if bind_into else fetched[:MAX_TABLE_ROWS]), len(fetched), True
-
-        def _run_cursor(cur: Any) -> None:
-            nonlocal col_names, col_types, rows, total_rows, row_count_exact, rowcount
-            for stmt in statements:
-                cur.execute(stmt)
-                if cur.description:
-                    col_names = [str(desc[0]) for desc in cur.description]
-                    rows, total_rows, row_count_exact = _fetch(cur)
-                    col_types = _infer_column_types(col_names, rows)
-                else:
-                    rowcount = cur.rowcount
+        res = _SqlResult()
 
         if kind == "sqlite":
             conn, should_close = self._get_sqlite_conn(spec)
-            cur = conn.cursor()
             try:
-                try:
-                    _run_cursor(cur)
-                finally:
-                    # Finalize any active statement (e.g. INSERT ... RETURNING >101 rows) before commit.
-                    cur.close()
-                conn.commit()
-            except BaseException:
-                if getattr(conn, "in_transaction", False):
-                    with contextlib.suppress(Exception):
-                        conn.rollback()
-                raise
+                res = _execute_sqlite_statements(conn, statements, bind_into=bind_into, max_rows=MAX_TABLE_ROWS)
             finally:
                 if should_close:
                     conn.close()
-
         elif kind == "duckdb":
-            conn, should_close = self._get_duckdb_conn(spec, namespace)
-            in_tx = (not should_close) and _duckdb_in_tx(conn)
+            conn, should_close = self._get_duckdb_conn(spec)
             try:
-                if callable(getattr(conn, "extract_statements", None)):
-                    parsed = [(st.query, getattr(getattr(st, "type", None), "name", "")) for st in conn.extract_statements(sql)]
-                else:
-                    parsed = [(st, "") for st in _split_sql_statements(sql)]
-                if not parsed:
+                res = _execute_duckdb_statements(conn, sql, namespace, self._duckdb_registered, bind_into=bind_into, track_views=not should_close, max_rows=MAX_TABLE_ROWS)
+                if not res.ran:
                     return
-                for stmt, st_type in parsed:
-                    rel = conn.execute(stmt)
-                    if rel is not None and getattr(rel, "description", None):
-                        col_names = [str(desc[0]) for desc in rel.description]
-                        col_types = [str(desc[1]) if len(desc) > 1 and desc[1] is not None else "ANY" for desc in rel.description]
-                        rows, total_rows, row_count_exact = _fetch(rel)
-                        if not row_count_exact and callable(getattr(rel, "abort", None)):
-                            with contextlib.suppress(Exception):
-                                rel.abort()
-                    elif rel is not None:
-                        rowcount = getattr(rel, "rowcount", -1)
-                    if not should_close and (in_tx or st_type == "TRANSACTION"):
-                        now_tx = _duckdb_in_tx(conn)
-                        if not now_tx:
-                            self._reconcile_duckdb(conn, namespace, clear_all=True)
-                            self._register_namespace_dataframes(conn, namespace, track=True)
-                        in_tx = now_tx
-            except BaseException:
-                rolled_back = False
-                try:
-                    conn.rollback()
-                    rolled_back = True
-                except Exception:
-                    pass
-                if not should_close:
-                    self._reconcile_duckdb(conn, namespace, clear_all=rolled_back)
-                raise
             finally:
                 if should_close:
                     conn.close()
-
         else:
             handle, mode = self._open_external_conn(spec)
             try:
                 if mode == "dbapi":
                     cur = handle.cursor()
                     try:
-                        _run_cursor(cur)
+                        for stmt in statements:
+                            cur.execute(stmt)
+                            if cur.description:
+                                res.columns = [str(d[0]) for d in cur.description]
+                                res.rows, res.total_rows, res.exact = _fetch_cursor_rows(cur, bind_into=bind_into, max_rows=MAX_TABLE_ROWS)
+                                res.types = _infer_column_types(res.columns, res.rows)
+                            else:
+                                res.rowcount = cur.rowcount
                     finally:
                         with contextlib.suppress(Exception):
                             cur.close()
@@ -2026,62 +1378,49 @@ class _SqlEngine:
                 elif mode == "sqlalchemy":
                     import sqlalchemy  # type: ignore[import-not-found]
 
-                    _engine, sa_conn = handle
                     for stmt in statements:
-                        res = sa_conn.execute(sqlalchemy.text(stmt))
-                        if res.returns_rows:
-                            col_names = [str(k) for k in res.keys()]
-                            rows, total_rows, row_count_exact = _fetch(res)
-                            col_types = _infer_column_types(col_names, rows)
+                        r = handle[1].execute(sqlalchemy.text(stmt))
+                        if r.returns_rows:
+                            res.columns = [str(k) for k in r.keys()]
+                            res.rows, res.total_rows, res.exact = _fetch_cursor_rows(r, bind_into=bind_into, max_rows=MAX_TABLE_ROWS)
+                            res.types = _infer_column_types(res.columns, res.rows)
                         else:
-                            rowcount = res.rowcount
-                    sa_conn.commit()
+                            res.rowcount = r.rowcount
+                    handle[1].commit()
                 elif mode == "bigquery":
                     import itertools
 
                     for stmt in statements:
-                        res = handle.query(stmt).result()
-                        if res.schema:
-                            col_names = [field.name for field in res.schema]
-                            col_types = [field.field_type for field in res.schema]
+                        r = handle.query(stmt).result()
+                        if r.schema:
+                            res.columns = [f.name for f in r.schema]
+                            res.types = [f.field_type for f in r.schema]
                             if bind_into:
-                                rows = [tuple(r.values()) for r in res]
-                                total_rows, row_count_exact = len(rows), True
+                                res.rows = [tuple(x.values()) for x in r]
+                                res.total_rows, res.exact = len(res.rows), True
                             else:
-                                fetched = [tuple(r.values()) for r in itertools.islice(res, MAX_TABLE_ROWS + 1)]
-                                has_more, rows = len(fetched) > MAX_TABLE_ROWS, fetched[:MAX_TABLE_ROWS]
-                                raw_total = getattr(res, "total_rows", None)
-                                if isinstance(raw_total, int) and raw_total >= len(fetched):
-                                    total_rows, row_count_exact = raw_total, True
-                                else:
-                                    total_rows, row_count_exact = len(rows), not has_more
+                                fetched = [tuple(x.values()) for x in itertools.islice(r, MAX_TABLE_ROWS + 1)]
+                                res.rows = fetched[:MAX_TABLE_ROWS]
+                                raw_total = getattr(r, "total_rows", None)
+                                res.total_rows, res.exact = (raw_total, True) if isinstance(raw_total, int) and raw_total >= len(fetched) else (len(res.rows), len(fetched) <= MAX_TABLE_ROWS)
                 elif mode == "clickhouse_connect":
                     for stmt in statements:
-                        res = handle.query(stmt)
-                        if getattr(res, "column_names", None):
-                            col_names = [str(c) for c in res.column_names]
-                            col_types = [str(t.name) if hasattr(t, "name") else str(t) for t in getattr(res, "column_types", ["ANY"] * len(col_names))]
-                            result_rows = res.result_rows
-                            total_rows, row_count_exact = len(result_rows), True
-                            rows = [tuple(r) for r in (result_rows if bind_into else result_rows[:MAX_TABLE_ROWS])]
+                        r = handle.query(stmt)
+                        if getattr(r, "column_names", None):
+                            res.columns = [str(c) for c in r.column_names]
+                            res.types = [str(t.name) if hasattr(t, "name") else str(t) for t in getattr(r, "column_types", ["ANY"] * len(res.columns))]
+                            res.total_rows, res.exact = len(r.result_rows), True
+                            res.rows = [tuple(x) for x in (r.result_rows if bind_into else r.result_rows[:MAX_TABLE_ROWS])]
             finally:
                 _close_external(handle, mode)
 
-        if col_names:
-            text, preview = _capture_table(
-                total_rows,
-                len(col_names),
-                col_names[:MAX_TABLE_COLUMNS],
-                col_types[:MAX_TABLE_COLUMNS],
-                (row[:MAX_TABLE_COLUMNS] for row in rows[:MAX_TABLE_ROWS]),
-                row_count_exact=row_count_exact,
-            )
+        if res.columns:
+            text, preview = _capture_table(res.total_rows, len(res.columns), res.columns[:MAX_TABLE_COLUMNS], res.types[:MAX_TABLE_COLUMNS], (r[:MAX_TABLE_COLUMNS] for r in res.rows[:MAX_TABLE_ROWS]), row_count_exact=res.exact)
             capture.display_data({"text/plain": text, TABLE_MIME: preview})
             if bind_into:
-                namespace[into] = _build_bound_result(col_names, col_types, rows)
+                namespace[into] = _build_bound_result(res.columns, res.types, res.rows, fallback_cls=_TableResult)
         else:
-            msg = f"OK ({rowcount} rows affected)\n" if rowcount >= 0 else "OK\n"
-            capture.stream("stdout", msg)
+            capture.stream("stdout", f"OK ({res.rowcount} rows affected)\n" if res.rowcount >= 0 else "OK\n")
             if bind_into:
                 namespace[into] = _TableResult([], [], [])
 
@@ -2090,101 +1429,26 @@ class _SqlEngine:
     ) -> list[dict[str, Any]]:
         spec = _normalize_connection(connection)
         kind = spec["type"]
-        tables: list[dict[str, Any]] = []
 
         if kind == "sqlite":
             conn, should_close = self._get_sqlite_conn(spec)
             try:
-                cur = conn.cursor()
-                srcs = (("main", "sqlite_master"),) if should_close else (("main", "sqlite_master"), ("temp", "sqlite_temp_master"))
-                raw_tbls: list[tuple[str, str, list[dict[str, str]]]] = []
-                for src, mst in srcs:
-                    cur.execute(f"SELECT name FROM {mst} WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name")
-                    for (r,) in cur.fetchall():
-                        tbl = str(r)
-                        cur.execute(f'PRAGMA {src}.table_info("{tbl.replace(chr(34), chr(34)*2)}")')
-                        raw_tbls.append((src, tbl, [{"name": str(c[1]), "dtype": str(c[2] or "ANY")} for c in cur.fetchall()]))
-                cur.close()
-                m_set = {t.lower() for s, t, _ in raw_tbls if s == "main"}
-                t_set = {t.lower() for s, t, _ in raw_tbls if s == "temp"}
-                for src, tbl, cols in raw_tbls:
-                    amb = (src == "main" and tbl.lower() in t_set) or (src == "temp" and tbl.lower() in m_set)
-                    tables.append({"name": _format_sql_table_name((src, tbl) if amb else (tbl,)), "catalog": None, "schema": src, "table": tbl, "columns": cols})
+                return _introspect_sqlite_schema(conn, include_temp=not should_close)
             finally:
                 if should_close:
                     conn.close()
-            return tables
 
         if kind == "duckdb":
             conn, should_close = self._get_duckdb_conn(spec, namespace)
             try:
-                cur = conn.execute(
-                    "SELECT table_catalog, table_schema, table_name, column_name, data_type, current_catalog(), current_schema() "
-                    "FROM information_schema.columns WHERE table_schema NOT IN ('information_schema','pg_catalog') "
-                    "ORDER BY table_catalog, table_schema, table_name, ordinal_position"
+                return _introspect_duckdb_schema(
+                    conn, namespace, include_namespace_dfs=True, column_extractor=_var_columns
                 )
-                grouped: dict[tuple[str, str, str], list[dict[str, str]]] = {}
-                cur_cat, cur_sch = "memory", "main"
-                for r in cur.fetchall():
-                    if len(r) >= 5:
-                        cat, sch, tbl, col, dt = str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4])
-                        if len(r) >= 6 and r[5] is not None:
-                            cur_cat = str(r[5])
-                        if len(r) >= 7 and r[6] is not None:
-                            cur_sch = str(r[6])
-                    else:
-                        cat, sch, tbl, col, dt = cur_cat, cur_sch, str(r[0]), str(r[1]), str(r[2])
-                    grouped.setdefault((cat, sch, tbl), []).append({"name": col, "dtype": dt})
-                all_cats = {c.lower() for c, _, _ in grouped} | {cur_cat.lower(), "temp"}
-                def_sch = {s.lower() for c, s, _ in grouped if c == cur_cat}
-                tmp_sch = {s.lower() for c, s, _ in grouped if c == "temp"}
-                if callable(getattr(conn, "rollback", None)):
-                    with contextlib.suppress(Exception):
-                        for sc, ss in conn.execute("SELECT catalog_name, schema_name FROM information_schema.schemata").fetchall():
-                            scl, ssl = str(sc).lower(), str(ss).lower()
-                            all_cats.add(scl)
-                            if scl == cur_cat.lower():
-                                def_sch.add(ssl)
-                            elif scl == "temp":
-                                tmp_sch.add(ssl)
-                cur_tbls = {t.lower() for c, s, t in grouped if c == cur_cat and (s or "main") == cur_sch}
-                main_tbls = {t.lower() for c, s, t in grouped if c == cur_cat and (s or "main") == "main"}
-                tmp_main = {t.lower() for c, s, t in grouped if c == "temp" and (s or "main") == "main"}
-                tmp_pairs = {((s or "main").lower(), t.lower()) for c, s, t in grouped if c == "temp"}
-                seen_tmp: set[str] = set()
-                tmp_parts = lambda t: ("temp", "main", t) if "temp" in def_sch else (("temp", t) if t.lower() in (cur_tbls | main_tbls) else (t,))
-                for (cat, sch, tbl), cols in grouped.items():
-                    sn = sch or "main"
-                    if cat == cur_cat:
-                        if sn == cur_sch:
-                            if tbl.lower() in tmp_main:
-                                parts: tuple[str, ...] = (cat, sn, tbl)
-                            elif cur_sch != "main" and tbl.lower() in main_tbls:
-                                parts = (cat, sn, tbl) if (sn.lower() in all_cats or (sn.lower(), tbl.lower()) in tmp_pairs) else (sn, tbl)
-                            else:
-                                parts = (tbl,)
-                        else:
-                            parts = (cat, sn, tbl) if (sn.lower() in all_cats or (sn.lower(), tbl.lower()) in tmp_pairs) else (sn, tbl)
-                    elif cat == "temp":
-                        if sn == "main":
-                            seen_tmp.add(tbl.lower())
-                            parts = tmp_parts(tbl)
-                        else:
-                            parts = ("temp", sn, tbl)
-                    else:
-                        parts = ((cat, sn, tbl) if cat.lower() in (def_sch | tmp_sch) else (cat, tbl)) if sn == "main" else (cat, sn, tbl)
-                    tables.append({"name": _format_sql_table_name(parts), "catalog": cat, "schema": sn, "table": tbl, "columns": cols})
-                seen = {t["name"].lower() for t in tables} | seen_tmp
-                for name, val in sorted(namespace.items()):
-                    if name.lower() in seen or not name.isidentifier() or name.startswith("_"):
-                        continue
-                    if df_cols := _var_columns(val):
-                        tables.append({"name": _format_sql_table_name(tmp_parts(name)), "catalog": "temp", "schema": "main", "table": name, "columns": [{"name": c, "dtype": dt} for c, dt in df_cols]})
             finally:
                 if should_close:
                     conn.close()
-            return tables
 
+        tables: list[dict[str, Any]] = []
         handle, mode = self._open_external_conn(spec)
         try:
             if mode == "bigquery":
@@ -2430,6 +1694,7 @@ class _Worker:
             raise KeyboardInterrupt("Execution interrupted")
 
     def _receive(self, main_thread: int) -> NoReturn:
+        queued = {"execute", "execute_sql", "inspect_vars", "complete", "introspect_schema", "exploration_request", "execute_experiment", "install_snapshot", "checkpoint_capture", "checkpoint_restore", "checkpoint_delete", "checkpoint_download", "checkpoint_read", "checkpoint_write", "checkpoint_discard"}
         try:
             with self.connection.makefile("rb") as channel:
                 while frame := channel.readline(MAX_FRAME + 1):
@@ -2437,13 +1702,7 @@ class _Worker:
                         break
                     message = json.loads(frame)
                     cmd = message.get("command")
-                    if cmd in (
-                        "execute", "execute_sql", "inspect_vars", "complete", "introspect_schema",
-                        "exploration_request", "execute_experiment", "install_snapshot",
-                        "checkpoint_capture", "checkpoint_restore", "checkpoint_delete",
-                        "checkpoint_download", "checkpoint_read", "checkpoint_write",
-                        "checkpoint_discard",
-                    ):
+                    if cmd in queued:
                         if cmd in _INSP_TTL:
                             dl = _insp_dl(message, _INSP_TTL[cmd], self._t0)
                             if time.monotonic() >= dl:
@@ -2465,19 +1724,17 @@ class _Worker:
                     elif cmd == "stdin_reply":
                         target_run = message.get("run")
                         with self._stdin_lock:
-                            if self._stdin_waiting_run is not None and (
-                                not target_run or target_run == self._stdin_waiting_run
-                            ):
+                            if self._stdin_waiting_run is not None and (not target_run or target_run == self._stdin_waiting_run):
                                 self._stdin_reply_text = message.get("text")
                                 self._stdin_event.set()
                     elif cmd == "widget_update":
-                        widget_id, new_value = message.get("widget_id"), message.get("value")
+                        wid, val = message.get("widget_id"), message.get("value")
                         with self._widgets_lock:
-                            if (widget := self._widgets.get(widget_id)) is not None:
-                                widget._value = new_value
-                                self._widgets.move_to_end(widget_id)
-                            elif (widget := self._widgets_weak.get(widget_id)) is not None:
-                                widget._value = new_value
+                            if (widget := self._widgets.get(wid)) is not None:
+                                widget._value = val
+                                self._widgets.move_to_end(wid)
+                            elif (widget := self._widgets_weak.get(wid)) is not None:
+                                widget._value = val
         finally:
             if self.explorer is not None:
                 self.explorer.close()
@@ -2663,7 +1920,13 @@ def main() -> None:
             )
             raise SystemExit(1)
         launch = None
-        extension: dict[str, Any] = {"__name__": "_turbobook_exploration"}
+        extension: dict[str, Any] = {
+            "__name__": "_turbobook_exploration",
+            "_INSPECTION_TIMEOUTS": _INSP_TTL,
+            "_finite_num": _fin,
+            "_inspection_deadline": _insp_dl,
+            "_expired_inspection_event": _insp_exp,
+        }
         mode = sys.argv[4] if len(sys.argv) > 4 else ""
         if len(sys.argv) >= 4:
             args = sys.orig_argv

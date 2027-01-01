@@ -5792,5 +5792,55 @@ def test_colab_bridge_tracks_timed_out_remote_inspection_and_rejects_until_kerne
         assert not bridge._busy_ops
 
 
+def test_colab_worker_facade_cli_and_shared_sql_vars_parity() -> None:
+    # 1. `python -m turbobook_runtime.colab_worker --api` works cleanly through the facade.
+    runtime_dir = str(Path(colab_worker.__file__).resolve().parents[1])
+    env = {**os.environ, "PYTHONPATH": runtime_dir}
+    proc = subprocess.run(
+        [sys.executable, "-m", "turbobook_runtime.colab_worker", "--api"],
+        input='{"action":"auth_status","params":{"token":"facade-tok"}}\n',
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["data"]["authenticated"] is True
+    assert payload["data"]["source"] == "explicit"
+
+    # 2. Shared sql_core + tables closes Decimal/bytearray/memoryview formatting drift on Colab SQL.
+    from decimal import Decimal
+
+    tables_src = Path(colab_worker.__file__).resolve().with_name("tables.py").read_text(encoding="utf-8")
+    ns: dict[str, Any] = {}
+    exec(tables_src + "\n" + colab_worker._REMOTE_SQL_HELPERS, ns)
+    assert ns["_dedupe_column_names"](["a", "a", "b"]) == ["a", "a_1", "b"]
+    bound_rows = ns["_build_bound_result"](["a", "b"], ["integer", "integer"], [(1, 2)])
+    if hasattr(bound_rows, "columns"):
+        assert list(bound_rows.columns) == ["a", "b"]
+    else:
+        assert bound_rows == [{"a": 1, "b": 2}]
+    assert ns["_scalar"](Decimal("12.34")) == ("12.34", False)
+    assert ns["_scalar"](bytearray(b"hi")) == ("b'hi'", False)
+    assert ns["_scalar"](memoryview(b"\xde\xad")) == ("b'\\xde\\xad'", False)
+
+    # 3. Remote inspect_vars aligns with local worker on size_bytes and collection shape.
+    import contextlib
+    import io
+
+    buf = io.StringIO()
+    user_ns: dict[str, Any] = {"items": [1, 2, 3], "mapping": {"a": 1, "b": 2}}
+    with contextlib.redirect_stdout(buf):
+        exec(colab_worker._REMOTE_VARS_CODE, user_ns)
+    marker_line = [ln for ln in buf.getvalue().splitlines() if ln.startswith("__TB_VARS__")][-1]
+    vars_list = {v["name"]: v for v in json.loads(marker_line[len("__TB_VARS__") :])}
+    assert vars_list["items"]["shape"] == "3"
+    assert isinstance(vars_list["items"].get("size_bytes"), int) and vars_list["items"]["size_bytes"] > 0
+    assert vars_list["mapping"]["shape"] == "2"
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -174,7 +174,7 @@ turbobook verify <FILE.tb>                           # run saved .tb top-to-bott
 turbobook recover <restore|discard>                  # restore or discard local crash-recovery WAL
 ```
 
-### Colab and Google Drive (v0.3.0-beta.22)
+### Colab and Google Drive
 
 For a personal Colab account, install `google-colab-cli==0.8.1` with `uv tool install --python 3.13` on the notebook host. Run `colab sessions` there to sign in. Verify access with `turbobook colab runtimes`. An empty list means the account has no active runtimes. With this login, `turbobook colab specs` lists the hardware options the installed CLI accepts. Availability and quota can change. The REST hardware catalog and Drive can require a separate Google Cloud quota project. Do not create a runtime as an authentication check.
 
@@ -201,7 +201,7 @@ Use `--colab` for a new CPU runtime, `--gpu MODEL` or `--tpu MODEL` for a new ac
 
 `drive open` returns `.data.local_path`, the local file path. Open that file or start a session with the returned path before syncing. `drive sync` pushes by default and rejects changes if the recorded remote revision has advanced. Use `--pull` to load the remote copy. Use `--force` only if you intend to replace the remote changes. If `drive sync` exits with code `2` and `.data.code == "drive_sync_incomplete"`, the local notebook replacement has already committed, but updating synchronization metadata or another post-commit step did not complete; inspect `.data.outcome` and current notebook state before retrying rather than assuming the file is unchanged.
 
-### Analytics (v0.3.0-beta.22)
+### Analytics
 
 Analytics are off by default. Run `turbobook analytics status` to check consent and availability in your build. Use `turbobook analytics enable` or `turbobook analytics disable` to change consent. See `docs/analytics.md` for the events and settings.
 

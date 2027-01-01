@@ -395,7 +395,6 @@ def _container_peer(launch: tuple[str, str, str], *, experiment: bool) -> _Peer:
 
 _DISCARD_TIMEOUT = 5.0
 _OOB_COMMANDS = frozenset(("interrupt", "stdin_reply", "widget_update"))
-_INSPECTION_TIMEOUTS = {"inspect_vars": 8.0, "complete": 8.0, "introspect_schema": 10.0}
 _SPECIAL_FRAME_TOKENS = (
     b'"checkpoint_',
     b'"interrupt"',
@@ -406,29 +405,23 @@ _SPECIAL_FRAME_TOKENS = (
     b'"introspect_schema"',
 )
 
-
-def _finite_num(value: Any) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        try:
-            fv = float(value)
-        except OverflowError:
-            return None
-        if math.isfinite(fv):
-            return fv
-    return None
-
-
-def _inspection_deadline(
-    message: dict[str, Any], default_s: float, anchor_t0: float | None = None
-) -> float:
-    now = time.monotonic()
-    tms = _finite_num(message.get("timeout_ms"))
-    dl = now + (min(default_s, max(0.0, tms / 1000.0)) if tms is not None else default_s)
-    offset = _finite_num(message.get("deadline_offset_ms"))
-    if anchor_t0 is not None and offset is not None:
-        incoming_dl = now if offset <= 0 else anchor_t0 + offset / 1000.0
-        dl = min(dl, incoming_dl)
-    return dl
+if "_inspection_deadline" not in globals():
+    if __package__:
+        from .deadlines import (
+            INSPECTION_TIMEOUTS as _INSPECTION_TIMEOUTS,
+            _expired_inspection_event,
+            _finite_float as _finite_num,
+            _inspection_deadline,
+        )
+    else:
+        from runtime.turbobook_runtime.deadlines import (
+            INSPECTION_TIMEOUTS as _INSPECTION_TIMEOUTS,
+            _expired_inspection_event,
+            _finite_float as _finite_num,
+            _inspection_deadline,
+        )
+elif "_INSPECTION_TIMEOUTS" not in globals():
+    _INSPECTION_TIMEOUTS = INSPECTION_TIMEOUTS  # type: ignore[name-defined]
 
 
 def _utf8_json_bytes(value: object) -> bytes:
@@ -438,14 +431,6 @@ def _utf8_json_bytes(value: object) -> bytes:
         ).encode("utf-8")
     except UnicodeEncodeError:
         return _json_bytes(value)
-
-
-def _expired_inspection_event(cmd: str, request_id: str) -> dict[str, Any]:
-    if cmd == "inspect_vars":
-        return {"event": "variables", "request_id": request_id, "variables": []}
-    if cmd == "complete":
-        return {"event": "completions", "request_id": request_id, "items": []}
-    return {"event": "schema", "request_id": request_id, "tables": [], "error": "Kernel inspection timed out."}
 
 
 @dataclass(frozen=True, slots=True)
