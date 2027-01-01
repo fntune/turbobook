@@ -2983,8 +2983,11 @@ def test_api_delete_runtime_202_lro_redirect_and_http_bytes_error_close(
         monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", "tok-del")
 
         # 202 async delete that disappears on poll 2 -> confirmed deleted!
+        # Use a generous timeout for the 2-poll happy path so slow CI VMs never expire before poll 2.
+        monkeypatch.setattr(colab_worker, "DELETE_POLL_TIMEOUT", 1.5)
         assert colab_worker.api_delete_runtime({"runtime_name": "rt-202-vanish"}) == {"deleted": "runtimes/rt-202-vanish"}
         assert async_polls["count"] == 2
+        monkeypatch.setattr(colab_worker, "DELETE_POLL_TIMEOUT", 0.25)
 
         # 200 with done: false (or proto3-omitted done on operations/*) while runtime stays active -> raises!
         with pytest.raises(RuntimeError, match="did not confirm deletion"):
@@ -4814,11 +4817,11 @@ def test_ws_tls_large_write_aborts_at_deadline_and_preserves_unwritten_reader(
         nonlocal srv_read_bytes
         try:
             while not stop_slow.is_set():
-                chunk = srv.recv(16384)
+                chunk = srv.recv(8192)
                 if not chunk:
                     break
                 srv_read_bytes += len(chunk)
-                time.sleep(0.035)
+                time.sleep(0.06)
         except OSError:
             pass
 
@@ -4835,7 +4838,10 @@ def test_ws_tls_large_write_aborts_at_deadline_and_preserves_unwritten_reader(
         reader_thr.start()
         time.sleep(0.02)
 
-        big_source = "x" * (384 * 1024)
+        buf_total = cli.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) + srv.getsockopt(
+            socket.SOL_SOCKET, socket.SO_RCVBUF
+        )
+        big_source = "x" * max(2 * 1024 * 1024, buf_total * 4)
         t0 = time.monotonic()
         bridge._handle_complete("c-tls-384k", big_source, 0, len(big_source), deadline=t0 + 0.18)
         elapsed = time.monotonic() - t0
@@ -4947,11 +4953,11 @@ def test_ws_plain_tcp_large_write_aborts_at_deadline_and_preserves_unwritten_rea
         nonlocal srv_read_bytes
         try:
             while not stop_slow.is_set():
-                chunk = srv.recv(16384)
+                chunk = srv.recv(8192)
                 if not chunk:
                     break
                 srv_read_bytes += len(chunk)
-                time.sleep(0.035)
+                time.sleep(0.06)
         except OSError:
             pass
 
@@ -4967,7 +4973,10 @@ def test_ws_plain_tcp_large_write_aborts_at_deadline_and_preserves_unwritten_rea
         reader_thr.start()
         time.sleep(0.02)
 
-        big_source = "x" * (384 * 1024)
+        buf_total = cli.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) + srv.getsockopt(
+            socket.SOL_SOCKET, socket.SO_RCVBUF
+        )
+        big_source = "x" * max(2 * 1024 * 1024, buf_total * 4)
         t0 = time.monotonic()
         bridge._handle_complete("c-tcp-384k", big_source, 0, len(big_source), deadline=t0 + 0.18)
         elapsed = time.monotonic() - t0
