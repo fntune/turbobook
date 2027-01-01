@@ -357,9 +357,6 @@ class _TextStream(io.TextIOBase):
         return len(text)
 
 
-# Traceback Trimming & Error Formatting
-
-
 def _is_worker_frame(tb: types.TracebackType) -> bool:
     frame = tb.tb_frame
     fname, fglob = frame.f_code.co_filename, frame.f_globals
@@ -462,9 +459,6 @@ _SQL_CORE_FILE = _split_sqlite_statements.__code__.co_filename
 _SQL_CORE_GLOBALS = _split_sqlite_statements.__globals__
 
 
-# Lazy Matplotlib Pyplot Hook
-
-
 class _PyplotLoader:
     def __init__(self, loader: Any, hook: Callable[[Any], None]) -> None:
         self._loader = loader
@@ -511,8 +505,6 @@ class _PyplotFinder:
         finally:
             self._active = False
 
-
-# Essential Magics & Shell Escapes Preprocessor + Runner
 
 _CELL_MAGIC_RE = re.compile(r"^%%([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]+(.*)|[ \t]*)$")
 _LINE_MAGIC_RE = re.compile(r"^([ \t]*)%([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]+(.*)|[ \t]*)$")
@@ -887,9 +879,6 @@ class _MagicRunner:
         raise ValueError(f"Unknown line magic: %{name}")
 
 
-# Live Variable Introspection & Runtime Completions
-
-
 def _is_df(value: Any, module: str) -> bool:
     return isinstance(value, getattr(sys.modules.get(module), "DataFrame", ()))
 
@@ -1120,9 +1109,6 @@ def _complete_code(namespace: dict[str, Any], code: str, line: int, col: int) ->
     return items
 
 
-# Lightweight _tb Widget & Display API
-
-
 class _TurbobookAPI:
     def __init__(self, worker: "_Worker") -> None:
         self._worker, self._seq = worker, 0
@@ -1165,9 +1151,6 @@ class _TurbobookAPI:
 
     def display(self, val: Any) -> None:
         self._worker._display(val)
-
-
-# SQL Cell Execution & Schema Introspection (shared core in sql_core.py)
 
 
 def _normalize_connection(connection: dict[str, Any] | None) -> dict[str, Any]:
