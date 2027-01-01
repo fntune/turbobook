@@ -307,7 +307,7 @@ impl Transport {
                     work.turn.context.policy.is_some(),
                     "A managed fx connection needs a notebook policy."
                 );
-                let dir = work.store.dir.join("fx-workspace");
+                let dir = work.store.local_dir().join("fx-workspace");
                 crate::storage::private_dir(&dir)?;
                 dir
             } else {

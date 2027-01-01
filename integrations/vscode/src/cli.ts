@@ -190,18 +190,6 @@ export class Cli {
     return reply.data;
   }
 
-  async run(session: string, { id, revision }: CellIdentity): Promise<RunStateResult> {
-    const reply = await this.request(
-      { session },
-      ["cell", "run", "--revision", String(revision), "--request-id", randomUUID(), "--metadata", "--", id],
-      runStateResponse,
-    );
-    if (reply.type !== "run_state" || reply.data.run.cell !== id || reply.data.run.revision !== revision) {
-      throw new CliError("Could not confirm the result for this cell.", "other", reply.type);
-    }
-    return reply.data;
-  }
-
   async submit(session: string, { id, revision }: CellIdentity): Promise<RunStateResult> {
     const requestId = randomUUID();
     const reply = await this.request(
@@ -218,11 +206,8 @@ export class Cli {
   async wait(
     session: string,
     runId: string,
-    optionsOrSignal?: AbortSignal | WaitOptions,
+    options: WaitOptions = {},
   ): Promise<RunStateResult> {
-    const options: WaitOptions = optionsOrSignal && "aborted" in optionsOrSignal
-      ? { signal: optionsOrSignal }
-      : (optionsOrSignal ?? {});
     // Observe the accepted run strictly read-only via `run wait --metadata` so
     // large outputs (>64 MiB) are never transferred and evicted runs return
     // `not_found` instead of re-executing the cell via `cell run`.

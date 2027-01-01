@@ -317,21 +317,495 @@ export interface ActiveRun {
   detach(): void;
 }
 
-type ExecutionCli = Pick<Cli, "submit" | "wait" | "preview"> & {
-  stopRun(session: string, runId: string, started?: boolean): Promise<StopRunResult | RunStateResult | void>;
-};
+type ExecutionCli = Pick<Cli, "submit" | "wait" | "stopRun" | "preview">;
+type CellIdentityMetadata = z.infer<typeof cellMetadata>;
+type ObserveCaller = "execute" | "refresh" | "stop";
 
-function normalizeStopResult(result: StopRunResult | RunStateResult | void): StopRunResult {
-  if (!result) {
-    return { kind: "interrupt_acknowledged" };
+interface SharedObservation {
+  promise: Promise<RunStateResult>;
+  readonly callers: Set<ObserveCaller>;
+  errorReported: boolean;
+}
+
+/**
+ * Run lifecycle state machine:
+ * - `submitting` -> `active` once the server accepts `cell run --detach`.
+ * - Terminal phases (`confirmed`, `revision_mismatch_terminal`, `expired`) always
+ *   untrack immediately via `transitionToTerminal` so tracking cannot leak or
+ *   trigger duplicate observations after settlement.
+ */
+type RunPhase =
+  | { kind: "submitting"; cancelRequested: boolean }
+  | {
+      kind: "active";
+      readonly runId: string;
+      started: boolean;
+      cancelRequested: boolean;
+      latest?: RunStateResult;
+      observe?: SharedObservation;
+    }
+  | { readonly kind: "confirmed"; readonly runId: string; readonly state: RunStateResult }
+  | {
+      readonly kind: "revision_mismatch_terminal";
+      readonly runId: string;
+      readonly error: CliError;
+      reported: boolean;
+    }
+  | { readonly kind: "expired"; readonly runId: string; readonly latest?: RunStateResult };
+
+function outcomeSucceeded(outcome: RunStateResult["run"]["outcome"]): boolean | undefined {
+  return outcome === "succeeded"
+    ? true
+    : outcome === "failed" || outcome === "interrupted" || outcome === "canceled"
+      ? false
+      : undefined;
+}
+
+function reportStatus(state: RunStateResult): void {
+  const status = state.pause
+    ? pauseLabel(state.pause.reason)
+    : state.run.outcome
+      ? outcomeLabel[state.run.outcome]
+      : "Run queued.";
+  vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
+}
+
+function isTerminalRevisionCause(
+  cause: unknown,
+  expectedRunId?: string,
+  expectedCellId?: string,
+): boolean {
+  if (!cause || typeof cause !== "object") {
+    return false;
   }
-  if ("kind" in result) {
-    return result;
+  const candidate = cause as { id?: unknown; cell?: unknown; outcome?: unknown };
+  if (expectedRunId !== undefined && candidate.id !== expectedRunId) {
+    return false;
   }
-  if (result.run.outcome === "canceled") {
-    return { kind: "canceled", state: result };
+  if (expectedCellId !== undefined && candidate.cell !== expectedCellId) {
+    return false;
   }
-  return { kind: "interrupt_acknowledged" };
+  return candidate.outcome !== null && candidate.outcome !== undefined;
+}
+
+class RunTracker implements ActiveRun {
+  private phase: RunPhase;
+  private executionEnded = false;
+  private stopInFlight?: Promise<StopRunResult | undefined>;
+  private readonly notebookRuns: Set<ActiveRun>;
+
+  constructor(
+    private readonly cli: ExecutionCli,
+    private readonly session: string,
+    private readonly identity: CellIdentityMetadata,
+    private readonly notebookKey: string,
+    private readonly activeRuns: Map<string, Set<ActiveRun>>,
+    initialCancelRequested: boolean,
+    private readonly onStopError?: (error: unknown) => void,
+  ) {
+    this.phase = { kind: "submitting", cancelRequested: initialCancelRequested };
+    let runs = activeRuns.get(notebookKey);
+    if (!runs) {
+      runs = new Set();
+      activeRuns.set(notebookKey, runs);
+    }
+    this.notebookRuns = runs;
+    this.notebookRuns.add(this);
+  }
+
+  get runId(): string | undefined {
+    return this.phase.kind === "submitting" ? undefined : this.phase.runId;
+  }
+
+  detach(): void {
+    this.notebookRuns.delete(this);
+    // Identity-check the Set before deleting the map key so closing + reopening a
+    // notebook and starting a new run B never loses B's tracking when A completes.
+    if (this.notebookRuns.size === 0 && this.activeRuns.get(this.notebookKey) === this.notebookRuns) {
+      this.activeRuns.delete(this.notebookKey);
+    }
+  }
+
+  isActive(): boolean {
+    return this.phase.kind === "active";
+  }
+
+  isExpired(): boolean {
+    return this.phase.kind === "expired";
+  }
+
+  isCancelRequested(): boolean {
+    return (this.phase.kind === "submitting" || this.phase.kind === "active") && this.phase.cancelRequested;
+  }
+
+  confirmedSucceeded(): boolean | undefined {
+    return this.phase.kind === "confirmed" ? outcomeSucceeded(this.phase.state.run.outcome) : undefined;
+  }
+
+  acceptSubmission(submitted: RunStateResult): RunStateResult {
+    if (submitted.run.cell !== this.identity.id) {
+      throw new CliError("Could not confirm the result for this cell.", "other", submitted.run);
+    }
+    if (submitted.run.revision !== this.identity.revision) {
+      throw new CliError(
+        "This cell changed in Turbobook. Refresh before running it.",
+        "source_changed",
+        submitted.run,
+      );
+    }
+    const cancelRequested = this.phase.kind === "submitting" ? this.phase.cancelRequested : false;
+    this.phase = {
+      kind: "active",
+      runId: submitted.run.id,
+      started: submitted.run.started ?? false,
+      cancelRequested,
+    };
+    return this.recordState(submitted);
+  }
+
+  finalizeState(state: RunStateResult): RunStateResult {
+    return this.phase.kind === "confirmed" ? this.phase.state : this.recordState(state);
+  }
+
+  throwIfUnreportedRevisionError(): void {
+    if (this.phase.kind === "revision_mismatch_terminal" && this.claimTerminalRevisionError()) {
+      throw this.phase.error;
+    }
+  }
+
+  markExecutionEnded(): void {
+    this.executionEnded = true;
+    // Retain run tracking from server acceptance until a confirmed terminal result,
+    // explicit server `run_not_found` expiry, or explicit user detach.
+    if (this.phase.kind !== "active") {
+      this.detach();
+    }
+  }
+
+  private confirmedState(): RunStateResult | undefined {
+    return this.phase.kind === "confirmed" ? this.phase.state : undefined;
+  }
+
+  async observeForExecute(waitForStopOnError: boolean): Promise<RunStateResult | undefined> {
+    if (this.phase.kind === "confirmed") {
+      return this.phase.state;
+    }
+    if (this.phase.kind === "revision_mismatch_terminal") {
+      return undefined;
+    }
+    if (this.phase.kind !== "active") {
+      throw new CliError("No active run to observe.", "other");
+    }
+    const observation = this.startObserve("execute");
+    try {
+      return await observation.promise;
+    } catch (observeError) {
+      if (waitForStopOnError && this.stopInFlight) {
+        await this.stopInFlight;
+      }
+      const confirmed = this.confirmedState();
+      if (confirmed) {
+        return confirmed;
+      }
+      if (!this.claimAttemptError(observation, "execute", observeError)) {
+        return undefined;
+      }
+      throw observeError;
+    }
+  }
+
+  async followUpStop(currentState: RunStateResult | undefined): Promise<RunStateResult | undefined> {
+    const pendingStop = this.phase.kind === "active" && this.phase.cancelRequested
+      ? this.runStopAttempt()
+      : this.stopInFlight;
+    if (!pendingStop) {
+      return currentState;
+    }
+    const stopResult = await pendingStop;
+    const confirmed = this.confirmedState();
+    if (confirmed) {
+      return confirmed;
+    }
+    if (
+      this.isActive()
+      && stopResult
+      && (stopResult.kind === "interrupt_acknowledged" || stopResult.kind === "already_settled")
+    ) {
+      return await this.observeForExecute(false);
+    }
+    return currentState;
+  }
+
+  cancel(): Promise<void> {
+    return this.runStopAttempt().then(() => undefined);
+  }
+
+  async refresh(): Promise<RunStateResult | undefined> {
+    if (this.phase.kind === "confirmed") {
+      return this.phase.state;
+    }
+    if (this.phase.kind === "revision_mismatch_terminal") {
+      if (this.claimTerminalRevisionError()) {
+        throw this.phase.error;
+      }
+      return undefined;
+    }
+    if (this.phase.kind === "expired") {
+      return this.phase.latest;
+    }
+    if (this.phase.kind !== "active") {
+      return undefined;
+    }
+    const observation = this.startObserve("refresh");
+    let state: RunStateResult;
+    try {
+      state = await observation.promise;
+    } catch (waitError) {
+      if (this.claimAttemptError(observation, "refresh", waitError)) {
+        throw waitError;
+      }
+      return undefined;
+    }
+    if (this.isActive()) {
+      reportStatus(state);
+    }
+    return state;
+  }
+
+  private transitionToTerminal(next: Extract<RunPhase, { kind: "confirmed" | "revision_mismatch_terminal" | "expired" }>): void {
+    this.phase = next;
+    this.detach();
+  }
+
+  private isTerminalRevisionError(error: unknown): boolean {
+    return error instanceof CliError
+      && error.kind === "source_changed"
+      && isTerminalRevisionCause(error.cause, this.runId, this.identity.id);
+  }
+
+  private claimTerminalRevisionError(): boolean {
+    if (this.phase.kind !== "revision_mismatch_terminal" || this.phase.reported) {
+      return false;
+    }
+    this.phase.reported = true;
+    return true;
+  }
+
+  private recordState(state: RunStateResult): RunStateResult {
+    if (this.phase.kind === "confirmed") {
+      return this.phase.state;
+    }
+    if (this.phase.kind === "revision_mismatch_terminal") {
+      throw this.phase.error;
+    }
+    if (this.phase.kind === "active" && state.run.id !== this.phase.runId) {
+      throw new CliError("Could not confirm the result for this cell.", "other", state.run);
+    }
+    if (state.run.cell !== this.identity.id) {
+      throw new CliError("Could not confirm the result for this cell.", "other", state.run);
+    }
+    // Separate completion tracking from output validation: if this run reached a
+    // confirmed terminal outcome at a different revision, untrack before rejecting
+    // with `source_changed` so subsequent refreshes do not loop forever.
+    if (state.run.revision !== this.identity.revision) {
+      const error = new CliError(
+        "This cell changed in Turbobook. Refresh before running it.",
+        "source_changed",
+        state.run,
+      );
+      if (state.run.outcome !== null) {
+        this.transitionToTerminal({
+          kind: "revision_mismatch_terminal",
+          runId: state.run.id,
+          error,
+          reported: false,
+        });
+      }
+      throw error;
+    }
+    if (state.run.outcome !== null) {
+      this.transitionToTerminal({ kind: "confirmed", runId: state.run.id, state });
+      return state;
+    }
+    if (this.phase.kind === "active") {
+      this.phase.latest = state;
+    }
+    return state;
+  }
+
+  private startObserve(caller: ObserveCaller): SharedObservation {
+    if (this.phase.kind !== "active") {
+      throw new CliError("No active run to observe.", "other");
+    }
+    const active = this.phase;
+    if (active.observe) {
+      active.observe.callers.add(caller);
+      return active.observe;
+    }
+    const targetRunId = active.runId;
+    const attempt: SharedObservation = {
+      promise: undefined as unknown as Promise<RunStateResult>,
+      callers: new Set([caller]),
+      errorReported: false,
+    };
+    const promise = Promise.resolve(this.cli.wait(this.session, targetRunId))
+      .then((state) => {
+        if (this.phase.kind === "confirmed") {
+          return this.phase.state;
+        }
+        if (this.phase.kind === "revision_mismatch_terminal") {
+          throw this.phase.error;
+        }
+        if (this.phase.kind === "active" && state.run.id === targetRunId) {
+          this.phase.started = state.run.started ?? this.phase.started;
+        }
+        return this.recordState(state);
+      })
+      .catch((error) => {
+        if (this.phase.kind === "confirmed") {
+          return this.phase.state;
+        }
+        if (
+          this.phase.kind === "revision_mismatch_terminal"
+          && error instanceof CliError
+          && error.kind === "source_changed"
+        ) {
+          throw this.phase.error;
+        }
+        if (error instanceof CliError && error.kind === "run_not_found") {
+          if (this.phase.kind === "expired") {
+            if (this.phase.latest) {
+              return this.phase.latest;
+            }
+          } else {
+            const latest = this.phase.kind === "active" ? this.phase.latest : undefined;
+            this.transitionToTerminal({ kind: "expired", runId: targetRunId, latest });
+          }
+        } else if (
+          error instanceof CliError
+          && error.kind === "source_changed"
+          && isTerminalRevisionCause(error.cause, targetRunId, this.identity.id)
+        ) {
+          this.transitionToTerminal({
+            kind: "revision_mismatch_terminal",
+            runId: targetRunId,
+            error,
+            reported: false,
+          });
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (this.phase.kind === "active" && this.phase.observe === attempt) {
+          this.phase.observe = undefined;
+        }
+      });
+    attempt.promise = promise;
+    active.observe = attempt;
+    return attempt;
+  }
+
+  private claimAttemptError(
+    attempt: SharedObservation,
+    caller: ObserveCaller,
+    error: unknown,
+  ): boolean {
+    if (attempt.errorReported) {
+      return false;
+    }
+    if (caller === "refresh" && attempt.callers.has("execute")) {
+      return false;
+    }
+    if (caller === "stop" && (attempt.callers.has("execute") || attempt.callers.has("refresh"))) {
+      return false;
+    }
+    if (this.isTerminalRevisionError(error) && !this.claimTerminalRevisionError()) {
+      attempt.errorReported = true;
+      return false;
+    }
+    attempt.errorReported = true;
+    return true;
+  }
+
+  private runStopAttempt(): Promise<StopRunResult | undefined> {
+    if (this.phase.kind === "submitting") {
+      this.phase.cancelRequested = true;
+      return Promise.resolve(undefined);
+    }
+    if (this.phase.kind !== "active") {
+      return Promise.resolve(undefined);
+    }
+    this.phase.cancelRequested = true;
+    if (!this.stopInFlight) {
+      const targetRunId = this.phase.runId;
+      const targetStarted = this.phase.started;
+      const attempt = (async (): Promise<StopRunResult | undefined> => {
+        let result: StopRunResult;
+        try {
+          result = await this.cli.stopRun(this.session, targetRunId, targetStarted);
+        } catch (error) {
+          const alreadySettled = this.phase.kind !== "active";
+          if (error instanceof CliError && error.kind === "run_not_found" && this.phase.kind === "active") {
+            this.transitionToTerminal({
+              kind: "expired",
+              runId: targetRunId,
+              latest: this.phase.latest,
+            });
+          }
+          // Retain tracking on transient stop failure so the user can retry Stop;
+          // suppress delayed rejections once settlement was already handled.
+          if (!alreadySettled) {
+            this.onStopError?.(error);
+          }
+          return undefined;
+        }
+        if (this.phase.kind !== "active") {
+          return result;
+        }
+        if (result.kind === "canceled") {
+          try {
+            const confirmed = this.recordState(result.state);
+            if (this.executionEnded) {
+              reportStatus(confirmed);
+            }
+          } catch (recordError) {
+            if (this.isTerminalRevisionError(recordError)) {
+              if (this.onStopError && this.claimTerminalRevisionError()) {
+                this.onStopError(recordError);
+              }
+            } else {
+              this.onStopError?.(recordError);
+            }
+            return undefined;
+          }
+        } else if (this.executionEnded) {
+          // Non-terminal ack after executeCell exited: keep tracking until wait confirms outcome.
+          const observation = this.startObserve("stop");
+          try {
+            const state = await observation.promise;
+            if (
+              this.isActive()
+              && !observation.callers.has("refresh")
+              && !observation.callers.has("execute")
+            ) {
+              reportStatus(state);
+            }
+          } catch (waitError) {
+            if (this.onStopError && this.claimAttemptError(observation, "stop", waitError)) {
+              this.onStopError(waitError);
+            }
+          }
+        }
+        return result;
+      })().finally(() => {
+        if (this.stopInFlight === attempt) {
+          this.stopInFlight = undefined;
+        }
+      });
+      this.stopInFlight = attempt;
+    }
+    return this.stopInFlight;
+  }
 }
 
 export async function executeCell(
@@ -355,436 +829,48 @@ export async function executeCell(
   const session = files.session(cell.notebook.uri);
   const execution = controller.createNotebookCellExecution(cell);
   execution.start(Date.now());
-  let succeeded: boolean | undefined;
-  let cancelRequested = execution.token.isCancellationRequested;
-  let activeRun: { id: string; started: boolean } | undefined;
-  let confirmedOutcome: RunStateResult | undefined;
-  let runExpired = false;
-  let runTerminated = false;
-  let terminalRevisionError: CliError | undefined;
-  let revisionErrorReported = false;
-  let latestState: RunStateResult | undefined;
-  let executionEnded = false;
-  interface ObserveAttempt {
-    promise: Promise<RunStateResult>;
-    refreshAttached: boolean;
-    executeAttached: boolean;
-    errorReported: boolean;
-  }
-
-  let stopInFlight: Promise<StopRunResult | undefined> | undefined;
-  let observeInFlight: ObserveAttempt | undefined;
   const cli = client();
-
-  const latchedOutcome = (): RunStateResult | undefined => confirmedOutcome;
-
-  const outcomeSucceeded = (outcome: RunStateResult["run"]["outcome"]): boolean | undefined =>
-    outcome === "succeeded"
-      ? true
-      : outcome === "failed" || outcome === "interrupted" || outcome === "canceled"
-        ? false
-        : undefined;
-
-  const notebookKey = cell.notebook.uri.toString();
-  let notebookRuns = activeRuns.get(notebookKey);
-  if (!notebookRuns) {
-    notebookRuns = new Set();
-    activeRuns.set(notebookKey, notebookRuns);
-  }
-
-  const untrack = () => {
-    notebookRuns.delete(entry);
-    // Identity-check the Set before deleting the map key so closing + reopening a
-    // notebook and starting a new run B never loses B's tracking when A completes.
-    if (notebookRuns.size === 0 && activeRuns.get(notebookKey) === notebookRuns) {
-      activeRuns.delete(notebookKey);
-    }
-  };
-
-  const hasTerminalRunOutcome = (cause: unknown, expectedRunId?: string, expectedCellId?: string): boolean => {
-    if (!cause || typeof cause !== "object") {
-      return false;
-    }
-    const candidate = cause as { id?: unknown; cell?: unknown; outcome?: unknown };
-    if (expectedRunId !== undefined && candidate.id !== expectedRunId) {
-      return false;
-    }
-    if (expectedCellId !== undefined && candidate.cell !== expectedCellId) {
-      return false;
-    }
-    return candidate.outcome !== null && candidate.outcome !== undefined;
-  };
-
-  const isTerminalRevisionError = (error: unknown): boolean =>
-    error instanceof CliError
-    && error.kind === "source_changed"
-    && hasTerminalRunOutcome(error.cause, activeRun?.id, identity.data.id);
-
-  const claimTerminalRevisionError = (): boolean => {
-    if (revisionErrorReported) {
-      return false;
-    }
-    revisionErrorReported = true;
-    return true;
-  };
-
-  const validateRunIdentity = (run: RunStateResult["run"]) => {
-    if (run.cell !== identity.data.id) {
-      throw new CliError("Could not confirm the result for this cell.", "other", run);
-    }
-    if (run.revision !== identity.data.revision) {
-      throw new CliError(
-        "This cell changed in Turbobook. Refresh before running it.",
-        "source_changed",
-        run,
-      );
-    }
-  };
-
-  const recordState = (state: RunStateResult): RunStateResult => {
-    if (confirmedOutcome) {
-      return confirmedOutcome;
-    }
-    if (terminalRevisionError) {
-      throw terminalRevisionError;
-    }
-    if (activeRun && state.run.id !== activeRun.id) {
-      throw new CliError("Could not confirm the result for this cell.", "other", state.run);
-    }
-    if (state.run.cell !== identity.data.id) {
-      throw new CliError("Could not confirm the result for this cell.", "other", state.run);
-    }
-    // Separate completion tracking from output validation: if the SAME runId for this
-    // cell reached a confirmed terminal outcome at a different revision, untrack it
-    // before rejecting with `source_changed` so subsequent refreshes do not loop forever.
-    if (state.run.revision !== identity.data.revision) {
-      const error = new CliError(
-        "This cell changed in Turbobook. Refresh before running it.",
-        "source_changed",
-        state.run,
-      );
-      if (state.run.outcome !== null) {
-        runTerminated = true;
-        terminalRevisionError ??= error;
-        untrack();
-      }
-      throw error;
-    }
-    latestState = state;
-    if (state.run.outcome !== null) {
-      confirmedOutcome = state;
-      runTerminated = true;
-      succeeded = outcomeSucceeded(state.run.outcome);
-      untrack();
-    }
-    return confirmedOutcome ?? state;
-  };
-
-  const startObserve = (caller: "execute" | "refresh" | "stop"): ObserveAttempt => {
-    if (!observeInFlight) {
-      const target = activeRun!;
-      const attempt: ObserveAttempt = {
-        promise: undefined as unknown as Promise<RunStateResult>,
-        refreshAttached: caller === "refresh",
-        executeAttached: caller === "execute",
-        errorReported: false,
-      };
-      const promise = Promise.resolve(cli.wait(session, target.id))
-        .then((state) => {
-          if (confirmedOutcome) {
-            return confirmedOutcome;
-          }
-          if (terminalRevisionError) {
-            throw terminalRevisionError;
-          }
-          if (state.run.id === target.id) {
-            activeRun = { id: state.run.id, started: state.run.started ?? target.started };
-          }
-          return recordState(state);
-        })
-        .catch((error) => {
-          if (confirmedOutcome) {
-            return confirmedOutcome;
-          }
-          if (terminalRevisionError && error instanceof CliError && error.kind === "source_changed") {
-            throw terminalRevisionError;
-          }
-          if (error instanceof CliError && error.kind === "run_not_found") {
-            const alreadyExpired = runExpired;
-            runExpired = true;
-            untrack();
-            if (alreadyExpired && latestState) {
-              return latestState;
-            }
-          } else if (
-            error instanceof CliError
-            && error.kind === "source_changed"
-            && hasTerminalRunOutcome(error.cause, target.id, identity.data.id)
-          ) {
-            runTerminated = true;
-            terminalRevisionError ??= error;
-            untrack();
-          }
-          throw error;
-        })
-        .finally(() => {
-          if (observeInFlight === attempt) {
-            observeInFlight = undefined;
-          }
-        });
-      attempt.promise = promise;
-      observeInFlight = attempt;
-    } else if (caller === "refresh") {
-      observeInFlight.refreshAttached = true;
-    } else if (caller === "execute") {
-      observeInFlight.executeAttached = true;
-    }
-    return observeInFlight;
-  };
-
-  const claimAttemptError = (
-    attempt: ObserveAttempt,
-    caller: "execute" | "refresh" | "stop",
-    error: unknown,
-  ): boolean => {
-    if (attempt.errorReported) {
-      return false;
-    }
-    if (caller === "refresh" && attempt.executeAttached) {
-      return false;
-    }
-    if (caller === "stop" && (attempt.executeAttached || attempt.refreshAttached)) {
-      return false;
-    }
-    if (isTerminalRevisionError(error) && !claimTerminalRevisionError()) {
-      attempt.errorReported = true;
-      return false;
-    }
-    attempt.errorReported = true;
-    return true;
-  };
-
-  const observeForExecute = async (waitForStopOnError: boolean): Promise<RunStateResult | undefined> => {
-    if (confirmedOutcome) {
-      return confirmedOutcome;
-    }
-    if (terminalRevisionError) {
-      return undefined;
-    }
-    if (!activeRun) {
-      throw new CliError("No active run to observe.", "other");
-    }
-    const observation = startObserve("execute");
-    try {
-      return await observation.promise;
-    } catch (observeError) {
-      if (waitForStopOnError && stopInFlight) {
-        await stopInFlight;
-      }
-      const confirmed = latchedOutcome();
-      if (confirmed) {
-        return confirmed;
-      }
-      if (!claimAttemptError(observation, "execute", observeError)) {
-        return undefined;
-      }
-      throw observeError;
-    }
-  };
-
-  const runStopAttempt = (): Promise<StopRunResult | undefined> => {
-    cancelRequested = true;
-    if (!activeRun || confirmedOutcome || runExpired || runTerminated) {
-      return Promise.resolve(undefined);
-    }
-    if (!stopInFlight) {
-      const target = activeRun;
-      const attempt = (async (): Promise<StopRunResult | undefined> => {
-        let rawResult: StopRunResult | RunStateResult | void;
-        try {
-          rawResult = await cli.stopRun(session, target.id, target.started);
-        } catch (error) {
-          const alreadySettled = Boolean(latchedOutcome() || runExpired || runTerminated);
-          if (error instanceof CliError && error.kind === "run_not_found") {
-            runExpired = true;
-            untrack();
-          }
-          // Keep observing and keep the run tracked on transient stop failure so the
-          // user can retry Stop without fabricating interruption. Suppress delayed
-          // Stop rejections once completion, termination, or expiry was already handled.
-          if (!alreadySettled) {
-            onStopError?.(error);
-          }
-          return undefined;
-        }
-        const result = normalizeStopResult(rawResult);
-        if (latchedOutcome() || runExpired || runTerminated) {
-          return result;
-        }
-        if (result.kind === "canceled") {
-          try {
-            const confirmed = recordState(result.state);
-            if (executionEnded) {
-              const label = confirmed.run.outcome
-                ? outcomeLabel[confirmed.run.outcome]
-                : outcomeLabel.canceled;
-              vscode.window.setStatusBarMessage(`Turbobook: ${label}`, 6500);
-            }
-          } catch (recordError) {
-            if (isTerminalRevisionError(recordError)) {
-              if (onStopError && claimTerminalRevisionError()) {
-                onStopError(recordError);
-              }
-            } else {
-              onStopError?.(recordError);
-            }
-            return undefined;
-          }
-        } else if (executionEnded && !latchedOutcome() && !runExpired && !runTerminated) {
-          // Non-terminal interrupt_acknowledged or already_settled: NEVER drop
-          // tracking until cli.wait confirms the actual terminal outcome.
-          const observation = startObserve("stop");
-          try {
-            const state = await observation.promise;
-            if (!runExpired && !runTerminated && !observation.refreshAttached && !observation.executeAttached) {
-              const status = state.pause
-                ? pauseLabel(state.pause.reason)
-                : state.run.outcome
-                  ? outcomeLabel[state.run.outcome]
-                  : "Run queued.";
-              vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
-            }
-          } catch (waitError) {
-            // Single-caller error reporting: if executeCell or Refresh is already
-            // awaiting this shared observation, that caller owns reporting the error.
-            if (onStopError && claimAttemptError(observation, "stop", waitError)) {
-              onStopError(waitError);
-            }
-          }
-        }
-        return result;
-      })().finally(() => {
-        if (stopInFlight === attempt) {
-          stopInFlight = undefined;
-        }
-      });
-      stopInFlight = attempt;
-    }
-    return stopInFlight;
-  };
-
-  const requestStop = (): Promise<void> => runStopAttempt().then(() => undefined);
-
-  const refreshObservation = async (): Promise<RunStateResult | undefined> => {
-    if (confirmedOutcome) {
-      return confirmedOutcome;
-    }
-    if (terminalRevisionError) {
-      if (claimTerminalRevisionError()) {
-        throw terminalRevisionError;
-      }
-      return undefined;
-    }
-    if (!activeRun || runExpired || runTerminated) {
-      return latestState;
-    }
-    const observation = startObserve("refresh");
-    let state: RunStateResult;
-    try {
-      state = await observation.promise;
-    } catch (waitError) {
-      if (claimAttemptError(observation, "refresh", waitError)) {
-        throw waitError;
-      }
-      return undefined;
-    }
-    if (!runExpired && !runTerminated) {
-      const status = state.pause
-        ? pauseLabel(state.pause.reason)
-        : state.run.outcome
-          ? outcomeLabel[state.run.outcome]
-          : "Run queued.";
-      vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
-    }
-    return state;
-  };
-
-  const entry: ActiveRun = {
-    get runId() {
-      return activeRun?.id;
-    },
-    cancel: requestStop,
-    refresh: refreshObservation,
-    detach: untrack,
-  };
-  notebookRuns.add(entry);
+  const tracker = new RunTracker(
+    cli,
+    session,
+    identity.data,
+    cell.notebook.uri.toString(),
+    activeRuns,
+    execution.token.isCancellationRequested,
+    onStopError,
+  );
   const cancelSubscription = execution.token.onCancellationRequested(() => {
-    void requestStop();
+    void tracker.cancel();
   });
+  let succeeded: boolean | undefined;
 
   try {
-    if (cancelRequested) {
+    if (tracker.isCancelRequested()) {
       vscode.window.setStatusBarMessage(`Turbobook: ${outcomeLabel.canceled}`, 6500);
       return;
     }
     const submitted = await cli.submit(session, identity.data);
-    validateRunIdentity(submitted.run);
-    activeRun = { id: submitted.run.id, started: submitted.run.started ?? false };
-    let finalState: RunStateResult | undefined = recordState(submitted);
-    if (!latchedOutcome()) {
+    let finalState: RunStateResult | undefined = tracker.acceptSubmission(submitted);
+    if (tracker.isActive()) {
       // Process pending cancellation immediately after receiving ANY non-terminal
       // run ID, including runs submitted onto a paused queue.
-      if (cancelRequested) {
-        void runStopAttempt();
+      if (tracker.isCancelRequested()) {
+        void tracker.cancel();
       }
       if (!submitted.pause) {
-        finalState = await observeForExecute(true);
+        finalState = await tracker.observeForExecute(true);
       }
     }
-    if (!latchedOutcome() && !runExpired && !runTerminated && cancelRequested) {
-      const stopResult = await runStopAttempt();
-      const confirmed = latchedOutcome();
-      if (confirmed) {
-        finalState = confirmed;
-      } else if (
-        !runExpired
-        && !runTerminated
-        && stopResult
-        && (stopResult.kind === "interrupt_acknowledged" || stopResult.kind === "already_settled")
-      ) {
-        // Queue resumed or run transitioned out of waiting before Stop arrived:
-        // resume observation via cli.wait and keep tracking until terminal outcome.
-        finalState = await observeForExecute(false);
-      }
-    } else if (stopInFlight) {
-      const stopResult = await stopInFlight;
-      const confirmed = latchedOutcome();
-      if (confirmed) {
-        finalState = confirmed;
-      } else if (
-        !runExpired
-        && !runTerminated
-        && stopResult
-        && (stopResult.kind === "interrupt_acknowledged" || stopResult.kind === "already_settled")
-      ) {
-        finalState = await observeForExecute(false);
-      }
-    }
-    if (terminalRevisionError) {
-      if (claimTerminalRevisionError()) {
-        throw terminalRevisionError;
-      }
-      return;
-    }
+    finalState = await tracker.followUpStop(finalState);
+    tracker.throwIfUnreportedRevisionError();
     if (!finalState) {
       return;
     }
-    finalState = latchedOutcome() ?? recordState(finalState);
-    const { run, pause } = finalState;
+    finalState = tracker.finalizeState(finalState);
+    const { run } = finalState;
     succeeded = outcomeSucceeded(run.outcome);
-    if (!runExpired) {
-      const status = pause ? pauseLabel(pause.reason) : run.outcome ? outcomeLabel[run.outcome] : "Run queued.";
-      vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
+    if (!tracker.isExpired()) {
+      reportStatus(finalState);
     }
     if (run.outcome !== null) {
       const preview = run.outputs.count > 0 ? await cli.preview(session, run.id) : { count: 0, outputs: [] };
@@ -792,15 +878,9 @@ export async function executeCell(
       await execution.replaceOutput(outputs);
     }
   } finally {
-    executionEnded = true;
     cancelSubscription.dispose();
-    // Retain run tracking from server acceptance until a confirmed terminal result,
-    // explicit server `run_not_found` expiry, or explicit user detach — even when
-    // BOTH Stop and observation wait fail transiently.
-    if (!activeRun || latchedOutcome() || runExpired || runTerminated) {
-      untrack();
-    }
-    execution.end(succeeded, Date.now());
+    tracker.markExecutionEnded();
+    execution.end(succeeded ?? tracker.confirmedSucceeded(), Date.now());
   }
 }
 
@@ -833,11 +913,7 @@ export function activate(context: vscode.ExtensionContext): void {
             if (
               item.reason instanceof CliError
               && item.reason.kind === "source_changed"
-              && item.reason.cause
-              && typeof item.reason.cause === "object"
-              && "outcome" in item.reason.cause
-              && (item.reason.cause as { outcome?: unknown }).outcome !== null
-              && (item.reason.cause as { outcome?: unknown }).outcome !== undefined
+              && isTerminalRevisionCause(item.reason.cause)
             ) {
               anyTerminal = true;
             }

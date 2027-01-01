@@ -1,7 +1,7 @@
 //! Copy only visible conversation text. A new provider session starts on first send.
 use super::{
-    AdapterConfig, AgentThread, ThreadStore, TurnContext, TurnRecord, TurnStatus, UserError,
-    host::AgentCall,
+    AdapterConfig, AgentCall, AgentThread, ThreadStore, TurnContext, TurnRecord, TurnStatus,
+    UserError,
 };
 use crate::{
     branches::BranchRequest,
@@ -24,7 +24,7 @@ pub struct ConversationFork {
 
 impl ThreadStore {
     pub fn fork(&self, request: ConversationFork) -> Result<AgentThread> {
-        if let Some(transport) = &self.transport {
+        if let Some(transport) = self.transport() {
             return transport.call(&self.project, AgentCall::Fork(request));
         }
         let ConversationFork {

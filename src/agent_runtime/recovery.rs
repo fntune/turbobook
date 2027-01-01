@@ -1,15 +1,38 @@
 //! Keep the completed turn and its original conversation when ordinary history cannot be written.
-use super::{AgentThread, TurnRecord, UserError, storage::ThreadLease};
+use super::{AgentThread, TurnRecord, UserError, event_log};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read as _},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
+
+pub(super) struct ThreadLease(Option<File>);
+
+impl ThreadLease {
+    pub(super) fn new(file: File) -> Self {
+        Self(Some(file))
+    }
+
+    pub(super) fn unlock(mut self) -> std::io::Result<()> {
+        self.0.take().expect("active thread lock").unlock()
+    }
+}
+
+impl Drop for ThreadLease {
+    fn drop(&mut self) {
+        // A concurrent child can inherit the descriptor until exec.
+        if let Some(file) = self.0.take()
+            && let Err(error) = file.unlock()
+        {
+            eprintln!("Turbobook thread history lock: {error}");
+        }
+    }
+}
 
 // Retain the writer's lease until at least one copy is durable. Another process
 // must not mark this turn interrupted or start another turn from the older history.
@@ -103,14 +126,16 @@ impl ReplyRecovery {
     }
 
     fn validate_folder(&self) -> Result<()> {
-        validate_private_dir(self.root.parent().expect("recovery base"))?;
-        validate_private_dir(&self.root)
+        let msg = "Reply recovery needs a private directory.";
+        event_log::validate_private_dir(self.root.parent().expect("recovery base"), msg)?;
+        event_log::validate_private_dir(&self.root, msg)
     }
 
     pub(super) fn write(&self, row: &AgentThread) -> Result<()> {
         // The desktop data directory exists. Sync each new directory entry.
-        private_dir(self.root.parent().expect("recovery base"))?;
-        private_dir(&self.root)?;
+        let msg = "Reply recovery needs a private directory.";
+        event_log::private_dir_synced(self.root.parent().expect("recovery base"), msg)?;
+        event_log::private_dir_synced(&self.root, msg)?;
         crate::write_atomic(
             &self.root.join(format!("{}.json", row.id)),
             &serde_json::to_vec(row)?,
@@ -231,23 +256,4 @@ fn finished(row: &AgentThread) -> Result<&TurnRecord> {
     Uuid::parse_str(&turn.id).context("invalid recovered turn ID")?;
     ensure!(!turn.running(), "recovered turn is still running");
     Ok(turn)
-}
-
-fn validate_private_dir(path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_dir() && meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::geteuid() },
-        "Reply recovery needs a private directory."
-    );
-    Ok(())
-}
-
-fn private_dir(path: &Path) -> Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => validate_private_dir(path)?,
-        Err(error) => return Err(error.into()),
-    }
-    File::open(path.parent().expect("private state parent"))?.sync_all()?;
-    Ok(())
 }

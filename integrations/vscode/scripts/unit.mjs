@@ -138,7 +138,9 @@ const {
   Cli,
   CliError,
   SessionFiles,
+  deserializeNotebookMetadata,
   executeCell,
+  isSupportedNotebookPath,
   sessionUriForNotebook,
   notebookPathCandidatesFromSessionUri,
   notebookPathFromSessionUri,
@@ -245,6 +247,7 @@ async function testStopFailureKeepsObservingAndAllowsRetry() {
           run: { id: "run-live", cell: "cell-1", revision: 3, started: true, outcome: "interrupted", outputs: { count: 0 } },
           pause: null,
         });
+        return { kind: "interrupt_acknowledged" };
       },
       preview: async () => ({ count: 0, outputs: [] }),
     }),
@@ -308,8 +311,11 @@ async function testPausedQueueCancelDuringSubmitAndTrackingUntilCancelled() {
       stopRun: async (session, runId, started) => {
         stoppedA.push({ session, runId, started });
         return {
-          run: { id: runId, cell: "cell-1", revision: 3, started: false, outcome: "canceled", outputs: { count: 0 } },
-          pause: null,
+          kind: "canceled",
+          state: {
+            run: { id: runId, cell: "cell-1", revision: 3, started: false, outcome: "canceled", outputs: { count: 0 } },
+            pause: null,
+          },
         };
       },
       preview: async () => ({ count: 0, outputs: [] }),
@@ -348,8 +354,11 @@ async function testPausedQueueCancelDuringSubmitAndTrackingUntilCancelled() {
           throw new CliError("Stop failed transiently", "other");
         }
         return {
-          run: { id: "run-paused-b", cell: "cell-1", revision: 3, started: false, outcome: "canceled", outputs: { count: 0 } },
-          pause: null,
+          kind: "canceled",
+          state: {
+            run: { id: "run-paused-b", cell: "cell-1", revision: 3, started: false, outcome: "canceled", outputs: { count: 0 } },
+            pause: null,
+          },
         };
       },
       preview: async () => ({ count: 0, outputs: [] }),
@@ -409,7 +418,7 @@ async function testRevisionMismatchRefusesOutputs() {
           run: { id: "run-rev", cell: "cell-1", revision: 4, started: true, outcome: "succeeded", outputs: { count: 1 } },
           pause: null,
         }),
-        stopRun: async () => {},
+        stopRun: async () => ({ kind: "interrupt_acknowledged" }),
         preview: async () => {
           previewCalled = true;
           return { count: 1, outputs: [{ kind: "complete", output: { type: "stdout", text: "stale" } }] };
@@ -1960,6 +1969,44 @@ async function testOverlappingRefreshOrderingHeadless() {
     assert.equal(await revision(), 7);
     assert.equal(changes.length, 4);
     assert.ok(changes.every((event) => event.type === vscodeMock.FileChangeType.Changed && event.uri === uri));
+
+    // Verify Markdown/SQL deserialization, notebook path filtering, and markup cell execution refusal.
+    const mixed = deserializeNotebookMetadata({
+      id,
+      path: "/analysis.ipynb",
+      cells: [
+        { id: "md", type: "markdown", revision: 1, source: "# Title", outputs: { count: 0 } },
+        { id: "sql", type: "sql", revision: 2, source: "SELECT 1", outputs: { count: 0 } },
+        { id: "py", type: "code", revision: 3, source: "x = 1", outputs: { count: 0 } },
+      ],
+    });
+    assert.equal(mixed.cells[0]?.kind, vscodeMock.NotebookCellKind.Markup);
+    assert.equal(mixed.cells[0]?.languageId, "markdown");
+    assert.equal(mixed.cells[0]?.metadata?.type, "markdown");
+    assert.equal(mixed.cells[1]?.kind, vscodeMock.NotebookCellKind.Code);
+    assert.equal(mixed.cells[1]?.languageId, "sql");
+    assert.equal(mixed.cells[1]?.metadata?.type, "sql");
+    assert.equal(mixed.cells[2]?.kind, vscodeMock.NotebookCellKind.Code);
+    assert.equal(mixed.cells[2]?.languageId, "python");
+    assert.equal(mixed.cells[2]?.metadata?.type, "code");
+    assert.equal(isSupportedNotebookPath("/tmp/demo.tb"), true);
+    assert.equal(isSupportedNotebookPath("/tmp/demo.ipynb"), true);
+    assert.equal(isSupportedNotebookPath("/tmp/demo.py"), false);
+    const { controller } = makeController();
+    await assert.rejects(
+      executeCell(
+        {
+          kind: vscodeMock.NotebookCellKind.Markup,
+          metadata: { id: "md", revision: 1, type: "markdown", sourceDigest: sha256("# Title") },
+          document: { getText: () => "# Title" },
+          notebook: { uri },
+        },
+        controller,
+        files,
+        new Map(),
+      ),
+      /Markdown cells cannot be executed/,
+    );
   } finally {
     subscription.dispose();
     files.dispose();
