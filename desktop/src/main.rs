@@ -11,11 +11,13 @@ mod drive_ui;
 mod find_bar;
 mod notebook;
 mod output;
+mod persistence;
 mod preferences;
 #[cfg(target_os = "macos")]
 mod presentation;
 mod schema_panel;
 mod transcript;
+mod ui_primitives;
 mod variables_panel;
 mod view;
 mod widgets;
@@ -583,6 +585,28 @@ pub(crate) fn open_remote_notebook(
     open_remote_notebook_then(connection, path, None, cx);
 }
 
+enum WindowTarget {
+    Workspace(gpui_kit::Entity<Workspace>),
+    Notebook(gpui_kit::Entity<Notebook>),
+}
+
+fn view_target(root: gpui_kit::AnyView, cx: &App) -> Option<WindowTarget> {
+    let view = match root.downcast::<gpui_kit::base::Root>() {
+        Ok(root) => root.read(cx).view().clone(),
+        Err(other) => other,
+    };
+    if let Ok(workspace) = view.clone().downcast::<Workspace>() {
+        Some(WindowTarget::Workspace(workspace))
+    } else {
+        view.downcast::<Notebook>().ok().map(WindowTarget::Notebook)
+    }
+}
+
+fn window_target(handle: AnyWindowHandle, cx: &App) -> Option<WindowTarget> {
+    let root = handle.downcast::<gpui_kit::base::Root>()?.read(cx).ok()?;
+    view_target(root.view().clone(), cx)
+}
+
 pub(crate) fn open_remote_notebook_then(
     connection: turbobook::hosting::SshConnection,
     path: Option<PathBuf>,
@@ -599,20 +623,12 @@ pub(crate) fn open_remote_notebook_then(
         .active_window()
         .into_iter()
         .chain(cx.windows().into_iter().rev())
-        .find(|handle| {
-            handle
-                .downcast::<gpui_kit::base::Root>()
-                .and_then(|root| root.read(cx).ok())
-                .and_then(|root| root.view().clone().downcast::<Workspace>().ok())
-                .is_some()
-        });
+        .find(|handle| matches!(window_target(*handle, cx), Some(WindowTarget::Workspace(_))));
     if let Some(handle) = target {
         let mut then = then;
         cx.defer(move |cx| {
             let _ = handle.update(cx, |root, window, cx| {
-                if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
-                    && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
-                {
+                if let Some(WindowTarget::Workspace(workspace)) = view_target(root, cx) {
                     let book = workspace.update(cx, |ws, cx| {
                         ws.open_remote_notebook_tab(connection, path, window, cx)
                     });
@@ -639,8 +655,10 @@ type OpenNotebookCallback =
     Box<dyn FnOnce(gpui_kit::Entity<Notebook>, &mut gpui_kit::Window, &mut App)>;
 
 fn workspace_in_window(handle: AnyWindowHandle, cx: &App) -> Option<gpui_kit::Entity<Workspace>> {
-    let root = handle.downcast::<gpui_kit::base::Root>()?.read(cx).ok()?;
-    root.view().clone().downcast::<Workspace>().ok()
+    match window_target(handle, cx) {
+        Some(WindowTarget::Workspace(workspace)) => Some(workspace),
+        _ => None,
+    }
 }
 
 pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallback>, cx: &mut App) {
@@ -717,8 +735,7 @@ fn open_notebook_then_inner(
             cx.defer(move |cx| {
                 let _guard = scope_guard;
                 let _ = handle.update(cx, |root, window, cx| {
-                    if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
-                        && let Ok(book) = root.read(cx).view().clone().downcast::<Notebook>()
+                    if let Some(WindowTarget::Notebook(book)) = view_target(root, cx)
                         && workspace::same_notebook_path(book.read(cx).path.as_deref(), &path)
                     {
                         callback(book, window, cx);
@@ -737,9 +754,7 @@ fn open_notebook_then_inner(
         cx.defer(move |cx| {
             let mut scope_guard = scope_guard;
             let _ = handle.update(cx, |root, window, cx| {
-                if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
-                    && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
-                {
+                if let Some(WindowTarget::Workspace(workspace)) = view_target(root, cx) {
                     let guard = scope_guard.take();
                     workspace.update(cx, |ws, cx| {
                         ws.open_path_in_tab_with_scope(
@@ -782,16 +797,19 @@ fn open_notebook_then_inner(
             for handle in cx.windows() {
                 let done = handle
                     .update(cx, |root, window, cx| {
-                        let Ok(root) = root.downcast::<gpui_kit::base::Root>() else {
-                            return false;
-                        };
-                        let view = root.read(cx).view().clone();
-                        let book = if let Ok(workspace) = view.clone().downcast::<Workspace>() {
-                            workspace.read(cx).find_notebook_by_path(&path, cx)
-                        } else {
-                            view.downcast::<Notebook>().ok().filter(|b| {
-                                workspace::same_notebook_path(b.read(cx).path.as_deref(), &path)
-                            })
+                        let book = match view_target(root, cx) {
+                            Some(WindowTarget::Workspace(workspace)) => {
+                                workspace.read(cx).find_notebook_by_path(&path, cx)
+                            }
+                            Some(WindowTarget::Notebook(book))
+                                if workspace::same_notebook_path(
+                                    book.read(cx).path.as_deref(),
+                                    &path,
+                                ) =>
+                            {
+                                Some(book)
+                            }
+                            _ => None,
                         };
                         let Some(book) = book else {
                             return false;
@@ -883,60 +901,34 @@ fn close_window_handle(handle: AnyWindowHandle, cx: &mut App) {
     // Defer so actions triggered inside an active window's keystroke dispatch
     // (such as Cmd+Q / Cmd+W) never hit a re-entrant window borrow failure.
     cx.defer(move |cx| {
-        let _ = handle.update(cx, |root, window, cx| {
-            match root.downcast::<gpui_kit::base::Root>() {
-                Ok(root) => {
-                    let view = root.read(cx).view().clone();
-                    if let Ok(workspace) = view.clone().downcast::<Workspace>() {
-                        if workspace.update(cx, |ws, cx| ws.ask_close_window(window, cx)) {
-                            window.remove_window();
-                        }
-                    } else if let Ok(notebook) = view.downcast::<Notebook>() {
-                        if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
-                            window.remove_window();
-                        }
-                    } else {
-                        window.remove_window();
-                    }
+        let _ = handle.update(cx, |root, window, cx| match view_target(root, cx) {
+            Some(WindowTarget::Workspace(workspace)) => {
+                if workspace.update(cx, |ws, cx| ws.ask_close_window(window, cx)) {
+                    window.remove_window();
                 }
-                Err(root) => match root.downcast::<Notebook>() {
-                    Ok(notebook) => {
-                        if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
-                            window.remove_window();
-                        }
-                    }
-                    Err(_) => window.remove_window(),
-                },
             }
+            Some(WindowTarget::Notebook(notebook)) => {
+                if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
+                    window.remove_window();
+                }
+            }
+            None => window.remove_window(),
         });
     });
 }
 
 fn close_active_tab_or_window(handle: AnyWindowHandle, cx: &mut App) {
     cx.defer(move |cx| {
-        let _ = handle.update(cx, |root, window, cx| {
-            match root.downcast::<gpui_kit::base::Root>() {
-                Ok(root) => {
-                    let view = root.read(cx).view().clone();
-                    if let Ok(workspace) = view.clone().downcast::<Workspace>() {
-                        workspace.update(cx, |ws, cx| ws.close_active_tab(window, cx));
-                    } else if let Ok(notebook) = view.downcast::<Notebook>() {
-                        if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
-                            window.remove_window();
-                        }
-                    } else {
-                        window.remove_window();
-                    }
-                }
-                Err(root) => match root.downcast::<Notebook>() {
-                    Ok(notebook) => {
-                        if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
-                            window.remove_window();
-                        }
-                    }
-                    Err(_) => window.remove_window(),
-                },
+        let _ = handle.update(cx, |root, window, cx| match view_target(root, cx) {
+            Some(WindowTarget::Workspace(workspace)) => {
+                workspace.update(cx, |ws, cx| ws.close_active_tab(window, cx));
             }
+            Some(WindowTarget::Notebook(notebook)) => {
+                if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
+                    window.remove_window();
+                }
+            }
+            None => window.remove_window(),
         });
     });
 }
@@ -965,8 +957,7 @@ fn with_active_workspace(
     let mut action = Some(action);
     cx.defer(move |cx| {
         let _ = handle.update(cx, |root, window, cx| {
-            if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
-                && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
+            if let Some(WindowTarget::Workspace(workspace)) = view_target(root, cx)
                 && let Some(f) = action.take()
             {
                 workspace.update(cx, |ws, cx| f(ws, window, cx));
@@ -993,16 +984,12 @@ fn with_active_notebook(
     let mut action = Some(action);
     cx.defer(move |cx| {
         let _ = handle.update(cx, |root, window, cx| {
-            let notebook = match root.downcast::<gpui_kit::base::Root>() {
-                Ok(root) => {
-                    let view = root.read(cx).view().clone();
-                    if let Ok(workspace) = view.clone().downcast::<Workspace>() {
-                        Some(workspace.read(cx).active_notebook())
-                    } else {
-                        view.downcast::<Notebook>().ok()
-                    }
+            let notebook = match view_target(root, cx) {
+                Some(WindowTarget::Workspace(workspace)) => {
+                    Some(workspace.read(cx).active_notebook())
                 }
-                Err(root) => root.downcast::<Notebook>().ok(),
+                Some(WindowTarget::Notebook(notebook)) => Some(notebook),
+                None => None,
             };
             if let Some(notebook) = notebook {
                 let f = action.take().unwrap();
@@ -2152,10 +2139,10 @@ mod tests {
             preferences::load(prefs_path, cx).unwrap();
             appearance::init(cx);
             menu(cx);
-            let mut harness = bookmarks::TestBookmarkHarness::new();
+            let mut harness = bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(old_dir.clone(), new_dir.clone());
             // Trigger historical relocation old_dir -> new_dir.
-            let (resolved, _) = harness.acquire_test(&old_dir.join("sibling.tb"));
+            let (resolved, _) = harness.acquire_path(&old_dir.join("sibling.tb"), false);
             assert_eq!(resolved, new_dir.join("sibling.tb"));
             cx.set_global(harness);
             appearance::open_window(
@@ -2232,7 +2219,7 @@ mod tests {
             preferences::load(prefs_path, cx).unwrap();
             appearance::init(cx);
             menu(cx);
-            let mut harness = bookmarks::TestBookmarkHarness::new();
+            let mut harness = bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(old_file.clone(), moved_file.clone());
             harness.register_bookmark(old_dir.clone(), new_dir.clone());
             // Renewal fails so migrated paths live only in memory (`session_aliases`) with NO
@@ -2336,7 +2323,7 @@ mod tests {
             preferences::load(prefs_path.clone(), cx).unwrap();
             appearance::init(cx);
             menu(cx);
-            let mut harness = bookmarks::TestBookmarkHarness::new();
+            let mut harness = bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(path_p.clone(), path_q.clone());
             cx.set_global(harness);
             cx.set_global(workspace_state::WorkspaceState {
@@ -2372,7 +2359,7 @@ mod tests {
                 ws.active_notebook().read(cx).path.as_deref(),
                 &path_p
             ));
-            let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert!(
                 harness.has_persisted_bookmark(&path_q),
                 "moved tab Q must have its own persisted bookmark"
@@ -2394,7 +2381,7 @@ mod tests {
         // Scenario 2: Bookmark persistence FAILS during cold launch -> BOTH Q and P still open,
         // reverse relocation Q -> P is retained, and once persistence recovers both persist together!
         let handle2 = cx.update(|cx| {
-            let mut harness = bookmarks::TestBookmarkHarness::new();
+            let mut harness = bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(path_p.clone(), path_q.clone());
             harness.set_fail_persist(true);
             cx.set_global(harness);
@@ -2424,17 +2411,17 @@ mod tests {
             assert!(ws.find_notebook_by_path(&path_q, cx).is_some());
             assert!(ws.find_notebook_by_path(&path_p, cx).is_some());
             {
-                let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+                let harness = cx.global::<bookmarks::TestBookmarkStore>();
                 assert_eq!(
                     harness.unpersisted_reverse_for(&path_q),
                     Some(path_p.as_path()),
                     "failed persistence on cold launch must retain reverse relocation Q -> P"
                 );
             }
-            cx.global_mut::<bookmarks::TestBookmarkHarness>()
+            cx.global_mut::<bookmarks::TestBookmarkStore>()
                 .set_fail_persist(false);
             bookmarks::record(&path_p, cx);
-            let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert!(harness.has_persisted_bookmark(&path_q));
             assert!(harness.has_persisted_bookmark(&path_p));
         })
@@ -2465,7 +2452,7 @@ mod tests {
             preferences::load(prefs_path, cx).unwrap();
             appearance::init(cx);
             menu(cx);
-            cx.set_global(bookmarks::TestBookmarkHarness::new());
+            cx.set_global(bookmarks::TestBookmarkStore::new());
             cx.open_window(WindowOptions::default(), |_, cx| {
                 cx.new(|cx| Notebook::unconnected(None, cx))
             })
@@ -2505,7 +2492,7 @@ mod tests {
         // 3. When Store bookmark persistence fails, Save As MUST NOT write unbookmarked path to Open Recent.
         window
             .update(cx, |book, w, cx| {
-                cx.global_mut::<bookmarks::TestBookmarkHarness>()
+                cx.global_mut::<bookmarks::TestBookmarkStore>()
                     .set_fail_persist(true);
                 book.saved(
                     Ok(turbobook::protocol::Reply::Saved {
@@ -2517,7 +2504,7 @@ mod tests {
                     w,
                     cx,
                 );
-                cx.global_mut::<bookmarks::TestBookmarkHarness>()
+                cx.global_mut::<bookmarks::TestBookmarkStore>()
                     .set_fail_persist(false);
             })
             .unwrap();
@@ -2618,7 +2605,7 @@ mod tests {
             preferences::load(prefs_path.clone(), cx).unwrap();
             appearance::init(cx);
             menu(cx);
-            let mut harness = bookmarks::TestBookmarkHarness::new();
+            let mut harness = bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(path_a.clone(), path_b.clone());
             harness.register_bookmark(path_b.clone(), path_c.clone());
             cx.set_global(harness);
@@ -2654,7 +2641,7 @@ mod tests {
                 ),
                 "open tab A must resolve to B.tb"
             );
-            let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert_eq!(harness.persisted_entries().get(&path_b), Some(&path_b));
             assert_eq!(harness.persisted_entries().get(&path_c), Some(&path_c));
             assert!(!harness.persisted_entries().contains_key(&path_a));
@@ -2713,7 +2700,7 @@ mod tests {
         turbobook::client::record_recent(&path_b).unwrap();
         let handle2 = cx.update(|cx| {
             menu(cx);
-            let mut harness = bookmarks::TestBookmarkHarness::new();
+            let mut harness = bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(path_a.clone(), path_b.clone());
             harness.register_bookmark(path_b.clone(), path_c.clone());
             harness.mark_unresolved(path_b.clone());
@@ -2739,7 +2726,7 @@ mod tests {
                 .clone()
                 .downcast::<Workspace>()
                 .unwrap();
-            let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert_eq!(
                 harness.persisted_entries().get(&path_b),
                 Some(&path_c),
@@ -2779,7 +2766,7 @@ mod tests {
             preferences::load(prefs_path.clone(), cx).unwrap();
             appearance::init(cx);
             menu(cx);
-            let mut harness = bookmarks::TestBookmarkHarness::with_storage_path(store_path.clone());
+            let mut harness = bookmarks::TestBookmarkStore::with_storage_path(store_path.clone());
             harness.register_bookmark(path_a.clone(), path_b.clone());
             harness.register_bookmark(path_b.clone(), path_c.clone());
             harness.write_initial_storage();
@@ -2847,7 +2834,7 @@ mod tests {
                     cx,
                 );
             });
-            let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert_eq!(
                 harness.persisted_entries().get(&path_b),
                 Some(&path_c),
@@ -2863,7 +2850,7 @@ mod tests {
         .unwrap();
 
         // Verify disk `bookmarks.json` STILL preserves `B -> C` untouched!
-        let disk_after_save = bookmarks::TestBookmarkHarness::from_storage_path(store_path.clone());
+        let disk_after_save = bookmarks::TestBookmarkStore::from_storage_path(store_path.clone());
         assert_eq!(
             disk_after_save.persisted_entries().get(&path_b),
             Some(&path_c)
@@ -2876,7 +2863,7 @@ mod tests {
         // 3. Simulated relaunch once B becomes resolvable again -> B resolves cleanly to C!
         let handle_relaunch = cx.update(|cx| {
             menu(cx);
-            let reloaded = bookmarks::TestBookmarkHarness::from_storage_path(store_path.clone());
+            let reloaded = bookmarks::TestBookmarkStore::from_storage_path(store_path.clone());
             cx.set_global(reloaded);
             cx.set_global(workspace_state::WorkspaceState {
                 open_tabs: vec![workspace_state::SavedTab {
@@ -2908,7 +2895,7 @@ mod tests {
                 cx.global::<Documents>().recent.contains(&path_c),
                 "once B becomes resolvable again on relaunch, B must resolve to C"
             );
-            let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert_eq!(harness.persisted_entries().get(&path_c), Some(&path_c));
             assert_eq!(harness.persisted_entries().get(&path_b), Some(&path_b));
         })
@@ -2953,7 +2940,7 @@ mod tests {
             preferences::load(prefs_path.clone(), cx).unwrap();
             appearance::init(cx);
             menu(cx);
-            let mut harness = bookmarks::TestBookmarkHarness::with_storage_path(store_path.clone());
+            let mut harness = bookmarks::TestBookmarkStore::with_storage_path(store_path.clone());
             harness.register_bookmark(path_a.clone(), path_b.clone());
             harness.register_bookmark(path_b.clone(), path_c.clone());
             harness.write_initial_storage();
@@ -2983,7 +2970,7 @@ mod tests {
                 ws.read(cx).active_notebook().read(cx).path.as_deref(),
                 &path_b
             ));
-            let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert_eq!(
                 harness.persisted_entries().get(&path_b),
                 Some(&path_c),
@@ -3007,7 +2994,7 @@ mod tests {
                     cx,
                 );
             });
-            let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert_eq!(
                 harness.persisted_entries().get(&path_b),
                 Some(&path_c),
@@ -3017,7 +3004,7 @@ mod tests {
         .unwrap();
 
         // Disk bookmark file & stale `native-recent.json` reflect Phase 1 only!
-        let disk_phase1 = bookmarks::TestBookmarkHarness::from_storage_path(store_path.clone());
+        let disk_phase1 = bookmarks::TestBookmarkStore::from_storage_path(store_path.clone());
         assert_eq!(disk_phase1.persisted_entries().get(&path_b), Some(&path_c));
         assert_eq!(disk_phase1.persisted_entries().get(&path_a), Some(&path_b));
         assert_eq!(disk_phase1.persisted_entries().get(&path_c), Some(&path_c));
@@ -3031,7 +3018,7 @@ mod tests {
         //    held: recent entry B MUST still resolve to C (NOT A)!
         let handle_crash_relaunch = cx.update(|cx| {
             menu(cx);
-            let reloaded = bookmarks::TestBookmarkHarness::from_storage_path(store_path.clone());
+            let reloaded = bookmarks::TestBookmarkStore::from_storage_path(store_path.clone());
             cx.set_global(reloaded);
             cx.set_global(workspace_state::WorkspaceState {
                 open_tabs: vec![workspace_state::SavedTab {
@@ -3083,15 +3070,14 @@ mod tests {
                 retry_pending_recent_migrations(cx),
                 "releasing native-recent.lock must allow pending recent migration + Phase 2 commit"
             );
-            let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert_eq!(harness.persisted_entries().get(&path_b), Some(&path_b));
             assert_eq!(harness.persisted_entries().get(&path_c), Some(&path_c));
             assert!(!harness.persisted_entries().contains_key(&path_a));
             assert_eq!(harness.persistable_path(&path_b), path_b);
         });
         assert_eq!(turbobook::client::recent().unwrap(), vec![path_c.clone()]);
-        let disk_after_retry =
-            bookmarks::TestBookmarkHarness::from_storage_path(store_path.clone());
+        let disk_after_retry = bookmarks::TestBookmarkStore::from_storage_path(store_path.clone());
         assert_eq!(
             disk_after_retry.persisted_entries().get(&path_b),
             Some(&path_b)
@@ -3109,7 +3095,7 @@ mod tests {
         turbobook::client::record_recent(&path_b).unwrap();
         let handle_final = cx.update(|cx| {
             menu(cx);
-            let reloaded = bookmarks::TestBookmarkHarness::from_storage_path(store_path.clone());
+            let reloaded = bookmarks::TestBookmarkStore::from_storage_path(store_path.clone());
             cx.set_global(reloaded);
             cx.set_global(workspace_state::WorkspaceState {
                 open_tabs: vec![workspace_state::SavedTab {
@@ -3125,7 +3111,7 @@ mod tests {
         cx.run_until_parked();
 
         cx.update_window(handle_final, |_, _, cx| {
-            let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert_eq!(harness.persisted_entries().get(&path_b), Some(&path_b));
             assert_eq!(harness.persisted_entries().get(&path_c), Some(&path_c));
             assert!(!harness.persisted_entries().contains_key(&path_a));

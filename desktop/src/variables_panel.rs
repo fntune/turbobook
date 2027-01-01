@@ -19,6 +19,7 @@ use crate::{
     appearance::{Colors, PaneTab},
     connection::{explain, request},
     notebook::Notebook,
+    ui_primitives::{format_size_bytes, format_type_badge},
 };
 
 #[derive(Default)]
@@ -66,29 +67,6 @@ pub(crate) fn filter_variables<'a>(vars: &'a [VarInfo], query: &str) -> Vec<&'a 
                 })
         })
         .collect()
-}
-
-pub(crate) fn format_type_badge(var: &VarInfo) -> String {
-    match var.shape.as_deref().filter(|s| !s.is_empty()) {
-        Some(shape) => format!("{} {shape}", var.type_name),
-        None => var.type_name.clone(),
-    }
-}
-
-pub(crate) fn format_size_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = 1024.0 * 1024.0;
-    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if b < MB {
-        format!("{:.1} KB", b / KB)
-    } else if b < GB {
-        format!("{:.1} MB", b / MB)
-    } else {
-        format!("{:.2} GB", b / GB)
-    }
 }
 
 pub(crate) fn delete_variable_code(name: &str) -> Option<String> {

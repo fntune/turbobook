@@ -10,101 +10,7 @@ use gpui_kit::{App, Global, Pixels, px};
 use serde::{Deserialize, Serialize};
 use turbobook::lsp::LspBackend;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum PersistOutcome {
-    /// Preferences were atomically replaced on disk and the parent directory was fsynced cleanly.
-    Synced,
-    /// Preferences were atomically replaced on disk (`replaced == true`), so the newly saved
-    /// settings are committed on disk and in memory even though parent-directory `sync_all` failed.
-    ReplacedWithoutDirSync(String),
-}
-
-impl PersistOutcome {
-    pub(crate) fn durability_warning(&self) -> Option<&str> {
-        match self {
-            Self::Synced => None,
-            Self::ReplacedWithoutDirSync(warning) => Some(warning.as_str()),
-        }
-    }
-
-    pub(crate) fn into_durability_warning(self) -> Option<String> {
-        match self {
-            Self::Synced => None,
-            Self::ReplacedWithoutDirSync(warning) => Some(warning),
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PreferencesSaveFault {
-    /// Fail before atomic file replacement (`replaced == false`).
-    PreReplace,
-    /// Atomically replace the preferences file on disk (`replaced == true`), then fail
-    /// parent-directory `sync_all()`.
-    PostReplaceDirSync,
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static PREFERENCES_SAVE_FAULT: std::cell::RefCell<Option<(PathBuf, PreferencesSaveFault)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn inject_preferences_save_fault(path: PathBuf, fault: PreferencesSaveFault) {
-    PREFERENCES_SAVE_FAULT.with(|slot| {
-        *slot.borrow_mut() = Some((path, fault));
-    });
-}
-
-#[cfg(test)]
-fn take_preferences_save_fault(path: &Path) -> Option<PreferencesSaveFault> {
-    PREFERENCES_SAVE_FAULT.with(|slot| {
-        let matches = slot
-            .borrow()
-            .as_ref()
-            .is_some_and(|(target, _)| target == path);
-        if matches {
-            slot.borrow_mut().take().map(|(_, fault)| fault)
-        } else {
-            None
-        }
-    })
-}
-
-fn write_preferences_checked(
-    path: &Path,
-    bytes: &[u8],
-) -> std::result::Result<(), turbobook::storage::AtomicWriteError> {
-    #[cfg(test)]
-    if let Some(fault) = take_preferences_save_fault(path) {
-        match fault {
-            PreferencesSaveFault::PreReplace => {
-                return Err(turbobook::storage::AtomicWriteError {
-                    replaced: false,
-                    external_conflict: false,
-                    source: anyhow::anyhow!(
-                        "injected pre-replace failure writing {}",
-                        path.display()
-                    ),
-                });
-            }
-            PreferencesSaveFault::PostReplaceDirSync => {
-                turbobook::storage::write_atomic_checked(path, bytes)?;
-                return Err(turbobook::storage::AtomicWriteError {
-                    replaced: true,
-                    external_conflict: false,
-                    source: anyhow::anyhow!(
-                        "injected post-replace parent-dir sync_all failure for {}",
-                        path.display()
-                    ),
-                });
-            }
-        }
-    }
-    turbobook::storage::write_atomic_checked(path, bytes)
-}
+pub(crate) use crate::persistence::PersistOutcome;
 
 pub(crate) const DEFAULT_FONT_SIZE: u8 = 13;
 pub(crate) const MIN_FONT_SIZE: u8 = 11;
@@ -453,23 +359,9 @@ impl Preferences {
             );
         }
         let bytes = serde_json::to_vec_pretty(&self)?;
-        match write_preferences_checked(&path, &bytes) {
-            Ok(()) => {
-                cx.set_global(self);
-                Ok(PersistOutcome::Synced)
-            }
-            Err(err) if err.replaced => {
-                let warning = format!(
-                    "Saved settings to {}, but parent directory sync failed: {:#}",
-                    path.display(),
-                    err.source
-                );
-                eprintln!("Turbobook preferences: {warning}");
-                cx.set_global(self);
-                Ok(PersistOutcome::ReplacedWithoutDirSync(warning))
-            }
-            Err(err) => Err(err.source),
-        }
+        let outcome = crate::persistence::write_atomic_persisted(&path, &bytes, "settings")?;
+        cx.set_global(self);
+        Ok(outcome)
     }
 }
 
@@ -515,7 +407,10 @@ mod tests {
 
             // 2. Pre-replace failure (`replaced == false`): returns Err and retains old
             //    preferences both in memory and on disk!
-            inject_preferences_save_fault(settings_path.clone(), PreferencesSaveFault::PreReplace);
+            crate::persistence::inject_save_fault(
+                settings_path.clone(),
+                crate::persistence::SaveFault::PreReplace,
+            );
             let mut failed = Preferences::current(cx);
             failed.theme = ThemePreference::Dark;
             let err = failed
@@ -537,9 +432,9 @@ mod tests {
 
             // 3. Post-replace dir-fsync failure (`replaced == true`): keeps newly committed
             //    preferences in memory & on disk AND reports durability warning separately!
-            inject_preferences_save_fault(
+            crate::persistence::inject_save_fault(
                 settings_path.clone(),
-                PreferencesSaveFault::PostReplaceDirSync,
+                crate::persistence::SaveFault::PostReplaceDirSync,
             );
             let mut committed = Preferences::current(cx);
             committed.theme = ThemePreference::Dark;

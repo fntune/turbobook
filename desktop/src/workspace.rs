@@ -2459,16 +2459,7 @@ fn resolve_project(path: &Path, explicit: Option<&Path>, cx: &App) -> Option<Pat
 }
 
 pub(crate) fn same_notebook_path(existing: Option<&Path>, candidate: &Path) -> bool {
-    let Some(existing) = existing else {
-        return false;
-    };
-    if existing == candidate {
-        return true;
-    }
-    match (fs::canonicalize(existing), fs::canonicalize(candidate)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
+    existing.is_some_and(|existing| crate::persistence::same_canonical_path(existing, candidate))
 }
 
 pub(crate) fn is_ipynb_path(path: &Path) -> bool {
@@ -2894,7 +2885,7 @@ mod tests {
 
             #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
             {
-                let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+                let mut harness = crate::bookmarks::TestBookmarkStore::new();
                 harness.register_bookmark(old_dir.clone(), new_dir.clone());
                 cx.set_global(harness);
             }
@@ -2959,7 +2950,7 @@ mod tests {
 
                 // Security-scoped resource is active once and stays active until the last tab AND project release it.
                 assert_eq!(
-                    cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                    cx.global::<crate::bookmarks::TestBookmarkStore>()
                         .active_scope_count(),
                     1
                 );
@@ -2969,7 +2960,7 @@ mod tests {
                 ws.finish_tab_closed(&first, w, cx);
                 assert_eq!(ws.tabs.len(), 1);
                 assert_eq!(
-                    cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                    cx.global::<crate::bookmarks::TestBookmarkStore>()
                         .active_scope_count(),
                     1
                 );
@@ -2977,7 +2968,7 @@ mod tests {
                 // Removing project folder while tab 1 still uses it keeps the scope alive via tab 1.
                 ws.remove_project_folder(new_dir.clone(), cx);
                 assert_eq!(
-                    cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                    cx.global::<crate::bookmarks::TestBookmarkStore>()
                         .active_scope_count(),
                     1
                 );
@@ -2986,7 +2977,7 @@ mod tests {
                 ws.tabs[0]._file_scope = None;
                 ws.tabs[0]._project_scope = None;
                 assert_eq!(
-                    cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                    cx.global::<crate::bookmarks::TestBookmarkStore>()
                         .active_scope_count(),
                     0
                 );
@@ -3011,7 +3002,7 @@ mod tests {
             let mut prefs = Preferences::default();
             prefs.project_folders.push(proj.clone());
             cx.set_global(prefs);
-            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            let mut harness = crate::bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(proj.clone(), proj.clone());
             harness.register_bookmark(file_a.clone(), file_a.clone());
             harness.register_bookmark(file_b.clone(), file_b.clone());
@@ -3033,13 +3024,13 @@ mod tests {
         win.update(cx, |ws, w, cx| {
             // Both project root and file_a are actively scoped.
             assert_eq!(
-                cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                cx.global::<crate::bookmarks::TestBookmarkStore>()
                     .active_scope_count(),
                 2
             );
             assert!(
-                cx.global::<crate::bookmarks::TestBookmarkHarness>()
-                    .stops
+                cx.global::<crate::bookmarks::TestBookmarkStore>()
+                    .stops()
                     .lock()
                     .unwrap()
                     .is_empty()
@@ -3053,12 +3044,12 @@ mod tests {
             ws.sync_tab_project(&book, Some(proj.clone()), w, cx);
 
             // file_a's file guard MUST have been released, file_b's acquired, and proj retained!
-            let harness = cx.global::<crate::bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<crate::bookmarks::TestBookmarkStore>();
             assert_eq!(
-                harness.stops.lock().unwrap().as_slice(),
+                harness.stops().lock().unwrap().as_slice(),
                 std::slice::from_ref(&file_a)
             );
-            assert!(harness.starts.lock().unwrap().contains(&file_b));
+            assert!(harness.starts().lock().unwrap().contains(&file_b));
             assert_eq!(harness.active_scope_count(), 2);
         })
         .unwrap();
@@ -3085,7 +3076,7 @@ mod tests {
             prefs.project_folders.push(old_dir.clone());
             cx.set_global(prefs);
 
-            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            let mut harness = crate::bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(old_dir.clone(), new_dir.clone());
             // Explicitly simulate renewal failure on the renamed bookmark!
             harness.set_fail_all_renewals(true);
@@ -3126,7 +3117,7 @@ mod tests {
                 &b_new
             ));
             assert_eq!(
-                cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                cx.global::<crate::bookmarks::TestBookmarkStore>()
                     .active_scope_count(),
                 1
             );
@@ -3200,15 +3191,16 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let path_p = dir.path().join("demo.tb");
-        let path_q = dir.path().join("moved.tb");
+        let root = dir.path().canonicalize().unwrap();
+        let path_p = root.join("demo.tb");
+        let path_q = root.join("moved.tb");
         fs::write(&path_p, "{}").unwrap();
         fs::write(&path_q, "{}").unwrap();
 
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(Preferences::default());
-            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            let mut harness = crate::bookmarks::TestBookmarkStore::new();
             // Historical bookmark P -> Q whose renewal fails.
             harness.register_bookmark(path_p.clone(), path_q.clone());
             harness.set_fail_all_renewals(true);
@@ -3227,7 +3219,7 @@ mod tests {
         // Reset harness to simulate saved tab restoring Q first (P -> Q renewal failed), then
         // user later bookmarking replacement file P and opening it as a second tab!
         cx.update(|cx| {
-            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            let mut harness = crate::bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(path_p.clone(), path_q.clone());
             harness.set_fail_all_renewals(true);
             cx.set_global(harness);
@@ -3278,8 +3270,8 @@ mod tests {
         // Also verify Workspace::new_restored_offline_with_launch_paths NEVER re-runs
         // historical relocation on an explicit LaunchPath even when saved tabs restore a
         // relocated folder right before the launch_paths loop!
-        let old_dir = dir.path().join("old_launch");
-        let new_dir = dir.path().join("new_launch");
+        let old_dir = root.join("old_launch");
+        let new_dir = root.join("new_launch");
         fs::create_dir_all(&old_dir).unwrap();
         fs::create_dir_all(&new_dir).unwrap();
         let saved_sibling = new_dir.join("sibling.tb");
@@ -3290,7 +3282,7 @@ mod tests {
         fs::write(&relocated_picked, "{}").unwrap();
 
         let launch_item = cx.update(|cx| {
-            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            let mut harness = crate::bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(old_dir.clone(), new_dir.clone());
             harness.set_fail_persist(true);
             cx.set_global(harness);
@@ -3364,7 +3356,7 @@ mod tests {
             };
             cx.set_global(prefs);
 
-            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            let mut harness = crate::bookmarks::TestBookmarkStore::new();
             // Rename chain for tabs: B.tb -> C.tb, A.tb -> B.tb
             harness.register_bookmark(file_a.clone(), file_b.clone());
             harness.register_bookmark(file_b.clone(), file_c.clone());
@@ -3422,7 +3414,7 @@ mod tests {
             );
 
             // Persisted bookmark table must have been committed atomically with B, C, proj_b, proj_c.
-            let harness = cx.global::<crate::bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<crate::bookmarks::TestBookmarkStore>();
             assert_eq!(harness.persisted_entries().get(&file_b), Some(&file_b));
             assert_eq!(harness.persisted_entries().get(&file_c), Some(&file_c));
             assert!(!harness.persisted_entries().contains_key(&file_a));
@@ -3450,7 +3442,7 @@ mod tests {
             };
             cx.set_global(prefs);
 
-            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            let mut harness = crate::bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(proj_a.clone(), proj_b.clone());
             harness.register_bookmark(proj_b.clone(), proj_c.clone());
             cx.set_global(harness);
@@ -3501,7 +3493,7 @@ mod tests {
             };
             cx.set_global(prefs);
 
-            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            let mut harness = crate::bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(file_a.clone(), file_b.clone());
             harness.register_bookmark(file_b.clone(), file_c.clone());
             harness.register_bookmark(proj_a.clone(), proj_b.clone());
@@ -3543,7 +3535,7 @@ mod tests {
                 assert_eq!(ws.active, 0, "active_tab_path A.tb must resolve to B.tb");
 
                 // Original persisted bookmark entries preserved untouched when persistence fails!
-                let harness = cx.global::<crate::bookmarks::TestBookmarkHarness>();
+                let harness = cx.global::<crate::bookmarks::TestBookmarkStore>();
                 assert_eq!(harness.persisted_entries().get(&file_a), Some(&file_b));
                 assert_eq!(harness.persisted_entries().get(&file_b), Some(&file_c));
                 let snap = ws.snapshot_state(cx);
@@ -3571,7 +3563,7 @@ mod tests {
             gpui_kit::init(cx);
             cx.set_global(Preferences::default());
             let mut harness =
-                crate::bookmarks::TestBookmarkHarness::with_storage_path(store_path.clone());
+                crate::bookmarks::TestBookmarkStore::with_storage_path(store_path.clone());
             harness.register_bookmark(file_a.clone(), file_b.clone());
             harness.register_bookmark(file_b.clone(), file_c.clone());
             harness.write_initial_storage();
@@ -3596,9 +3588,9 @@ mod tests {
         };
 
         // Inject a post-replace parent-directory `sync_all()` failure (`replaced == true`).
-        crate::bookmarks::inject_bookmark_save_fault(
+        crate::persistence::inject_save_fault(
             store_path.clone(),
-            crate::bookmarks::BookmarkSaveFault::PostReplaceDirSync,
+            crate::persistence::SaveFault::PostReplaceDirSync,
         );
 
         let win = cx.open_window(size(px(900.), px(600.)), |w, cx| {
@@ -3616,7 +3608,7 @@ mod tests {
                     ws.tabs[1].notebook.read(cx).path.as_deref(),
                     &file_c
                 ));
-                let harness = cx.global::<crate::bookmarks::TestBookmarkHarness>();
+                let harness = cx.global::<crate::bookmarks::TestBookmarkStore>();
                 assert!(
                     harness
                         .last_durability_error()
@@ -3640,7 +3632,7 @@ mod tests {
 
         // Simulate full app restart reloading bookmarks + workspace from disk!
         cx.update(|cx| {
-            let reloaded = crate::bookmarks::TestBookmarkHarness::from_storage_path(store_path);
+            let reloaded = crate::bookmarks::TestBookmarkStore::from_storage_path(store_path);
             assert_eq!(reloaded.persisted_entries().get(&file_b), Some(&file_b));
             assert_eq!(reloaded.persisted_entries().get(&file_c), Some(&file_c));
             assert!(!reloaded.persisted_entries().contains_key(&file_a));
@@ -3692,7 +3684,7 @@ mod tests {
             };
             cx.set_global(prefs);
 
-            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            let mut harness = crate::bookmarks::TestBookmarkStore::new();
             // Rename chain: B -> C, A -> B while bookmark persistence fails!
             harness.register_bookmark(proj_a.clone(), proj_b.clone());
             harness.register_bookmark(proj_b.clone(), proj_c.clone());
@@ -3717,14 +3709,14 @@ mod tests {
             assert_eq!(ws.projects(cx), vec![proj_b.clone(), proj_c.clone()]);
 
             // BOTH B and C MUST keep live security-scoped access handles (neither dropped!).
-            let harness = cx.global::<crate::bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<crate::bookmarks::TestBookmarkStore>();
             assert_eq!(
                 harness.active_scope_count(),
                 2,
                 "both resolved project folders B and C must retain live access scopes"
             );
             assert!(
-                harness.stops.lock().unwrap().is_empty(),
+                harness.stops().lock().unwrap().is_empty(),
                 "C's security-scoped handle must not be dropped during ensure_project_bookmarks"
             );
 
@@ -3745,7 +3737,7 @@ mod tests {
                     "expected notebook in proj_c (must not be hidden!), got {discovered:?}"
                 );
                 assert_eq!(
-                    cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                    cx.global::<crate::bookmarks::TestBookmarkStore>()
                         .active_scope_count(),
                     2
                 );
@@ -3811,14 +3803,14 @@ mod tests {
         win.update(cx, |ws1, _, cx| {
             ws1.project_scopes.clear();
             ws1.tabs.clear();
-            let harness = cx.global::<crate::bookmarks::TestBookmarkHarness>();
+            let harness = cx.global::<crate::bookmarks::TestBookmarkStore>();
             assert_eq!(
                 harness.active_scope_count(),
                 2,
                 "Window 2 must still hold live scopes for BOTH B and C after Window 1 releases its scopes"
             );
             assert!(
-                harness.stops.lock().unwrap().is_empty(),
+                harness.stops().lock().unwrap().is_empty(),
                 "neither B nor C may stop while Window 2 still holds its own ScopeGuards"
             );
         })
@@ -3827,7 +3819,7 @@ mod tests {
         // Once bookmark persistence recovers and both B and C are recorded, migration persists
         // Preferences cleanly to [B, C] across windows while keeping both folders live!
         win2.update(cx, |ws2, _, cx| {
-            cx.global_mut::<crate::bookmarks::TestBookmarkHarness>()
+            cx.global_mut::<crate::bookmarks::TestBookmarkStore>()
                 .set_fail_persist(false);
             crate::bookmarks::record(&proj_b, cx);
             crate::bookmarks::record(&proj_c, cx);
@@ -3879,7 +3871,7 @@ mod tests {
             fs::remove_file(&writable_settings_file).unwrap();
             fs::create_dir_all(&writable_settings_file).unwrap();
 
-            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            let mut harness = crate::bookmarks::TestBookmarkStore::new();
             // Rename chain: A -> B, B -> C while BOTH bookmark and preference writes fail!
             harness.register_bookmark(proj_a.clone(), proj_b.clone());
             harness.register_bookmark(proj_b.clone(), proj_c.clone());
@@ -3930,8 +3922,8 @@ mod tests {
                 "failed project removal must NOT release Window 2's security-scoped reference for C"
             );
             assert!(
-                cx.global::<crate::bookmarks::TestBookmarkHarness>()
-                    .stops
+                cx.global::<crate::bookmarks::TestBookmarkStore>()
+                    .stops()
                     .lock()
                     .unwrap()
                     .is_empty(),
@@ -4011,7 +4003,7 @@ mod tests {
         win1.update(cx, |ws1, _, cx| {
             ws1.project_scopes.remove(&proj_c);
             assert_eq!(
-                cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                cx.global::<crate::bookmarks::TestBookmarkStore>()
                     .active_scope_count(),
                 1,
                 "only B should remain active after C is removed and Window 1 releases its scope"
@@ -4050,7 +4042,7 @@ mod tests {
             fs::remove_file(&settings_file).unwrap();
             fs::create_dir_all(&settings_file).unwrap();
 
-            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            let mut harness = crate::bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(proj_a.clone(), proj_b.clone());
             harness.register_bookmark(proj_b.clone(), proj_c.clone());
             harness.set_fail_persist(true);
@@ -4128,7 +4120,7 @@ mod tests {
             // Dropping Window 1's scope for B leaves C active (1 remaining active scope).
             ws1.project_scopes.remove(&proj_b);
             assert_eq!(
-                cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                cx.global::<crate::bookmarks::TestBookmarkStore>()
                     .active_scope_count(),
                 1,
                 "C must remain active after removing B and releasing Window 1's scope for B"

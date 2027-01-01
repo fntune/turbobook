@@ -1,7 +1,7 @@
 //! Read variable metadata once per form. The input holds the full selection,
 //! including names that a marked cell will create on its next run.
 use super::*;
-use crate::variables_panel::format_type_badge;
+use crate::ui_primitives::format_type_badge;
 use gpui_kit::{component::Selectable as _, uniform_list};
 use serde::Deserialize;
 use turbobook::{guided::ExploreOp, protocol::VarInfo};

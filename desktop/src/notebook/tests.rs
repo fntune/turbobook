@@ -2343,22 +2343,6 @@ fn cell_collapse_yank_paste_split_merge_and_export_ergonomics(cx: &mut TestAppCo
             .unwrap();
     }
 
-    // Pure split/merge helpers handle line boundaries & UTF-8 cleanly.
-    assert_eq!(
-        split_source_at("a = 1\nb = 2", 6),
-        ("a = 1".into(), "b = 2".into())
-    );
-    assert_eq!(
-        split_source_at("a = 1\nb = 2", 5),
-        ("a = 1".into(), "b = 2".into())
-    );
-    assert_eq!(
-        split_source_at("héllo world", 6),
-        ("héllo".into(), " world".into())
-    );
-    assert_eq!(merge_sources_pair("a = 1", "b = 2"), "a = 1\nb = 2");
-    assert_eq!(merge_sources_pair("", "b = 2"), "b = 2");
-
     // Export formatters produce valid .ipynb, .py, .md, and zero-radius .html.
     let cells = vec![
         StoredCell::new_with_kind(CellKind::Markdown, "# Demo\nHello <world>".into()),
@@ -5383,17 +5367,17 @@ fn delete_and_undo_reconciles_retained_conflict_and_keeps_via_edit_not_add(
 
             // "Keep my edits" MUST submit CellSubmission::Edit (updating row-0 at rev 2),
             // NEVER CellSubmission::Add (which would create a duplicate cell)!
-            let submission = book
-                .plan_resolve_draft_keep_submission("row-0", cx)
-                .expect("keep submission must be planned");
+            book.test_connected_override = true;
+            book.test_submitted_cells.clear();
+            book.resolve_draft("row-0", true, w, cx);
             assert_eq!(
-                submission,
-                CellSubmission::Edit {
+                book.test_submitted_cells,
+                vec![CellSubmission::Edit {
                     cell: "row-0".into(),
                     revision: 2,
                     source: "my_local_draft".into(),
                     run: None,
-                }
+                }]
             );
 
             // "Use latest" adopts the restored cell instead of discarding/deleting the field!
@@ -7190,14 +7174,17 @@ fn late_delete_reply_after_undo_preserves_reconciled_conflict_preview(cx: &mut T
                 Some("restored_by_undo = 7"),
                 "late Delete reply must not reset reconciled conflict preview text to None"
             );
+            book.test_connected_override = true;
+            book.test_submitted_cells.clear();
+            book.resolve_draft("row-0", true, w, cx);
             assert_eq!(
-                book.plan_resolve_draft_keep_submission("row-0", cx),
-                Some(CellSubmission::Edit {
+                book.test_submitted_cells,
+                vec![CellSubmission::Edit {
                     cell: "row-0".into(),
                     revision: 2,
                     source: "my_post_delete_edit = 42".into(),
                     run: None,
-                })
+                }]
             );
 
             // 4. Clean cell restored at newer revision 2 also ignores late Delete reply completely.
@@ -14363,4 +14350,83 @@ fn drive_pull_empty_saved_cell_never_reattaches_historical_in_session_run(cx: &m
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn streaming_burst_into_capped_transcript_skips_notebook_notify(cx: &mut TestAppContext) {
+    use std::{cell::Cell as Counter, rc::Rc};
+
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(state(1, "x = 1"), w, cx);
+        book.enter_now("cell", true, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    let owner = OutputOwner::Run { id: "run-1".into() };
+    let token_1 = Arc::new(());
+    window
+        .update(cx, |book, w, cx| {
+            let entry = book.outputs.entry(owner.clone()).or_default();
+            entry.pending = Some(token_1.clone());
+            let initial = (0..15).map(|i| format!("line {i}\n")).collect::<String>();
+            book.complete_output(
+                &owner,
+                &token_1,
+                Ok(vec![PresentedOutput::Stream(
+                    StreamChannel::Stdout,
+                    initial.into(),
+                )]),
+                w,
+                cx,
+            );
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let notify_count = Rc::new(Counter::new(0));
+    let _obs = window
+        .update(cx, |_, _, cx| {
+            let count = notify_count.clone();
+            let entity = cx.entity();
+            App::observe(cx, &entity, move |_, _| count.set(count.get() + 1))
+        })
+        .unwrap();
+
+    let token_2 = Arc::new(());
+    window
+        .update(cx, |book, w, cx| {
+            let entry = book.outputs.get_mut(&owner).unwrap();
+            entry.pending = Some(token_2.clone());
+            book.complete_output(
+                &owner,
+                &token_2,
+                Ok(vec![PresentedOutput::Stream(
+                    StreamChannel::Stdout,
+                    "burst line 16\nburst line 17\n".into(),
+                )]),
+                w,
+                cx,
+            );
+        })
+        .unwrap();
+
+    assert_eq!(
+        notify_count.get(),
+        0,
+        "streaming burst into an already-capped TranscriptPane must not invalidate Notebook"
+    );
+    window
+        .update(cx, |book, _, _| {
+            let copied = book
+                .copy_cell_output_text(&OutputRange {
+                    owner: owner.clone(),
+                    count: 2,
+                })
+                .unwrap();
+            assert!(copied.contains("burst line 17"));
+        })
+        .unwrap();
 }

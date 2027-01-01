@@ -172,12 +172,11 @@ const TITLE_BAR_HEIGHT: f32 = 40.;
 const SPACE: f32 = 12.;
 const TIGHT_SPACE: f32 = 8.;
 
+pub(crate) use crate::ui_primitives::output_button;
+use crate::ui_primitives::row;
+
 fn label(text: impl Into<SharedString>, color: Hsla) -> Div {
     div().text_sm().text_color(color).child(text.into())
-}
-
-fn row() -> Div {
-    div().flex().items_center().gap(px(TIGHT_SPACE))
 }
 
 fn column() -> Div {
@@ -1035,24 +1034,6 @@ fn render_json_node(
             );
         }
     }
-}
-
-pub(crate) fn output_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    colors: Colors,
-) -> gpui_kit::Stateful<Div> {
-    div()
-        .id(id)
-        .role(gpui_kit::Role::Button)
-        .aria_label(label)
-        .focusable()
-        .tab_stop(true)
-        .cursor_pointer()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(gpui_kit::transparent_black())
-        .focus_visible(|s| s.border_color(colors.accent))
 }
 
 fn preview_table(
