@@ -960,6 +960,31 @@ pub(crate) struct Recovery {
     pub unknown_runs: Vec<String>,
 }
 
+/// RAII advisory file lock that explicitly calls `File::unlock()` on `Drop`.
+///
+/// Explicit `unlock()` releases the open file description's `flock` immediately even if a
+/// concurrent `fork()` duplicated the file descriptor before `exec()`, preventing inherited-FD
+/// lock leaks across subprocess launches.
+#[derive(Debug)]
+pub struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lock_guard(path: &Path) -> Result<FileLock> {
+    lock(path).map(FileLock)
+}
+
+pub(crate) fn lock_guard_with_deadline(
+    path: &Path,
+    deadline: std::time::Instant,
+) -> Result<FileLock> {
+    lock_with_deadline(path, deadline).map(FileLock)
+}
+
 pub(crate) fn lock(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -1079,7 +1104,7 @@ fn update_recent(state: &Path, opened: Option<&Path>) -> Result<Vec<Recent>> {
     }
 
     fs::create_dir_all(state)?;
-    let _lock = lock(&state.join("native-recent.lock"))?;
+    let _lock = lock_guard(&state.join("native-recent.lock"))?;
     let mut entries = match (opened, read_optional(&index)?) {
         (None, Some(entries)) => return Ok(entries),
         (Some(_), Some(entries)) => entries,
@@ -1134,7 +1159,7 @@ pub(crate) fn rewrite_recent_atomic_in(
         return Ok(false);
     }
     fs::create_dir_all(state)?;
-    let _lock = lock_with_deadline(
+    let _lock = lock_guard_with_deadline(
         &state.join("native-recent.lock"),
         Instant::now() + lock_timeout,
     )?;
@@ -1551,6 +1576,31 @@ mod tests {
         let (unchanged, unchanged_sha) = read_notebook(&path)?;
         assert_eq!(unchanged_sha, sha_before_3);
         assert_eq!(unchanged.cells[0].source, "x = 'initial'");
+        Ok(())
+    }
+
+    #[test]
+    fn file_lock_unlocks_on_drop_even_with_duplicated_fd() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lock_path = dir.path().join("test.lock");
+        let guard = lock_guard(&lock_path)?;
+        // Simulate a forked child holding a duplicated descriptor to the same open file
+        // description before exec().
+        let inherited_fd = guard.0.try_clone()?;
+
+        // While guard is held, another independent open cannot acquire the lock.
+        let probe = OpenOptions::new().read(true).write(true).open(&lock_path)?;
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        // Dropping FileLock calls unlock() explicitly, releasing the lock even though
+        // `inherited_fd` is still open.
+        drop(guard);
+        probe.try_lock()?;
+        probe.unlock()?;
+        drop(inherited_fd);
         Ok(())
     }
 }

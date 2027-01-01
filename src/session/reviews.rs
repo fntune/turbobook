@@ -312,7 +312,7 @@ impl Session {
         action: &ExploreOp,
         actor: &str,
     ) -> Result<(String, WorkerRpcKind), Fault> {
-        if self.recovery.is_some() || self.active.is_some() {
+        if self.recovery.pending.is_some() || self.queue.active.is_some() {
             return Err(Fault::conflict(
                 "Resolve recovery or wait for the current run before inspecting the runtime.",
             ));
@@ -350,12 +350,15 @@ impl Session {
         self.ensure_worker()?;
         let request_id = new_id();
         let mut payload = serde_json::to_value(action).context("encode exploration operation")?;
-        if matches!(self.backend, crate::colab::KernelBackend::Sandbox)
-            && matches!(action, ExploreOp::CreateExploration { .. })
+        if matches!(
+            self.supervisor.backend,
+            crate::colab::KernelBackend::Sandbox
+        ) && matches!(action, ExploreOp::CreateExploration { .. })
         {
             payload["sandbox"] = false.into(); // The parent is already in a restricted container.
         }
-        self.worker
+        self.supervisor
+            .worker
             .as_mut()
             .context("No Python worker")?
             .exploration_request(&request_id, &payload)?;
@@ -377,13 +380,13 @@ impl Session {
     }
 
     fn track_colab_kernel_request(&mut self, request_id: &str) {
-        if self.backend.is_colab() {
+        if self.supervisor.backend.is_colab() {
             self.guided.colab_kernel_requests.insert(request_id.into());
         }
     }
 
     pub(super) fn request_exploration_close(&mut self, id: &str) -> Result<()> {
-        if let Some(worker) = &self.worker {
+        if let Some(worker) = &self.supervisor.worker {
             let request_id = new_id();
             worker.exploration_request(
                 &request_id,
@@ -401,7 +404,7 @@ impl Session {
         actor: &str,
     ) -> Result<(), Fault> {
         let (request_id, kind) = self.dispatch_exploration(action, actor)?;
-        self.pending_worker_rpcs.insert(
+        self.supervisor.pending_worker_rpcs.insert(
             request_id,
             PendingWorkerRpc {
                 kind,
@@ -728,17 +731,18 @@ impl Session {
     pub(super) fn end_agent_turn(&mut self, turn: &str, cancel: bool, actor: &str) -> Response {
         if cancel {
             let pending: Vec<_> = self
+                .queue
                 .pending
                 .iter()
-                .filter(|id| self.runs[*id].actor == actor)
+                .filter(|id| self.runs[*id].run.actor == actor)
                 .cloned()
                 .collect();
             for id in pending {
                 self.cancel(&id, actor)?;
             }
-            if let Some(id) = &self.active
-                && self.runs[id].actor == actor
-                && let Some(worker) = &self.worker
+            if let Some(id) = &self.queue.active
+                && self.runs[id].run.actor == actor
+                && let Some(worker) = &self.supervisor.worker
             {
                 worker.interrupt()?;
             }
@@ -846,7 +850,7 @@ impl Session {
         else {
             return Ok(None);
         };
-        if self.recovery.is_some() {
+        if self.recovery.pending.is_some() {
             return Err(Fault::conflict(
                 "resolve pending notebook recovery before making changes",
             ));
@@ -1147,7 +1151,7 @@ impl Session {
         let saved = self.ensure_notebook_saved(actor).and_then(|()| {
             if self.config.path.is_none() {
                 self.checkpoint()?;
-                self.checkpoint_required = false;
+                self.recovery.checkpoint_required = false;
             }
             Ok(())
         });
@@ -1155,7 +1159,7 @@ impl Session {
             self.notebook.cells = before.cells;
             self.revisions = before.revisions;
             self.revision -= 1;
-            self.checkpoint_required = self.checkpoint().is_err();
+            self.recovery.checkpoint_required = self.checkpoint().is_err();
             return Err(error);
         }
         self.record_all_current_revisions();

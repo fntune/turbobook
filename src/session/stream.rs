@@ -485,9 +485,10 @@ impl Session {
                 .map(|cell| self.cell_state(cell))
                 .collect(),
             runs: self
+                .queue
                 .order
                 .iter()
-                .map(|id| self.run_state(&self.runs[id]))
+                .map(|id| self.run_state(&self.runs[id].run))
                 .collect(),
         }))
     }
@@ -525,25 +526,28 @@ impl Session {
             python: self.config.python.clone(),
             revision: self.revision,
             saved_revision: self.saved,
-            active: self.active.clone(),
-            pending: self.pending.iter().cloned().collect(),
+            active: self.queue.active.clone(),
+            pending: self.queue.pending.iter().cloned().collect(),
             pause: self.current_pause(),
             drafts: self.draft_ids(),
-            editor_count: self.editors.len(),
-            recovery_available: self.recovery.is_some(),
-            recovered_drafts: self.recovered_drafts.clone(),
-            unknown_runs: self.unknown_runs.clone(),
-            stdin_prompt: self.stdin_prompt.clone(),
-            kernel_pid: self.kernel_pid,
-            kernel_rss_bytes: self.kernel_rss_bytes,
-            python_version: self.python_version.clone(),
+            editor_count: self.presence.editors.len(),
+            recovery_available: self.recovery.pending.is_some(),
+            recovered_drafts: self.presence.recovered_drafts.clone(),
+            unknown_runs: self.recovery.unknown_runs.clone(),
+            stdin_prompt: self.supervisor.stdin_prompt.clone(),
+            kernel_pid: self.supervisor.kernel_pid,
+            kernel_rss_bytes: self.supervisor.kernel_rss_bytes,
+            python_version: self.supervisor.python_version.clone(),
             vars_generation: self.vars_generation,
-            backend: self.backend.clone(),
+            backend: self.supervisor.backend.clone(),
             drive,
-            draft_generation: self.draft_generation,
-            kernel_generation: self.kernel_generation,
-            drive_sync_in_flight: self.drive_sync_in_flight,
-            drive_sync_operation_id: self.drive_sync_operation_id.clone(),
+            draft_generation: self.presence.draft_generation,
+            kernel_generation: self.supervisor.kernel_generation,
+            drive_sync_in_flight: self.exclusive_op.is_drive_sync(),
+            drive_sync_operation_id: self
+                .exclusive_op
+                .drive_sync_operation_id()
+                .map(str::to_owned),
             last_drive_pull_outcome: self.last_drive_pull_outcome.clone(),
         }
     }
@@ -588,21 +592,8 @@ impl Session {
     }
 
     pub(super) fn run_state(&self, run: &Run) -> RunState {
-        RunState {
-            id: run.id.clone(),
-            cell: run.cell.clone(),
-            revision: run.revision,
-            source: run.source.clone(),
-            actor: Actor {
-                id: run.actor.clone(),
-                kind: self.run_actor_kinds[&run.id],
-            },
-            started: run.started,
-            outcome: run.outcome,
-            outputs: Self::run_output_range(run),
-            duration_ms: run.duration_ms,
-            kernel_generation: self.run_kernel_generations.get(&run.id).copied(),
-        }
+        let record = &self.runs[&run.id];
+        record.to_run_state(Self::run_output_range(run))
     }
 
     pub(super) fn run_reply(&self, id: &str) -> Result<Reply, Fault> {
@@ -691,7 +682,7 @@ impl Session {
             return chunk;
         }
         let outputs = match &key.0 {
-            OutputOwner::Run { id } => self.runs.get(id).map(|run| &run.outputs),
+            OutputOwner::Run { id } => self.runs.get(id).map(|record| &record.run.outputs),
             OutputOwner::Cell { id, .. } => self
                 .notebook
                 .cells

@@ -494,9 +494,27 @@ pub struct LspDiagnostic {
     pub message: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum DocumentSyncState {
+    #[default]
+    Unopened,
+    Open {
+        version: i32,
+    },
+}
+
+impl DocumentSyncState {
+    fn version(self) -> i32 {
+        match self {
+            Self::Unopened => 0,
+            Self::Open { version } => version,
+        }
+    }
+}
+
 struct SharedState {
     shadow: ShadowDocument,
-    document_version: i32,
+    document_sync: DocumentSyncState,
     diagnostics: HashMap<String, Vec<LspDiagnostic>>,
     diagnostics_version: u64,
     diagnostics_doc_version: Option<i32>,
@@ -517,8 +535,6 @@ pub struct LspClient {
     reader: Option<JoinHandle<()>>,
     next_id: AtomicI64,
     document_uri: String,
-    document_version: i32,
-    document_opened: bool,
     request_timeout: Duration,
     server_capabilities: Value,
     shutdown_done: bool,
@@ -571,7 +587,7 @@ impl LspClient {
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let shared = Arc::new(Mutex::new(SharedState {
             shadow: ShadowDocument::default(),
-            document_version: 0,
+            document_sync: DocumentSyncState::Unopened,
             diagnostics: HashMap::new(),
             diagnostics_version: 0,
             diagnostics_doc_version: None,
@@ -599,8 +615,6 @@ impl LspClient {
             reader: Some(reader),
             next_id: AtomicI64::new(1),
             document_uri,
-            document_version: 0,
-            document_opened: false,
             request_timeout,
             server_capabilities: Value::Null,
             shutdown_done: false,
@@ -698,42 +712,50 @@ impl LspClient {
     pub fn sync_cells(&mut self, cells: Vec<(String, String)>) -> Result<()> {
         let shadow = ShadowDocument::new(cells);
         let text = shadow.text().to_owned();
-        self.document_version += 1;
-        {
+        let (was_opened, version) = {
             let mut state = self
                 .shared
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
+            let was_opened = matches!(state.document_sync, DocumentSyncState::Open { .. });
+            let version = state.document_sync.version() + 1;
             state.shadow = shadow;
-            state.document_version = self.document_version;
+            state.document_sync = DocumentSyncState::Open { version };
             // Invalidate pre-edit diagnostics immediately so slow LSP responses (>400ms)
             // never cause callers to observe stale diagnostics from a previous version.
             state.diagnostics.clear();
             state.diagnostics_doc_version = None;
             state.unverified_diagnostics = None;
             self.diag_notify.notify_all();
-        }
+            (was_opened, version)
+        };
 
-        if !self.document_opened {
-            self.send_notification(
+        if !was_opened {
+            if let Err(err) = self.send_notification(
                 "textDocument/didOpen",
                 json!({
                     "textDocument": {
                         "uri": self.document_uri,
                         "languageId": "python",
-                        "version": self.document_version,
+                        "version": version,
                         "text": text,
                     }
                 }),
-            )?;
-            self.document_opened = true;
+            ) {
+                let mut state = self
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                state.document_sync = DocumentSyncState::Unopened;
+                return Err(err);
+            }
         } else {
             self.send_notification(
                 "textDocument/didChange",
                 json!({
                     "textDocument": {
                         "uri": self.document_uri,
-                        "version": self.document_version,
+                        "version": version,
                     },
                     "contentChanges": [{
                         "text": text,
@@ -811,7 +833,10 @@ impl LspClient {
             .shared
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if state.diagnostics_doc_version == Some(state.document_version) {
+        if matches!(
+            state.document_sync,
+            DocumentSyncState::Open { version } if state.diagnostics_doc_version == Some(version)
+        ) {
             state.diagnostics.clone()
         } else if let Some(unverified) = &state.unverified_diagnostics {
             unverified.clone()
@@ -830,8 +855,11 @@ impl LspClient {
             .shared
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        (state.diagnostics_doc_version == Some(state.document_version))
-            .then(|| state.diagnostics.clone())
+        matches!(
+            state.document_sync,
+            DocumentSyncState::Open { version } if state.diagnostics_doc_version == Some(version)
+        )
+        .then(|| state.diagnostics.clone())
     }
 
     /// Return the latest unversioned `publishDiagnostics` payload tracked separately as
@@ -887,7 +915,8 @@ impl LspClient {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         loop {
-            if guard.document_version == target_doc_version
+            let current_version = guard.document_sync.version();
+            if current_version == target_doc_version
                 && guard.diagnostics_doc_version == Some(target_doc_version)
             {
                 return DiagnosticsWaitResult::Ready(guard.diagnostics.clone());
@@ -895,7 +924,7 @@ impl LspClient {
             if guard.closed {
                 return DiagnosticsWaitResult::Closed;
             }
-            if guard.document_version > target_doc_version {
+            if current_version > target_doc_version {
                 return DiagnosticsWaitResult::Pending;
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -910,7 +939,7 @@ impl LspClient {
                 .unwrap_or_else(|poison| poison.into_inner());
             guard = next_guard;
             if wait_res.timed_out() {
-                if guard.document_version == target_doc_version
+                if guard.document_sync.version() == target_doc_version
                     && guard.diagnostics_doc_version == Some(target_doc_version)
                 {
                     return DiagnosticsWaitResult::Ready(guard.diagnostics.clone());
@@ -925,7 +954,11 @@ impl LspClient {
 
     /// Current monotonically increasing shadow document version sent to the LSP server.
     pub fn document_version(&self) -> i32 {
-        self.document_version
+        self.shared
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .document_sync
+            .version()
     }
 
     /// Monotonically increasing counter incremented each time
@@ -1196,9 +1229,10 @@ fn handle_publish_diagnostics(
     };
 
     let mut state = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+    let current_version = state.document_sync.version();
     let notification_version = params.get("version").and_then(Value::as_i64);
     if let Some(version) = notification_version
-        && version != i64::from(state.document_version)
+        && version != i64::from(current_version)
     {
         return;
     }
@@ -1252,7 +1286,7 @@ fn handle_publish_diagnostics(
 
     if notification_version.is_some() {
         state.diagnostics = mapped;
-        state.diagnostics_doc_version = Some(state.document_version);
+        state.diagnostics_doc_version = Some(current_version);
         state.unverified_diagnostics = None;
     } else {
         // Track unversioned publishDiagnostics separately as unverified; NEVER stamp
@@ -2128,7 +2162,7 @@ while True:
         let doc_uri = "file:///work/__turbobook_shadow__.py";
         let shared = Arc::new(Mutex::new(SharedState {
             shadow: ShadowDocument::from_cells([("c1", "x = 1"), ("c2", "y = bad")]),
-            document_version: 2,
+            document_sync: DocumentSyncState::Open { version: 2 },
             diagnostics: HashMap::new(),
             diagnostics_version: 0,
             diagnostics_doc_version: None,

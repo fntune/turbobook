@@ -687,6 +687,20 @@ pub fn main() -> i32 {
     }
 }
 
+struct CliContext {
+    notebook: Option<PathBuf>,
+    session: Option<String>,
+    python: Option<PathBuf>,
+    actor: String,
+}
+
+impl CliContext {
+    fn connect(&self) -> Result<Client> {
+        Client::connect(self.notebook.as_deref(), self.session.as_deref())
+            .map(|client| client.named(self.actor.clone()))
+    }
+}
+
 fn execute(
     command: Command,
     notebook: Option<PathBuf>,
@@ -694,20 +708,22 @@ fn execute(
     python: Option<PathBuf>,
     actor: String,
 ) -> Result<i32> {
-    let connect = || {
-        Client::connect(notebook.as_deref(), session.as_deref())
-            .map(|client| client.named(actor.clone()))
+    let ctx = CliContext {
+        notebook,
+        session,
+        python,
+        actor,
     };
     match command {
         Command::Checkpoint { command } => request(
-            &connect()?,
+            &ctx.connect()?,
             Request::Branch {
                 action: command.into(),
             },
             false,
         ),
         Command::Branch { command } => request(
-            &connect()?,
+            &ctx.connect()?,
             Request::Branch {
                 action: command.into(),
             },
@@ -736,300 +752,8 @@ fn execute(
             };
             print("analytics", json!(status))
         }
-        Command::Session {
-            command:
-                SessionCommand::Start {
-                    file,
-                    sandbox,
-                    metadata,
-                    colab,
-                    gpu,
-                    tpu,
-                    high_mem,
-                    runtime,
-                },
-        } => {
-            ensure!(
-                file.is_none() || notebook.is_none(),
-                "specify one notebook path"
-            );
-            let kernel_target =
-                build_start_kernel_target(sandbox, runtime, gpu, tpu, colab, high_mem)?;
-            let client = Client::open(
-                file.or(notebook).as_deref(),
-                Lifetime::Headless,
-                python.as_deref(),
-            )?;
-            if let Some(target) = kernel_target {
-                client.switch_backend(target).with_context(|| {
-                    let active_backend = get_snapshot(&client)
-                        .map(|snapshot| snapshot.backend.kind_name())
-                        .unwrap_or("unknown");
-                    format!(
-                        "session {} remains active on backend '{active_backend}'",
-                        client.id()
-                    )
-                })?;
-            }
-            session_status(&client, metadata, false)
-        }
-        Command::Session {
-            command: SessionCommand::List,
-        } => {
-            let mut sessions = Vec::new();
-            for client in Client::list()? {
-                if let Ok(Reply::Snapshot(snapshot)) = client.call(Request::Snapshot) {
-                    sessions.push(snapshot);
-                }
-            }
-            print("sessions", json!(sessions))
-        }
-        Command::Session {
-            command: SessionCommand::Status { metadata, previews },
-        } => session_status(&connect()?, metadata, previews),
-        Command::Session {
-            command: SessionCommand::Restart { run_all, detach },
-        } => {
-            let client = connect()?;
-            if run_all {
-                if let Some(python) = python.as_deref() {
-                    let python = Some(std::path::absolute(python)?);
-                    client.call(Request::RestartKernel { python })?.checked()?;
-                }
-                request(&client, Request::RestartAndRunAll, !detach)
-            } else {
-                let python = python.as_deref().map(std::path::absolute).transpose()?;
-                request(&client, Request::RestartKernel { python }, false)
-            }
-        }
-        Command::Session {
-            command: SessionCommand::Stop { force },
-        } => request(&connect()?, Request::Stop { force }, false),
-        Command::Cell { command } => {
-            let client = connect()?;
-            match command {
-                CellCommand::List => {
-                    let snapshot = get_snapshot(&client)?;
-                    print(
-                        "cells",
-                        json!({"revision": snapshot.revision, "cells": snapshot.cells, "drafts": snapshot.drafts}),
-                    )
-                }
-                CellCommand::Get { id, metadata } => request(
-                    &client,
-                    if metadata {
-                        Request::GetCellRevision { id }
-                    } else {
-                        Request::GetCell { id }
-                    },
-                    false,
-                ),
-                CellCommand::Locate { number } => {
-                    request(&client, Request::GetCellRevisionAt { number }, false)
-                }
-                CellCommand::Table { id, output } => {
-                    export_result(&client, OutputTarget::Cell { id }, output, None)
-                }
-                CellCommand::Export { id, output, file } => {
-                    export_result(&client, OutputTarget::Cell { id }, output, Some(file))
-                }
-                CellCommand::Add {
-                    stdin,
-                    kind,
-                    index,
-                    run,
-                    request_id,
-                    detach,
-                } => request(
-                    &client,
-                    Request::Add {
-                        kind: kind.into(),
-                        source: read_source(stdin)?,
-                        index,
-                        run: request_id,
-                    },
-                    run && !detach,
-                ),
-                CellCommand::Edit {
-                    id,
-                    revision,
-                    stdin,
-                    run,
-                    request_id,
-                    detach,
-                } => request(
-                    &client,
-                    Request::Edit {
-                        cell: id,
-                        revision,
-                        source: read_source(stdin)?,
-                        run: request_id,
-                    },
-                    run && !detach,
-                ),
-                CellCommand::SetType { id, revision, kind } => request(
-                    &client,
-                    Request::SetCellKind {
-                        cell: id,
-                        revision,
-                        kind: kind.into(),
-                    },
-                    false,
-                ),
-                CellCommand::Delete { id, revision } => {
-                    request(&client, Request::Delete { cell: id, revision }, false)
-                }
-                CellCommand::Clear { id, all } => request(
-                    &client,
-                    Request::ClearOutputs {
-                        cell: if all { None } else { id },
-                    },
-                    false,
-                ),
-                CellCommand::Move {
-                    id,
-                    revision,
-                    to,
-                    up,
-                    down,
-                } => {
-                    let target = if let Some(index) = to {
-                        MoveTarget::Index { index }
-                    } else if up {
-                        MoveTarget::Up
-                    } else if down {
-                        MoveTarget::Down
-                    } else {
-                        unreachable!("clap requires one of --to, --up, --down")
-                    };
-                    request(
-                        &client,
-                        Request::MoveCell {
-                            cell: id,
-                            revision,
-                            target,
-                        },
-                        false,
-                    )
-                }
-                CellCommand::Duplicate { id, revision } => request(
-                    &client,
-                    Request::DuplicateCell { cell: id, revision },
-                    false,
-                ),
-                CellCommand::Split {
-                    id,
-                    offset,
-                    revision,
-                } => request(
-                    &client,
-                    Request::SplitCell {
-                        id,
-                        offset,
-                        expected_revision: revision,
-                    },
-                    false,
-                ),
-                CellCommand::Merge { id, revision } => request(
-                    &client,
-                    Request::MergeCells {
-                        id,
-                        expected_revision: revision,
-                    },
-                    false,
-                ),
-                CellCommand::Collapse {
-                    id,
-                    collapsed,
-                    output_collapsed,
-                } => request(
-                    &client,
-                    Request::SetCellCollapsed {
-                        id,
-                        collapsed,
-                        output_collapsed,
-                    },
-                    false,
-                ),
-                CellCommand::SqlMeta {
-                    id,
-                    connection,
-                    into,
-                } => request(
-                    &client,
-                    Request::SetSqlMeta {
-                        id,
-                        connection,
-                        into,
-                        expected_revision: None,
-                    },
-                    false,
-                ),
-                CellCommand::Undo => request(&client, Request::UndoStructure, false),
-                CellCommand::Redo => request(&client, Request::RedoStructure, false),
-                CellCommand::Run {
-                    id,
-                    revision,
-                    request_id,
-                    detach,
-                    metadata,
-                } => request(
-                    &client,
-                    if metadata {
-                        Request::RunMetadata {
-                            cell: id,
-                            revision,
-                            request_id,
-                        }
-                    } else {
-                        Request::Run {
-                            cell: id,
-                            revision,
-                            request_id,
-                        }
-                    },
-                    !detach,
-                ),
-                CellCommand::RunAll { request_id, detach } => request(
-                    &client,
-                    Request::RunRange {
-                        scope: RunScope::All,
-                        cell: None,
-                        request_id,
-                        expected_cells: None,
-                    },
-                    !detach,
-                ),
-                CellCommand::RunAbove {
-                    id,
-                    request_id,
-                    detach,
-                } => request(
-                    &client,
-                    Request::RunRange {
-                        scope: RunScope::Above,
-                        cell: Some(id),
-                        request_id,
-                        expected_cells: None,
-                    },
-                    !detach,
-                ),
-                CellCommand::RunBelow {
-                    id,
-                    request_id,
-                    detach,
-                } => request(
-                    &client,
-                    Request::RunRange {
-                        scope: RunScope::Below,
-                        cell: Some(id),
-                        request_id,
-                        expected_cells: None,
-                    },
-                    !detach,
-                ),
-            }
-        }
+        Command::Session { command } => execute_session(command, &ctx),
+        Command::Cell { command } => execute_cell(command, &ctx.connect()?),
         Command::Review { id, decision } => {
             use turbobook::guided::Decision;
             let req = match (id, decision.as_deref()) {
@@ -1046,7 +770,7 @@ fn execute(
                     },
                 },
             };
-            request(&connect()?, req, false)
+            request(&ctx.connect()?, req, false)
         }
         Command::Eval {
             stdin,
@@ -1064,66 +788,21 @@ fn execute(
                     request_id,
                 }
             };
-            request(&connect()?, req, !detach)
+            request(&ctx.connect()?, req, !detach)
         }
-        Command::Run { command } => {
-            let client = connect()?;
-            match command {
-                RunCommand::List => request(&client, Request::Runs, false),
-                RunCommand::History { id, cell, before } => {
-                    let query = match id {
-                        Some(id) => Request::GetExecution { id },
-                        None => Request::ExecutionHistory { cell, before },
-                    };
-                    request(&client, query, false)
-                }
-                RunCommand::Get { id } => request(&client, Request::GetRun { id }, false),
-                RunCommand::Preview { id } => request(&client, Request::RunPreview { id }, false),
-                RunCommand::Wait { id, metadata } => request(
-                    &client,
-                    if metadata {
-                        Request::GetRunState { id }
-                    } else {
-                        Request::GetRun { id }
-                    },
-                    true,
-                ),
-                RunCommand::Keep { id } => request(&client, Request::Keep { id }, false),
-                RunCommand::Resolve {
-                    pause,
-                    choice,
-                    revision,
-                } => request(
-                    &client,
-                    Request::Resolve {
-                        pause,
-                        choice: choice.into(),
-                        revision,
-                    },
-                    false,
-                ),
-                RunCommand::Interrupt { id } => request(&client, Request::Interrupt { id }, false),
-                RunCommand::Cancel { id } => request(&client, Request::Cancel { id }, false),
-                RunCommand::Table { id, output } => {
-                    export_result(&client, OutputTarget::Run { id }, output, None)
-                }
-                RunCommand::Export { id, output, file } => {
-                    export_result(&client, OutputTarget::Run { id }, output, Some(file))
-                }
-            }
-        }
+        Command::Run { command } => execute_run(command, &ctx.connect()?),
         Command::Queue {
             command: Some(QueueCommand::Resume { pause }),
-        } => request(&connect()?, Request::Resume { pause }, false),
+        } => request(&ctx.connect()?, Request::Resume { pause }, false),
         Command::Queue { command: None } => {
-            let snapshot = get_snapshot(&connect()?)?;
+            let snapshot = get_snapshot(&ctx.connect()?)?;
             print(
                 "queue",
                 json!({"active": snapshot.active, "pending": snapshot.pending, "pause": snapshot.pause}),
             )
         }
         Command::Watch { mut after } => {
-            let client = connect()?;
+            let client = ctx.connect()?;
             drain_events(&client, &mut after)?;
             let mut subscription = client.subscribe(Some(Cursor {
                 session: client.id().into(),
@@ -1150,7 +829,7 @@ fn execute(
         } => {
             let path = path.as_deref().map(std::path::absolute).transpose()?;
             request(
-                &connect()?,
+                &ctx.connect()?,
                 Request::Save {
                     revision,
                     path,
@@ -1182,11 +861,11 @@ fn execute(
             )?;
             print("exported", json!(report))
         }
-        Command::Vars => request(&connect()?, Request::Variables, false),
+        Command::Vars => request(&ctx.connect()?, Request::Variables, false),
         Command::Connections => {
-            if notebook.is_some() || session.is_some() {
-                request(&connect()?, Request::Connections, false)
-            } else if let Ok(client) = connect() {
+            if ctx.notebook.is_some() || ctx.session.is_some() {
+                request(&ctx.connect()?, Request::Connections, false)
+            } else if let Ok(client) = ctx.connect() {
                 request(&client, Request::Connections, false)
             } else {
                 let configs = turbobook::connections::list_effective_connections()?;
@@ -1199,7 +878,7 @@ fn execute(
             connection,
             refresh,
         } => request(
-            &connect()?,
+            &ctx.connect()?,
             Request::IntrospectSchema {
                 connection,
                 refresh,
@@ -1207,7 +886,7 @@ fn execute(
             false,
         ),
         Command::Complete { cell, line, col } => request(
-            &connect()?,
+            &ctx.connect()?,
             Request::Complete {
                 cell,
                 line,
@@ -1217,8 +896,8 @@ fn execute(
             false,
         ),
         Command::Verify { file } => {
-            let chosen = if python.is_some() {
-                python
+            let chosen = if ctx.python.is_some() {
+                ctx.python
             } else if let Some(client) = Client::for_notebook(&file)? {
                 let candidate = get_snapshot(&client)?.python;
                 (!candidate.as_os_str().is_empty()).then_some(candidate)
@@ -1231,129 +910,470 @@ fn execute(
             Ok(if passed { 0 } else { 1 })
         }
         Command::Recover { choice } => request(
-            &connect()?,
+            &ctx.connect()?,
             Request::Recover {
                 restore: matches!(choice, RecoveryChoice::Restore),
             },
             false,
         ),
-        Command::Colab { command } => match command {
-            ColabCommand::Auth {
-                login,
-                logout,
-                import_oauth,
-            } => {
-                if let Some(src) = import_oauth {
-                    let dest = turbobook::colab::import_oauth_client_json(&src)?;
-                    print("colab_oauth_imported", json!({"path": dest}))
-                } else if logout {
-                    let res = turbobook::colab::auth_logout(python.as_deref())?;
-                    print("colab_auth", res)
-                } else if login {
-                    let res = turbobook::colab::auth_oauth_login(python.as_deref())?;
-                    print("colab_auth", res)
-                } else {
-                    let status = turbobook::colab::auth_status(python.as_deref())?;
-                    print("colab_auth", json!(status))
+        Command::Colab { command } => execute_colab(command, &ctx),
+        Command::Drive { command } => execute_drive(command, &ctx),
+    }
+}
+
+fn execute_session(command: SessionCommand, ctx: &CliContext) -> Result<i32> {
+    match command {
+        SessionCommand::Start {
+            file,
+            sandbox,
+            metadata,
+            colab,
+            gpu,
+            tpu,
+            high_mem,
+            runtime,
+        } => {
+            ensure!(
+                file.is_none() || ctx.notebook.is_none(),
+                "specify one notebook path"
+            );
+            let kernel_target =
+                build_start_kernel_target(sandbox, runtime, gpu, tpu, colab, high_mem)?;
+            let notebook_path = file.as_deref().or(ctx.notebook.as_deref());
+            let client = Client::open(notebook_path, Lifetime::Headless, ctx.python.as_deref())?;
+            if let Some(target) = kernel_target {
+                client.switch_backend(target).with_context(|| {
+                    let active_backend = get_snapshot(&client)
+                        .map(|snapshot| snapshot.backend.kind_name())
+                        .unwrap_or("unknown");
+                    format!(
+                        "session {} remains active on backend '{active_backend}'",
+                        client.id()
+                    )
+                })?;
+            }
+            session_status(&client, metadata, false)
+        }
+        SessionCommand::List => {
+            let mut sessions = Vec::new();
+            for client in Client::list()? {
+                if let Ok(Reply::Snapshot(snapshot)) = client.call(Request::Snapshot) {
+                    sessions.push(snapshot);
                 }
             }
-            ColabCommand::Specs => {
-                let specs = turbobook::colab::list_specs(python.as_deref())?;
-                print("colab_specs", json!(specs))
-            }
-            ColabCommand::Runtimes => {
-                let runtimes = turbobook::colab::list_runtimes(python.as_deref())?;
-                print("colab_runtimes", json!(runtimes))
-            }
-            ColabCommand::Start { gpu, tpu, high_mem } => {
-                let spec = if let Some(accel) = gpu {
-                    turbobook::colab::parse_gpu_accelerator_spec(&accel, high_mem)?
-                } else if let Some(accel) = tpu {
-                    turbobook::colab::parse_tpu_accelerator_spec(&accel, high_mem)?
-                } else {
-                    turbobook::colab::ColabRuntimeSpec::cpu(high_mem)
-                };
-                let rt = turbobook::colab::create_runtime(python.as_deref(), &spec)?;
-                print("colab_runtime", json!(rt))
-            }
-            ColabCommand::Stop { runtime } => {
-                let deleted = turbobook::colab::delete_runtime(python.as_deref(), &runtime)?;
-                print("colab_stopped", json!({"deleted": deleted}))
-            }
-            ColabCommand::Attach { runtime } => {
-                let target = if runtime.eq_ignore_ascii_case("local") {
-                    let python = python.as_deref().map(std::path::absolute).transpose()?;
-                    turbobook::colab::KernelTarget::Local { python }
-                } else {
-                    turbobook::colab::KernelTarget::ColabExisting {
-                        runtime_name: runtime,
-                    }
-                };
-                request(&connect()?, Request::SwitchBackend { target }, false)
-            }
-            ColabCommand::Upload { local, remote } => {
-                let local_path = std::path::absolute(&local)?;
-                request(
-                    &connect()?,
-                    Request::ColabUpload {
-                        local_path,
-                        remote_path: remote,
-                    },
-                    false,
-                )
-            }
-            ColabCommand::Download { remote, local } => {
-                let local_path = std::path::absolute(&local)?;
-                request(
-                    &connect()?,
-                    Request::ColabDownload {
-                        remote_path: remote,
-                        local_path,
-                    },
-                    false,
-                )
-            }
-        },
-        Command::Drive { command } => match command {
-            DriveCommand::List { query, limit } => {
-                let files = turbobook::drive::list_drive_notebooks(
-                    python.as_deref(),
-                    query.as_deref(),
-                    limit,
-                )?;
-                print("drive_files", json!(files))
-            }
-            DriveCommand::Open { target, dir } => {
-                match turbobook::drive::open_drive_notebook(
-                    python.as_deref(),
-                    &target,
-                    dir.as_deref(),
-                ) {
-                    Ok(report) => print("drive_opened", json!(report)),
-                    Err(error) => match error.downcast_ref::<SessionRefusal>() {
-                        Some(refusal) => refusal_error(refusal),
-                        None => Err(error),
-                    },
+            print("sessions", json!(sessions))
+        }
+        SessionCommand::Status { metadata, previews } => {
+            session_status(&ctx.connect()?, metadata, previews)
+        }
+        SessionCommand::Restart { run_all, detach } => {
+            let client = ctx.connect()?;
+            if run_all {
+                if let Some(python) = ctx.python.as_deref() {
+                    let python = Some(std::path::absolute(python)?);
+                    client.call(Request::RestartKernel { python })?.checked()?;
                 }
+                request(&client, Request::RestartAndRunAll, !detach)
+            } else {
+                let python = ctx.python.as_deref().map(std::path::absolute).transpose()?;
+                request(&client, Request::RestartKernel { python }, false)
             }
-            DriveCommand::Push { file, name, folder } => {
-                match turbobook::drive::push_local_notebook(
-                    python.as_deref(),
-                    &file,
-                    name.as_deref(),
-                    folder.as_deref(),
-                ) {
-                    Ok(report) => print("drive_pushed", json!(report)),
-                    Err(error) => match error.downcast_ref::<SessionRefusal>() {
-                        Some(refusal) => refusal_error(refusal),
-                        None => Err(error),
-                    },
+        }
+        SessionCommand::Stop { force } => request(&ctx.connect()?, Request::Stop { force }, false),
+    }
+}
+
+fn execute_cell(command: CellCommand, client: &Client) -> Result<i32> {
+    match command {
+        CellCommand::List => {
+            let snapshot = get_snapshot(client)?;
+            print(
+                "cells",
+                json!({"revision": snapshot.revision, "cells": snapshot.cells, "drafts": snapshot.drafts}),
+            )
+        }
+        CellCommand::Get { id, metadata } => request(
+            client,
+            if metadata {
+                Request::GetCellRevision { id }
+            } else {
+                Request::GetCell { id }
+            },
+            false,
+        ),
+        CellCommand::Locate { number } => {
+            request(client, Request::GetCellRevisionAt { number }, false)
+        }
+        CellCommand::Table { id, output } => {
+            export_result(client, OutputTarget::Cell { id }, output, None)
+        }
+        CellCommand::Export { id, output, file } => {
+            export_result(client, OutputTarget::Cell { id }, output, Some(file))
+        }
+        CellCommand::Add {
+            stdin,
+            kind,
+            index,
+            run,
+            request_id,
+            detach,
+        } => request(
+            client,
+            Request::Add {
+                kind: kind.into(),
+                source: read_source(stdin)?,
+                index,
+                run: request_id,
+            },
+            run && !detach,
+        ),
+        CellCommand::Edit {
+            id,
+            revision,
+            stdin,
+            run,
+            request_id,
+            detach,
+        } => request(
+            client,
+            Request::Edit {
+                cell: id,
+                revision,
+                source: read_source(stdin)?,
+                run: request_id,
+            },
+            run && !detach,
+        ),
+        CellCommand::SetType { id, revision, kind } => request(
+            client,
+            Request::SetCellKind {
+                cell: id,
+                revision,
+                kind: kind.into(),
+            },
+            false,
+        ),
+        CellCommand::Delete { id, revision } => {
+            request(client, Request::Delete { cell: id, revision }, false)
+        }
+        CellCommand::Clear { id, all } => request(
+            client,
+            Request::ClearOutputs {
+                cell: if all { None } else { id },
+            },
+            false,
+        ),
+        CellCommand::Move {
+            id,
+            revision,
+            to,
+            up,
+            down,
+        } => {
+            let target = if let Some(index) = to {
+                MoveTarget::Index { index }
+            } else if up {
+                MoveTarget::Up
+            } else if down {
+                MoveTarget::Down
+            } else {
+                unreachable!("clap requires one of --to, --up, --down")
+            };
+            request(
+                client,
+                Request::MoveCell {
+                    cell: id,
+                    revision,
+                    target,
+                },
+                false,
+            )
+        }
+        CellCommand::Duplicate { id, revision } => {
+            request(client, Request::DuplicateCell { cell: id, revision }, false)
+        }
+        CellCommand::Split {
+            id,
+            offset,
+            revision,
+        } => request(
+            client,
+            Request::SplitCell {
+                id,
+                offset,
+                expected_revision: revision,
+            },
+            false,
+        ),
+        CellCommand::Merge { id, revision } => request(
+            client,
+            Request::MergeCells {
+                id,
+                expected_revision: revision,
+            },
+            false,
+        ),
+        CellCommand::Collapse {
+            id,
+            collapsed,
+            output_collapsed,
+        } => request(
+            client,
+            Request::SetCellCollapsed {
+                id,
+                collapsed,
+                output_collapsed,
+            },
+            false,
+        ),
+        CellCommand::SqlMeta {
+            id,
+            connection,
+            into,
+        } => request(
+            client,
+            Request::SetSqlMeta {
+                id,
+                connection,
+                into,
+                expected_revision: None,
+            },
+            false,
+        ),
+        CellCommand::Undo => request(client, Request::UndoStructure, false),
+        CellCommand::Redo => request(client, Request::RedoStructure, false),
+        CellCommand::Run {
+            id,
+            revision,
+            request_id,
+            detach,
+            metadata,
+        } => request(
+            client,
+            if metadata {
+                Request::RunMetadata {
+                    cell: id,
+                    revision,
+                    request_id,
                 }
+            } else {
+                Request::Run {
+                    cell: id,
+                    revision,
+                    request_id,
+                }
+            },
+            !detach,
+        ),
+        CellCommand::RunAll { request_id, detach } => request(
+            client,
+            Request::RunRange {
+                scope: RunScope::All,
+                cell: None,
+                request_id,
+                expected_cells: None,
+            },
+            !detach,
+        ),
+        CellCommand::RunAbove {
+            id,
+            request_id,
+            detach,
+        } => request(
+            client,
+            Request::RunRange {
+                scope: RunScope::Above,
+                cell: Some(id),
+                request_id,
+                expected_cells: None,
+            },
+            !detach,
+        ),
+        CellCommand::RunBelow {
+            id,
+            request_id,
+            detach,
+        } => request(
+            client,
+            Request::RunRange {
+                scope: RunScope::Below,
+                cell: Some(id),
+                request_id,
+                expected_cells: None,
+            },
+            !detach,
+        ),
+    }
+}
+
+fn execute_run(command: RunCommand, client: &Client) -> Result<i32> {
+    match command {
+        RunCommand::List => request(client, Request::Runs, false),
+        RunCommand::History { id, cell, before } => {
+            let query = match id {
+                Some(id) => Request::GetExecution { id },
+                None => Request::ExecutionHistory { cell, before },
+            };
+            request(client, query, false)
+        }
+        RunCommand::Get { id } => request(client, Request::GetRun { id }, false),
+        RunCommand::Preview { id } => request(client, Request::RunPreview { id }, false),
+        RunCommand::Wait { id, metadata } => request(
+            client,
+            if metadata {
+                Request::GetRunState { id }
+            } else {
+                Request::GetRun { id }
+            },
+            true,
+        ),
+        RunCommand::Keep { id } => request(client, Request::Keep { id }, false),
+        RunCommand::Resolve {
+            pause,
+            choice,
+            revision,
+        } => request(
+            client,
+            Request::Resolve {
+                pause,
+                choice: choice.into(),
+                revision,
+            },
+            false,
+        ),
+        RunCommand::Interrupt { id } => request(client, Request::Interrupt { id }, false),
+        RunCommand::Cancel { id } => request(client, Request::Cancel { id }, false),
+        RunCommand::Table { id, output } => {
+            export_result(client, OutputTarget::Run { id }, output, None)
+        }
+        RunCommand::Export { id, output, file } => {
+            export_result(client, OutputTarget::Run { id }, output, Some(file))
+        }
+    }
+}
+
+fn execute_colab(command: ColabCommand, ctx: &CliContext) -> Result<i32> {
+    match command {
+        ColabCommand::Auth {
+            login,
+            logout,
+            import_oauth,
+        } => {
+            if let Some(src) = import_oauth {
+                let dest = turbobook::colab::import_oauth_client_json(&src)?;
+                print("colab_oauth_imported", json!({"path": dest}))
+            } else if logout {
+                let res = turbobook::colab::auth_logout(ctx.python.as_deref())?;
+                print("colab_auth", res)
+            } else if login {
+                let res = turbobook::colab::auth_oauth_login(ctx.python.as_deref())?;
+                print("colab_auth", res)
+            } else {
+                let status = turbobook::colab::auth_status(ctx.python.as_deref())?;
+                print("colab_auth", json!(status))
             }
-            DriveCommand::Sync { force, pull } => {
-                request(&connect()?, build_drive_sync_request(force, pull), false)
+        }
+        ColabCommand::Specs => {
+            let specs = turbobook::colab::list_specs(ctx.python.as_deref())?;
+            print("colab_specs", json!(specs))
+        }
+        ColabCommand::Runtimes => {
+            let runtimes = turbobook::colab::list_runtimes(ctx.python.as_deref())?;
+            print("colab_runtimes", json!(runtimes))
+        }
+        ColabCommand::Start { gpu, tpu, high_mem } => {
+            let spec = if let Some(accel) = gpu {
+                turbobook::colab::parse_gpu_accelerator_spec(&accel, high_mem)?
+            } else if let Some(accel) = tpu {
+                turbobook::colab::parse_tpu_accelerator_spec(&accel, high_mem)?
+            } else {
+                turbobook::colab::ColabRuntimeSpec::cpu(high_mem)
+            };
+            let rt = turbobook::colab::create_runtime(ctx.python.as_deref(), &spec)?;
+            print("colab_runtime", json!(rt))
+        }
+        ColabCommand::Stop { runtime } => {
+            let deleted = turbobook::colab::delete_runtime(ctx.python.as_deref(), &runtime)?;
+            print("colab_stopped", json!({"deleted": deleted}))
+        }
+        ColabCommand::Attach { runtime } => {
+            let target = if runtime.eq_ignore_ascii_case("local") {
+                let python = ctx.python.as_deref().map(std::path::absolute).transpose()?;
+                turbobook::colab::KernelTarget::Local { python }
+            } else {
+                turbobook::colab::KernelTarget::ColabExisting {
+                    runtime_name: runtime,
+                }
+            };
+            request(&ctx.connect()?, Request::SwitchBackend { target }, false)
+        }
+        ColabCommand::Upload { local, remote } => {
+            let local_path = std::path::absolute(&local)?;
+            request(
+                &ctx.connect()?,
+                Request::ColabUpload {
+                    local_path,
+                    remote_path: remote,
+                },
+                false,
+            )
+        }
+        ColabCommand::Download { remote, local } => {
+            let local_path = std::path::absolute(&local)?;
+            request(
+                &ctx.connect()?,
+                Request::ColabDownload {
+                    remote_path: remote,
+                    local_path,
+                },
+                false,
+            )
+        }
+    }
+}
+
+fn execute_drive(command: DriveCommand, ctx: &CliContext) -> Result<i32> {
+    match command {
+        DriveCommand::List { query, limit } => {
+            let files = turbobook::drive::list_drive_notebooks(
+                ctx.python.as_deref(),
+                query.as_deref(),
+                limit,
+            )?;
+            print("drive_files", json!(files))
+        }
+        DriveCommand::Open { target, dir } => {
+            match turbobook::drive::open_drive_notebook(
+                ctx.python.as_deref(),
+                &target,
+                dir.as_deref(),
+            ) {
+                Ok(report) => print("drive_opened", json!(report)),
+                Err(error) => match error.downcast_ref::<SessionRefusal>() {
+                    Some(refusal) => refusal_error(refusal),
+                    None => Err(error),
+                },
             }
-        },
+        }
+        DriveCommand::Push { file, name, folder } => {
+            match turbobook::drive::push_local_notebook(
+                ctx.python.as_deref(),
+                &file,
+                name.as_deref(),
+                folder.as_deref(),
+            ) {
+                Ok(report) => print("drive_pushed", json!(report)),
+                Err(error) => match error.downcast_ref::<SessionRefusal>() {
+                    Some(refusal) => refusal_error(refusal),
+                    None => Err(error),
+                },
+            }
+        }
+        DriveCommand::Sync { force, pull } => request(
+            &ctx.connect()?,
+            build_drive_sync_request(force, pull),
+            false,
+        ),
     }
 }
 

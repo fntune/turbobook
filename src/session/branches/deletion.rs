@@ -17,7 +17,9 @@ impl Session {
     pub(in crate::session) fn branch_deletion_version(&self) -> Result<BranchDeletionVersion> {
         ensure!(self.branch.child(), "Select a notebook branch.");
         ensure!(
-            self.recovery.is_none() && self.recovery_clean() && self.pending.is_empty(),
+            self.recovery.pending.is_none()
+                && self.recovery_clean()
+                && self.queue.pending.is_empty(),
             "Finish pending runs, resolve recovery and save unsaved branch work before deletion."
         );
         Ok(BranchDeletionVersion {

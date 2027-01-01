@@ -16,8 +16,8 @@ pub(super) enum StructureAction {
 impl StructureAction {
     fn history(self, session: &mut Session) -> &mut VecDeque<StructureSnapshot> {
         match self {
-            Self::Undo | Self::UndoBlock => &mut session.undo_stack,
-            Self::Redo => &mut session.redo_stack,
+            Self::Undo | Self::UndoBlock => &mut session.history.undo_stack,
+            Self::Redo => &mut session.history.redo_stack,
         }
     }
 }
@@ -42,8 +42,8 @@ impl Session {
         let local = action == StructureAction::UndoBlock;
         let expected = self.structure_key();
         let history_ref = match action {
-            StructureAction::Undo | StructureAction::UndoBlock => &self.undo_stack,
-            StructureAction::Redo => &self.redo_stack,
+            StructureAction::Undo | StructureAction::UndoBlock => &self.history.undo_stack,
+            StructureAction::Redo => &self.history.redo_stack,
         };
         let guard = history_ref
             .back()
@@ -126,8 +126,8 @@ impl Session {
         // journal checkpoint restores the exact pre-bump snapshot (keeping prior undo guards valid).
         let original_target = target.clone();
         let mut current = self.capture_structure();
-        if target.worker_generation != self.worker_generation
-            || target.kernel_generation != self.kernel_generation
+        if target.worker_generation != self.supervisor.worker_generation
+            || target.kernel_generation != self.supervisor.kernel_generation
         {
             target.results.clear();
         }
@@ -215,13 +215,13 @@ impl Session {
         self.notebook.cells = target.cells;
         self.revisions = target.revisions;
         self.results = target.results;
-        self.kept = target.kept;
+        self.queue.kept = target.kept;
         self.revision += 1;
         if let Err(error) = self.checkpoint() {
             self.notebook.cells = current.cells;
             self.revisions = current.revisions;
             self.results = current.results;
-            self.kept = current.kept;
+            self.queue.kept = current.kept;
             self.revision -= 1;
             action.history(self).push_back(original_target);
             return Err(error.into());
@@ -237,9 +237,9 @@ impl Session {
         }
         current.undo = Some(self.structure_guard(actor));
         let (inverse, event) = if action == StructureAction::Redo {
-            (&mut self.undo_stack, "structure_redone")
+            (&mut self.history.undo_stack, "structure_redone")
         } else {
-            (&mut self.redo_stack, "structure_undone")
+            (&mut self.history.redo_stack, "structure_undone")
         };
         Self::retain_structure(inverse, current);
         self.loaded_output_generation = self.sequence + 1;
@@ -294,7 +294,7 @@ impl Session {
             }
             let request_id = request_id.clone();
             let request = Request::CellBlock { cells, operation };
-            if let Some((prior, ids)) = self.batch_requests.get(&request_id) {
+            if let Some((prior, ids)) = self.queue.batch_requests.get(&request_id) {
                 if prior != &request {
                     return Err(Fault::conflict("request ID already used"));
                 }
@@ -304,7 +304,7 @@ impl Session {
                         .collect::<Result<_, _>>()?,
                 ));
             }
-            if self.requests.contains_key(&request_id) {
+            if self.queue.requests.contains_key(&request_id) {
                 return Err(Fault::conflict("request ID already used"));
             }
             return self.queue_range(start..end, request_id, request, actor);
@@ -326,7 +326,9 @@ impl Session {
                     self.revisions.remove(&cell.id);
                     self.results.remove(&cell.id);
                 }
-                self.kept.retain(|_, id| self.revisions.contains_key(id));
+                self.queue
+                    .kept
+                    .retain(|_, id| self.revisions.contains_key(id));
                 if let Some(cell) = self
                     .notebook
                     .cells
@@ -384,7 +386,7 @@ impl Session {
             self.notebook.cells = before.cells;
             self.revisions = before.revisions;
             self.results = before.results;
-            self.kept = before.kept;
+            self.queue.kept = before.kept;
             self.revision -= 1;
             return Err(error.into());
         }
