@@ -461,7 +461,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_checked(path, bytes).map_err(AtomicWriteError::into_source)
 }
 
-/// Atomically write a sensitive file with `0o600` permissions set BEFORE writing secret bytes
+/// Atomically write a sensitive file with `0o600` permissions set before writing secret bytes
 /// and before persisting into place, eliminating any default-umask exposure window.
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("path needs a parent")?;
@@ -483,6 +483,19 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("set private permissions on {}", path.display()))?;
     File::open(parent).and_then(|dir| dir.sync_all())?;
     Ok(())
+}
+
+fn sync_parent_dir_after_replace(
+    _path: &Path,
+    parent: &Path,
+) -> std::result::Result<(), AtomicWriteError> {
+    #[cfg(test)]
+    if let Some(err) = take_post_persist_sync_fault(_path) {
+        return Err(AtomicWriteError::post_replace_durability(err));
+    }
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(AtomicWriteError::post_replace_durability)
 }
 
 pub fn write_atomic_checked(
@@ -520,15 +533,8 @@ pub fn write_atomic_checked(
     file.persist(path)
         .with_context(|| format!("replace {}", path.display()))
         .map_err(AtomicWriteError::pre_replace)?;
-    // Only reached AFTER `persist(path)` has atomically replaced the target path.
-    #[cfg(test)]
-    if let Some(err) = take_post_persist_sync_fault(path) {
-        return Err(AtomicWriteError::post_replace_durability(err));
-    }
-    File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(AtomicWriteError::post_replace_durability)?;
-    Ok(())
+    // Only reached after `persist(path)` has atomically replaced the target path.
+    sync_parent_dir_after_replace(path, parent)
 }
 
 pub(crate) enum PreparedAtomicWrite {
@@ -662,7 +668,7 @@ fn preserve_conflict_backup(mut staged: TempPath, path: &Path, parent: &Path) ->
 }
 
 impl PreparedAtomicWrite {
-    /// Prepare, write, and `sync_all()` a replacement temporary file BEFORE acquiring the final
+    /// Prepare, write, and `sync_all()` a replacement temporary file before acquiring the final
     /// manifest lock and running destination state verification.
     pub(crate) fn prepare(path: &Path, bytes: &[u8]) -> Result<Self> {
         let parent = path.parent().context("path needs a parent")?.to_path_buf();
@@ -670,8 +676,6 @@ impl PreparedAtomicWrite {
             Ok(file) => file,
             #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
             Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-                #[cfg(test)]
-                run_during_prepare_atomic_write_hook(path);
                 return Ok(Self::SelectedFileFallback {
                     bytes: bytes.to_vec(),
                 });
@@ -688,7 +692,7 @@ impl PreparedAtomicWrite {
         Ok(Self::TempFile { parent, file })
     }
 
-    /// Commit exclusively to a destination that MUST still be absent, failing with `FileChanged`
+    /// Commit exclusively to a destination that must still be absent, failing with `FileChanged`
     /// (never overwriting) if another process created `path` concurrently.
     pub(crate) fn commit_exclusive(self, path: &Path) -> std::result::Result<(), AtomicWriteError> {
         #[cfg(test)]
@@ -713,14 +717,7 @@ impl PreparedAtomicWrite {
                 }
                 // `path` is now linked to the synced inode; any error from here is post-replace.
                 let _ = file.close();
-                #[cfg(test)]
-                if let Some(err) = take_post_persist_sync_fault(path) {
-                    return Err(AtomicWriteError::post_replace_durability(err));
-                }
-                File::open(&parent)
-                    .and_then(|dir| dir.sync_all())
-                    .map_err(AtomicWriteError::post_replace_durability)?;
-                Ok(())
+                sync_parent_dir_after_replace(path, &parent)
             }
             #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
             Self::SelectedFileFallback { bytes } => {
@@ -742,7 +739,7 @@ impl PreparedAtomicWrite {
         }
     }
 
-    /// Atomically replace an existing file ONLY if the exact inode displaced at swap time still
+    /// Atomically replace an existing file only if the exact inode displaced at swap time still
     /// matches `expected_digest`. Uses an atomic filesystem exchange (`renamex_np(RENAME_SWAP)` on
     /// macOS, `renameat2(RENAME_EXCHANGE)` on Linux) between the staged temp file and `path`, so
     /// even an external atomic temp+rename writer racing right before swap is caught and restored
@@ -784,21 +781,15 @@ impl PreparedAtomicWrite {
                 }
                 let staged = file.into_temp_path();
                 #[cfg(test)]
-                run_post_backup_before_rename_hook(path);
                 let exchange_result = {
-                    #[cfg(test)]
-                    {
-                        if let Some(err) = take_atomic_exchange_unsupported_fault(path) {
-                            Err(err)
-                        } else {
-                            atomic_exchange(&staged, path)
-                        }
-                    }
-                    #[cfg(not(test))]
-                    {
-                        atomic_exchange(&staged, path)
+                    run_post_backup_before_rename_hook(path);
+                    match take_atomic_exchange_unsupported_fault(path) {
+                        Some(err) => Err(err),
+                        None => atomic_exchange(&staged, path),
                     }
                 };
+                #[cfg(not(test))]
+                let exchange_result = atomic_exchange(&staged, path);
                 if let Err(error) = exchange_result {
                     if error.kind() == ErrorKind::NotFound {
                         return Err(file_changed_err(
@@ -824,21 +815,15 @@ impl PreparedAtomicWrite {
                     match fs::read(path) {
                         Ok(current_bytes) if digest(&current_bytes) == expected_new_digest => {
                             #[cfg(test)]
-                            run_before_restore_exchange_hook(path);
                             let restore_result = {
-                                #[cfg(test)]
-                                {
-                                    if let Some(err) = take_atomic_exchange_restore_fault(path) {
-                                        Err(err)
-                                    } else {
-                                        atomic_exchange(&staged, path)
-                                    }
-                                }
-                                #[cfg(not(test))]
-                                {
-                                    atomic_exchange(&staged, path)
+                                run_before_restore_exchange_hook(path);
+                                match take_atomic_exchange_restore_fault(path) {
+                                    Some(err) => Err(err),
+                                    None => atomic_exchange(&staged, path),
                                 }
                             };
+                            #[cfg(not(test))]
+                            let restore_result = atomic_exchange(&staged, path);
                             match restore_result {
                                 Ok(()) => {
                                     let swapped_back_ours = fs::read(&staged)
@@ -904,14 +889,7 @@ impl PreparedAtomicWrite {
                 }
                 // Match confirmed: unlink displaced old inode before parent directory fsync.
                 let _ = staged.close();
-                #[cfg(test)]
-                if let Some(err) = take_post_persist_sync_fault(path) {
-                    return Err(AtomicWriteError::post_replace_durability(err));
-                }
-                File::open(&parent)
-                    .and_then(|dir| dir.sync_all())
-                    .map_err(AtomicWriteError::post_replace_durability)?;
-                Ok(())
+                sync_parent_dir_after_replace(path, &parent)
             }
             #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
             Self::SelectedFileFallback { .. } => {
@@ -1431,7 +1409,7 @@ mod tests {
         let ext_sha = digest(&ext_bytes);
         let path_for_hook = path.clone();
         set_post_backup_before_rename_hook(path.clone(), move || {
-            // Atomic temp+rename replacement (new inode!) right before atomic exchange!
+            // Atomic temp+rename replacement (new inode) right before atomic exchange.
             let mut ext_nb = ext;
             write_notebook(&path_for_hook, &mut ext_nb).unwrap();
         });
@@ -1478,7 +1456,7 @@ mod tests {
         let pulled_sha = digest(&pulled_bytes);
 
         // 1. Second external writer replaces `path` right before swap-back -> first external edit
-        //    is restored at `path` AND second external edit is preserved at a unique backup path!
+        //    is restored at `path` and second external edit is preserved at a unique backup path.
         let prepared = PreparedAtomicWrite::prepare(&path, &pulled_bytes)?;
         let path_h1 = path.clone();
         set_post_backup_before_rename_hook(path.clone(), move || {
@@ -1523,7 +1501,7 @@ mod tests {
         fs::remove_file(&backup_files[0])?;
 
         // 2. External edit + swap-back restore failure -> `replaced == true`, `external_conflict == true`,
-        //    and displaced external edit is preserved at a conflict-backup path!
+        //    and displaced external edit is preserved at a conflict-backup path.
         let sha_before_2 = write_notebook(&path, &mut initial)?;
         let prepared_2 = PreparedAtomicWrite::prepare(&path, &pulled_bytes)?;
         let path_h3 = path.clone();
@@ -1559,7 +1537,7 @@ mod tests {
         let preserved = decode_notebook_bytes_for_path(&path, &fs::read(&backup_files_2[0])?)?;
         assert_eq!(preserved.cells[0].source, "x = 'external-restore-fail'");
 
-        // 3. Simulated unsupported filesystem (ENOTSUP) -> refuses cleanly without overwriting!
+        // 3. Simulated unsupported filesystem (ENOTSUP) -> refuses cleanly without overwriting.
         let sha_before_3 = write_notebook(&path, &mut initial)?;
         let prepared_3 = PreparedAtomicWrite::prepare(&path, &pulled_bytes)?;
         inject_atomic_exchange_unsupported_fault(path.clone());

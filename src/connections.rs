@@ -1632,7 +1632,7 @@ role = "ANALYST_ROLE"
             database: Some("app".into()),
             user: Some("svc".into()),
             password_env: None,
-            // Background child inherits stdout/stderr pipe FDs while the parent shell exits immediately!
+            // Background child inherits stdout/stderr pipe FDs while the parent shell exits immediately.
             password_cmd: Some("echo secret; (sleep 2 &) ; exit 0".into()),
             ssl_mode: None,
             account: None,

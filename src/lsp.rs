@@ -845,7 +845,7 @@ impl LspClient {
         }
     }
 
-    /// Return the latest diagnostics ONLY once a versioned `publishDiagnostics` notification
+    /// Return the latest diagnostics only once a versioned `publishDiagnostics` notification
     /// explicitly matching the current shadow document version has arrived.
     ///
     /// Distinguishes `None` (still pending or only unversioned/unverified notifications seen)
@@ -875,7 +875,7 @@ impl LspClient {
     /// Wait until version-matched diagnostics arrive for `target_doc_version`, or return `None`
     /// if `timeout` elapses, the server closes, or the document advances past `target_doc_version`.
     ///
-    /// Unversioned notifications are tracked separately as unverified and will NEVER satisfy
+    /// Unversioned notifications are tracked separately as unverified and never satisfy
     /// this wait, guaranteeing a delayed pre-edit notification cannot satisfy a post-edit wait.
     pub fn wait_for_current_version_diagnostics(
         &self,
@@ -1289,7 +1289,7 @@ fn handle_publish_diagnostics(
         state.diagnostics_doc_version = Some(current_version);
         state.unverified_diagnostics = None;
     } else {
-        // Track unversioned publishDiagnostics separately as unverified; NEVER stamp
+        // Track unversioned publishDiagnostics separately as unverified; never stamp
         // `diagnostics_doc_version` so delayed pre-edit notifications cannot masquerade as
         // confirmed diagnostics for a newer document version.
         state.unverified_diagnostics = Some(mapped);
@@ -1768,18 +1768,10 @@ mod tests {
         assert_eq!(file_uri_to_path(&uri), Some(path));
     }
 
-    #[test]
-    fn mock_stdio_lsp_full_round_trip() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let script_path = tmp.path().join("mock_lsp.py");
-        let external_target = tmp.path().join("helper_lib.py");
-        fs::write(&external_target, "def helper_fn():\n    return 42\n")?;
-        let external_target = external_target.canonicalize()?;
-        let external_uri = path_to_file_uri(&external_target);
-
-        let mock_server = r#"
+    const MOCK_LSP_PREAMBLE: &str = r#"
 import json
 import sys
+import time
 
 def read_msg():
     headers = {}
@@ -1797,16 +1789,38 @@ def read_msg():
             headers[k.strip().lower()] = v.strip()
     length = int(headers.get("content-length", "0"))
     body = sys.stdin.buffer.read(length)
-    if len(body) < length:
-        return None
-    return json.loads(body.decode("utf-8"))
+    return json.loads(body.decode("utf-8")) if len(body) == length else None
 
 def send_msg(obj):
     data = json.dumps(obj).encode("utf-8")
-    header = f"Content-Length: {len(data)}\r\n\r\n".encode("ascii")
-    sys.stdout.buffer.write(header + data)
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
     sys.stdout.buffer.flush()
+"#;
 
+    fn start_mock_lsp(
+        tmp: &Path,
+        name: &str,
+        backend: LspBackend,
+        body: &str,
+        extra_args: &[&str],
+    ) -> Result<LspClient> {
+        let script_path = tmp.join(name);
+        fs::write(&script_path, format!("{MOCK_LSP_PREAMBLE}\n{body}"))?;
+        let mut args = vec!["-u".to_owned(), script_path.to_string_lossy().into_owned()];
+        args.extend(extra_args.iter().map(|s| (*s).to_owned()));
+        let launch = LspLaunch::new(backend, "python3", args);
+        LspClient::start_with_timeout(&launch, tmp, Duration::from_secs(5))
+    }
+
+    #[test]
+    fn mock_stdio_lsp_full_round_trip() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let external_target = tmp.path().join("helper_lib.py");
+        fs::write(&external_target, "def helper_fn():\n    return 42\n")?;
+        let external_target = external_target.canonicalize()?;
+        let external_uri = path_to_file_uri(&external_target);
+
+        let body = r#"
 doc_text = ""
 doc_uri = ""
 external_uri = sys.argv[1]
@@ -1919,12 +1933,10 @@ while True:
                 },
             })
         else:
-            # Jump to `def compute_total` in the shadow doc.
-            target_line = 0
-            for idx, line in enumerate(lines):
-                if line.startswith("def compute_total"):
-                    target_line = idx
-                    break
+            target_line = next(
+                (idx for idx, line in enumerate(lines) if line.startswith("def compute_total")),
+                0,
+            )
             send_msg({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1942,16 +1954,14 @@ while True:
     elif method == "exit":
         sys.exit(0 if got_shutdown else 1)
 "#;
-        fs::write(&script_path, mock_server)?;
 
-        let launch = LspLaunch::new(
+        let mut client = start_mock_lsp(
+            tmp.path(),
+            "mock_lsp.py",
             LspBackend::Ty,
-            "python3",
-            ["-u", script_path.to_str().unwrap(), external_uri.as_str()],
-        );
-
-        let mut client =
-            LspClient::start_with_timeout(&launch, tmp.path(), Duration::from_secs(5))?;
+            body,
+            &[external_uri.as_str()],
+        )?;
         assert_eq!(client.server_capabilities()["hoverProvider"], json!(true));
 
         // 1. didOpen + publishDiagnostics
@@ -2049,39 +2059,10 @@ while True:
     #[test]
     fn lsp_client_drop_performs_clean_shutdown_and_exit() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let script_path = tmp.path().join("mock_drop_lsp.py");
         let marker_path = tmp.path().join("shutdown_marker.txt");
-
-        let script = r#"
-import json
-import sys
-
+        let body = r#"
 marker = sys.argv[1]
 got_shutdown = False
-
-def read_msg():
-    headers = {}
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        s = line.decode("ascii", errors="replace").strip()
-        if not s:
-            if headers:
-                break
-            continue
-        if ":" in s:
-            k, v = s.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
-    n = int(headers.get("content-length", "0"))
-    body = sys.stdin.buffer.read(n)
-    return json.loads(body.decode("utf-8")) if len(body) == n else None
-
-def send_msg(obj):
-    data = json.dumps(obj).encode("utf-8")
-    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
-    sys.stdout.buffer.flush()
-
 while True:
     msg = read_msg()
     if msg is None:
@@ -2098,21 +2079,14 @@ while True:
                 f.write("clean-exit")
         sys.exit(0)
 "#;
-        fs::write(&script_path, script)?;
-
-        let launch = LspLaunch::new(
-            LspBackend::Pylsp,
-            "python3",
-            [
-                "-u",
-                script_path.to_str().unwrap(),
-                marker_path.to_str().unwrap(),
-            ],
-        );
-
         {
-            let _client =
-                LspClient::start_with_timeout(&launch, tmp.path(), Duration::from_secs(5))?;
+            let _client = start_mock_lsp(
+                tmp.path(),
+                "mock_drop_lsp.py",
+                LspBackend::Pylsp,
+                body,
+                &[marker_path.to_str().unwrap()],
+            )?;
             // Drop without calling shutdown() explicitly.
         }
 
@@ -2209,8 +2183,8 @@ while True:
             assert!(guard.unverified_diagnostics.is_none());
         }
 
-        // Unversioned notification on document_version=2 is tracked ONLY as unverified
-        // and MUST NOT stamp `diagnostics_doc_version = Some(2)`.
+        // Unversioned notification on document_version=2 is tracked only as unverified
+        // and does not stamp `diagnostics_doc_version = Some(2)`.
         handle_publish_diagnostics(&make_params(None, "delayed-v1"), doc_uri, &shared, &notify);
         {
             let guard = shared.lock().unwrap();
@@ -2233,7 +2207,7 @@ while True:
             assert!(guard.unverified_diagnostics.is_none());
         }
 
-        // A subsequent unversioned notification must NOT overwrite confirmed version-2 diagnostics.
+        // A subsequent unversioned notification does not overwrite confirmed version-2 diagnostics.
         handle_publish_diagnostics(
             &make_params(None, "late-unversioned"),
             doc_uri,
@@ -2255,35 +2229,7 @@ while True:
     fn v1_to_v2_edit_rejects_delayed_unversioned_notification_until_versioned_v2_arrives()
     -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let script_path = tmp.path().join("delayed_unversioned_lsp.py");
-        let mock_server = r#"
-import json
-import sys
-import time
-
-def read_msg():
-    headers = {}
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        stripped = line.decode("ascii", errors="replace").strip()
-        if not stripped:
-            if headers:
-                break
-            continue
-        if ":" in stripped:
-            k, v = stripped.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
-    length = int(headers.get("content-length", "0"))
-    body = sys.stdin.buffer.read(length)
-    return json.loads(body.decode("utf-8")) if len(body) == length else None
-
-def send_msg(obj):
-    data = json.dumps(obj).encode("utf-8")
-    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
-    sys.stdout.buffer.flush()
-
+        let body = r#"
 while True:
     msg = read_msg()
     if msg is None:
@@ -2298,7 +2244,6 @@ while True:
         pass
     elif method == "textDocument/didChange":
         td = params["textDocument"]
-        # 1. Deliver delayed UNVERSIONED v1 error first.
         send_msg({
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",
@@ -2311,7 +2256,6 @@ while True:
                 }],
             },
         })
-        # 2. Then after a delay, deliver authoritative VERSIONED v2 empty diagnostics.
         time.sleep(0.25)
         send_msg({
             "jsonrpc": "2.0",
@@ -2327,14 +2271,13 @@ while True:
     elif method == "exit":
         sys.exit(0)
 "#;
-        fs::write(&script_path, mock_server)?;
-        let launch = LspLaunch::new(
+        let mut client = start_mock_lsp(
+            tmp.path(),
+            "delayed_unversioned_lsp.py",
             LspBackend::Ty,
-            "python3",
-            ["-u", script_path.to_str().unwrap()],
-        );
-        let mut client =
-            LspClient::start_with_timeout(&launch, tmp.path(), Duration::from_secs(5))?;
+            body,
+            &[],
+        )?;
 
         // v1 (broken) -> v2 (fixed)
         client.sync_cells(vec![("c1".into(), "bad".into())])?;
@@ -2348,7 +2291,7 @@ while True:
             client.unverified_diagnostics().is_some(),
             "delayed unversioned diagnostics should be tracked separately as unverified"
         );
-        // MUST NOT be treated as confirmed v2 diagnostics!
+        // Must not be treated as confirmed v2 diagnostics.
         assert_eq!(client.diagnostics_for_current_version(), None);
         assert_eq!(
             client.wait_for_current_version_diagnostics(2, Duration::from_millis(60)),
@@ -2373,35 +2316,7 @@ while True:
     #[test]
     fn sync_cells_invalidates_stale_diagnostics_during_slow_lsp_response() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let script_path = tmp.path().join("slow_lsp.py");
-        let mock_server = r#"
-import json
-import sys
-import time
-
-def read_msg():
-    headers = {}
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        stripped = line.decode("ascii", errors="replace").strip()
-        if not stripped:
-            if headers:
-                break
-            continue
-        if ":" in stripped:
-            k, v = stripped.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
-    length = int(headers.get("content-length", "0"))
-    body = sys.stdin.buffer.read(length)
-    return json.loads(body.decode("utf-8")) if len(body) == length else None
-
-def send_msg(obj):
-    data = json.dumps(obj).encode("utf-8")
-    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
-    sys.stdout.buffer.flush()
-
+        let body = r#"
 while True:
     msg = read_msg()
     if msg is None:
@@ -2444,14 +2359,7 @@ while True:
     elif method == "exit":
         sys.exit(0)
 "#;
-        fs::write(&script_path, mock_server)?;
-        let launch = LspLaunch::new(
-            LspBackend::Ty,
-            "python3",
-            ["-u", script_path.to_str().unwrap()],
-        );
-        let mut client =
-            LspClient::start_with_timeout(&launch, tmp.path(), Duration::from_secs(5))?;
+        let mut client = start_mock_lsp(tmp.path(), "slow_lsp.py", LspBackend::Ty, body, &[])?;
 
         client.sync_cells(vec![("c1".into(), "bad".into())])?;
         assert!(client.wait_for_diagnostics(1, Duration::from_secs(5)));
@@ -2483,35 +2391,7 @@ while True:
     fn wait_for_current_version_diagnostics_status_distinguishes_closed_pending_and_ready()
     -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let script_path = tmp.path().join("exit_lsp.py");
-        let mock_server = r#"
-import json
-import sys
-import time
-
-def read_msg():
-    headers = {}
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        stripped = line.decode("ascii", errors="replace").strip()
-        if not stripped:
-            if headers:
-                break
-            continue
-        if ":" in stripped:
-            k, v = stripped.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
-    length = int(headers.get("content-length", "0"))
-    body = sys.stdin.buffer.read(length)
-    return json.loads(body.decode("utf-8")) if len(body) == length else None
-
-def send_msg(obj):
-    data = json.dumps(obj).encode("utf-8")
-    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
-    sys.stdout.buffer.flush()
-
+        let body = r#"
 while True:
     msg = read_msg()
     if msg is None:
@@ -2542,14 +2422,7 @@ while True:
             time.sleep(0.05)
             sys.exit(0)
 "#;
-        fs::write(&script_path, mock_server)?;
-        let launch = LspLaunch::new(
-            LspBackend::Ty,
-            "python3",
-            ["-u", script_path.to_str().unwrap()],
-        );
-        let mut client =
-            LspClient::start_with_timeout(&launch, tmp.path(), Duration::from_secs(5))?;
+        let mut client = start_mock_lsp(tmp.path(), "exit_lsp.py", LspBackend::Ty, body, &[])?;
         assert!(!client.is_closed());
 
         // v1 publishes versioned empty diagnostics -> Ready.
@@ -2568,7 +2441,7 @@ while True:
         );
         assert!(!client.is_closed());
 
-        // v3 exits server mid-wait -> wakes immediately with Closed (not waiting full 5s!).
+        // v3 exits server mid-wait -> wakes immediately with Closed (not waiting full 5s).
         client.sync_cells(vec![("c1".into(), "x = 3".into())])?;
         let started = Instant::now();
         assert_eq!(

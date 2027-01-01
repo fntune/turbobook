@@ -910,7 +910,6 @@ pub(super) fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result
         if area.height == 0 || area.width == 0 {
             return;
         }
-        // Top status strip
         let name = notebook
             .state
             .path
@@ -1287,7 +1286,6 @@ pub(super) fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result
             }
         }
 
-        // Bottom footer strip
         let mut footer_cursor_x: Option<u16> = None;
         let footer_line: Line<'static> = match &notebook.focus {
             Focus::Command(text, _) => {

@@ -1,8 +1,4 @@
 //! Execution run ledger and queue state for a notebook session.
-//!
-//! [`RunRecord`] unifies the per-run metadata that previously lived in five parallel
-//! `run_id`-keyed maps (`runs`, `run_actor_kinds`, `run_started_at`, `run_kernel_generations`,
-//! `run_sql`), making partial eviction or metadata drift impossible.
 
 use super::executions;
 use super::experiments;
@@ -60,12 +56,17 @@ impl RunRecord {
         self.kernel_generation = Some(kernel_generation);
     }
 
-    #[cfg(test)]
-    pub(in crate::session) fn mark_finished(&mut self, outcome: crate::protocol::Outcome) {
-        if let Some(started) = self.started_at.take() {
-            self.run.duration_ms = Some(started.elapsed().as_millis() as u64);
-        }
+    pub(in crate::session) fn mark_finished(
+        &mut self,
+        outcome: crate::protocol::Outcome,
+    ) -> Option<u64> {
+        let duration_ms = self
+            .started_at
+            .take()
+            .map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64);
         self.run.outcome = Some(outcome);
+        self.run.duration_ms = duration_ms;
+        duration_ms
     }
 
     pub(in crate::session) fn to_run_state(&self, outputs: OutputRange) -> RunState {
@@ -192,6 +193,19 @@ impl ExecutionQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_map_evicts_oldest_entries_fifo() {
+        let mut map = BoundedMap::new(3);
+        map.insert("a".into(), 1);
+        map.insert("b".into(), 2);
+        map.insert("c".into(), 3);
+        map.insert("d".into(), 4);
+        assert!(map.get("a").is_none());
+        assert_eq!(map.get("b"), Some(&2));
+        assert_eq!(map.get("c"), Some(&3));
+        assert_eq!(map.get("d"), Some(&4));
+    }
 
     #[test]
     fn run_record_lifecycle_keeps_metadata_together() {

@@ -1569,7 +1569,7 @@ mod tests {
         let decoded_comp: DrivePullCompletion = serde_json::from_value(encoded_comp).unwrap();
         assert_eq!(decoded_comp, completion);
 
-        // Legacy payload without `discard_drafts` MUST default safely to `false`.
+        // Legacy payload without `discard_drafts` defaults safely to `false`.
         let legacy_comp: DrivePullCompletion = serde_json::from_value(json!({
             "operation_id": "op-legacy",
             "committed": true
@@ -1619,8 +1619,7 @@ mod tests {
         assert_eq!(minimal_status.drive_sync_operation_id, None);
         assert_eq!(minimal_status.last_drive_pull_outcome, None);
 
-        // Worst-case `SessionStatus` with all fields at maximum permitted sizes and a 4,096-byte
-        // notebook path MUST serialize strictly within <= 1,024 bytes!
+        // Worst-case `SessionStatus` with max-size fields and a 4,096-byte path stays <= 1,024 bytes.
         let long_path = format!("/{}", "a".repeat(4095));
         assert_eq!(long_path.len(), 4096);
         let max_op_id = "o".repeat(MAX_DRIVE_SYNC_OPERATION_ID_BYTES);

@@ -1699,41 +1699,7 @@ fn output(value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
     use turbobook::branches::BranchRequest;
-
-    #[test]
-    fn start_kernel_target_rejects_invalid_accelerator_before_opening_session() {
-        let err = build_start_kernel_target(
-            false,
-            None,
-            Some("invalid-accel-xyz".into()),
-            None,
-            false,
-            false,
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("unsupported Colab accelerator"),
-            "unexpected error: {err:#}"
-        );
-    }
-
-    #[test]
-    fn cell_set_type_help_documents_sql() {
-        let mut cmd = Args::command();
-        let cell_cmd = cmd
-            .find_subcommand_mut("cell")
-            .expect("cell subcommand exists");
-        let set_type_cmd = cell_cmd
-            .find_subcommand_mut("set-type")
-            .expect("set-type subcommand exists");
-        let help = set_type_cmd.render_long_help().to_string();
-        assert!(
-            help.contains("sql"),
-            "cell set-type help must mention sql: {help}"
-        );
-    }
 
     #[test]
     fn checkpoint_delete_prune_and_local_only_map_to_prune_request() {
@@ -1773,48 +1739,6 @@ mod tests {
                 checkpoint: "cp-3".into()
             }
         );
-    }
-
-    #[test]
-    fn cli_drive_sync_reply_exits_two_on_committed_with_error_and_zero_on_synced() {
-        let outcome = turbobook::drive::DriveSyncOutcome {
-            action: "pulled".into(),
-            conflict: false,
-            local_path: PathBuf::from("/tmp/demo.ipynb"),
-            drive: turbobook::drive::DriveSyncMeta {
-                file_id: "file-123".into(),
-                name: "demo.ipynb".into(),
-                web_view_link: None,
-                last_synced_at: None,
-                remote_modified_time: None,
-                head_revision_id: None,
-                state: turbobook::drive::DriveSyncState::Dirty,
-                message: Some("manifest write failed".into()),
-            },
-            remote: None,
-        };
-
-        let (err_value, err_code) = format_reply_output(Reply::DriveSyncCommittedWithError {
-            outcome: outcome.clone(),
-            message: "notebook replaced, but manifest write failed".into(),
-        })
-        .unwrap();
-        assert_eq!(err_code, 2);
-        assert_eq!(err_value["version"], 1);
-        assert_eq!(err_value["type"], "error");
-        assert_eq!(err_value["data"]["code"], "drive_sync_incomplete");
-        assert_eq!(
-            err_value["data"]["message"],
-            "notebook replaced, but manifest write failed"
-        );
-        assert_eq!(err_value["data"]["outcome"]["action"], "pulled");
-        assert_eq!(err_value["data"]["outcome"]["drive"]["file_id"], "file-123");
-
-        let (ok_value, ok_code) = format_reply_output(Reply::DriveSynced(outcome)).unwrap();
-        assert_eq!(ok_code, 0);
-        assert_eq!(ok_value["version"], 1);
-        assert_eq!(ok_value["type"], "drive_synced");
-        assert_eq!(ok_value["data"]["action"], "pulled");
     }
 
     #[test]

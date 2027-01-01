@@ -661,7 +661,7 @@ fn finalize_open_drive_download_in(
     file_id: &str,
     downloaded_meta: DriveFileMeta,
 ) -> Result<DriveOpenReport> {
-    // Prepare replacement bytes and staged synced temp file BEFORE acquiring locks or inspecting
+    // Prepare replacement bytes and staged synced temp file before acquiring locks or inspecting
     // destination state.
     let downloaded_bytes = fs::read(staged_path).with_context(|| {
         format!(
@@ -673,8 +673,8 @@ fn finalize_open_drive_download_in(
     let abs_path = storage::absolute(local_path)?;
     let prepared_write = storage::PreparedAtomicWrite::prepare(&abs_path, &downloaded_bytes)?;
 
-    // Consistent lock order: session registry lock FIRST, then Drive manifest lock.
-    // Hold BOTH locks continuously through final verification, replacement, and manifest write.
+    // Consistent lock order: session registry lock first, then Drive manifest lock.
+    // Hold both locks continuously through final verification, replacement, and manifest write.
     let _registry = ipc::registry_lock(runtime_root)?;
     let (manifest_path, manifest_lock) = lock_manifest(&abs_path)?;
     let existing_sha = ensure_open_destination_safe_locked(
@@ -686,7 +686,7 @@ fn finalize_open_drive_download_in(
         &manifest_lock,
     )?;
     #[cfg(test)]
-    run_post_verify_before_replace_hook(&abs_path);
+    faults::run_post_verify_before_replace_hook(&abs_path);
     if let Some(expected_sha) = existing_sha {
         prepared_write
             .commit_replacing_expected_digest(&abs_path, &expected_sha, &sha)
@@ -720,25 +720,6 @@ fn finalize_open_drive_download_in(
         local_path: abs_path,
         drive,
     })
-}
-
-#[cfg(test)]
-fn finalize_open_drive_download(
-    local_path: &Path,
-    staged_path: &Path,
-    file_id: &str,
-    downloaded_meta: DriveFileMeta,
-) -> Result<DriveOpenReport> {
-    let runtime_root = ipc::root()?;
-    let recovery_root = storage::recovery_dir()?;
-    finalize_open_drive_download_in(
-        &runtime_root,
-        &recovery_root,
-        local_path,
-        staged_path,
-        file_id,
-        downloaded_meta,
-    )
 }
 
 pub fn open_drive_notebook(
@@ -900,11 +881,6 @@ impl StagedDrivePush {
     #[cfg(test)]
     pub(crate) fn source_sha256(&self) -> &str {
         &self.prepared.source_sha256
-    }
-
-    #[cfg(test)]
-    pub(crate) fn upload_path(&self) -> &Path {
-        &self.prepared.upload_path
     }
 }
 
@@ -1076,54 +1052,6 @@ fn capture_expected_local_file(abs_path: &Path) -> Result<ExpectedLocalFile> {
             )
         }),
     }
-}
-
-#[cfg(test)]
-pub(crate) fn test_stage_drive_pull(
-    local_path: &Path,
-    remote_nb: &storage::Notebook,
-    head_revision_id: &str,
-) -> Result<StagedDrivePull> {
-    let abs_path = storage::absolute(local_path)?;
-    let expected_local = capture_expected_local_file(&abs_path)?;
-    let existing_manifest = load_manifest(&abs_path)?;
-    let had_manifest = existing_manifest.is_some();
-    let manifest = existing_manifest.unwrap_or_else(|| DriveSyncManifest {
-        file_id: "1TestFileId12345".into(),
-        name: "test.ipynb".into(),
-        web_view_link: None,
-        head_revision_id: Some("rev-0".into()),
-        remote_modified_time: None,
-        last_synced_at: None,
-        last_synced_sha256: match &expected_local {
-            ExpectedLocalFile::Digest(hash) => Some(hash.clone()),
-            ExpectedLocalFile::MustBeAbsent => None,
-        },
-        conflict: false,
-        conflict_message: None,
-    });
-    let staging_dir = tempfile::Builder::new()
-        .prefix("turbobook-drive-pull-test-")
-        .tempdir()?;
-    let staged_ipynb = staging_dir.path().join("pulled.ipynb");
-    let remote_bytes = crate::ipynb::build_ipynb_bytes(remote_nb)?;
-    fs::write(&staged_ipynb, &remote_bytes)?;
-    let (parsed_notebook, _) = storage::read_notebook(&staged_ipynb)?;
-    Ok(StagedDrivePull {
-        abs_path,
-        manifest,
-        had_manifest,
-        expected_local,
-        remote: DriveFileMeta {
-            id: "1TestFileId12345".into(),
-            name: "test.ipynb".into(),
-            head_revision_id: Some(head_revision_id.to_owned()),
-            ..DriveFileMeta::default()
-        },
-        _staging_dir: staging_dir,
-        staged_ipynb,
-        parsed_notebook,
-    })
 }
 
 pub(crate) fn ensure_pull_safe_on_disk(
@@ -1325,8 +1253,8 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
             patches.push(None);
         }
     }
-    // Prepare replacement bytes AND write + `sync_all()` the replacement temporary file FIRST
-    // BEFORE acquiring the manifest lock and running final destination verification!
+    // Prepare replacement bytes and write + `sync_all()` the replacement temporary file first
+    // before acquiring the manifest lock and running final destination verification.
     let (prepared_bytes, expected_sha) = prepare_staged_pull_bytes(
         &staged.staged_ipynb,
         &mut staged.parsed_notebook,
@@ -1390,7 +1318,7 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
             ensure_pull_safe_on_disk(&staged.abs_path, &staged.manifest)?;
         }
         #[cfg(test)]
-        run_post_verify_before_replace_hook(&staged.abs_path);
+        faults::run_post_verify_before_replace_hook(&staged.abs_path);
         let replaced = replace_local_notebook_from_prepared(
             &staged.abs_path,
             prepared_write,
@@ -1555,90 +1483,146 @@ fn patch_ipynb_cells(
 }
 
 #[cfg(test)]
-std::thread_local! {
-    static POST_REPLACE_VERIFY_READ_FAULT: std::cell::RefCell<Option<PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-    static POST_REPLACE_EXTERNAL_WRITE: std::cell::RefCell<Option<(PathBuf, Vec<u8>)>> =
-        const { std::cell::RefCell::new(None) };
-    #[allow(clippy::type_complexity)]
-    static POST_VERIFY_BEFORE_REPLACE_HOOK: std::cell::RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> =
-        const { std::cell::RefCell::new(None) };
-}
+mod faults {
+    use super::*;
+    use std::cell::RefCell;
 
-#[cfg(test)]
-fn set_post_verify_before_replace_hook(path: PathBuf, hook: impl FnOnce() + 'static) {
-    POST_VERIFY_BEFORE_REPLACE_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some((path, Box::new(hook)));
-    });
-}
+    std::thread_local! {
+        static POST_REPLACE_VERIFY_READ_FAULT: RefCell<Option<PathBuf>> =
+            const { RefCell::new(None) };
+        static POST_REPLACE_EXTERNAL_WRITE: RefCell<Option<(PathBuf, Vec<u8>)>> =
+            const { RefCell::new(None) };
+        #[allow(clippy::type_complexity)]
+        static POST_VERIFY_BEFORE_REPLACE_HOOK: RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> =
+            const { RefCell::new(None) };
+    }
 
-#[cfg(test)]
-fn run_post_verify_before_replace_hook(path: &Path) {
-    let hook = POST_VERIFY_BEFORE_REPLACE_HOOK.with(|slot| {
-        let matches = slot
-            .borrow()
-            .as_ref()
-            .is_some_and(|(target, _)| target == path);
-        if matches {
-            slot.borrow_mut().take().map(|(_, hook)| hook)
-        } else {
-            None
+    pub(super) fn set_post_verify_before_replace_hook(
+        path: PathBuf,
+        hook: impl FnOnce() + 'static,
+    ) {
+        POST_VERIFY_BEFORE_REPLACE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some((path, Box::new(hook)));
+        });
+    }
+
+    pub(super) fn run_post_verify_before_replace_hook(path: &Path) {
+        let hook = POST_VERIFY_BEFORE_REPLACE_HOOK.with(|slot| {
+            let matches = slot
+                .borrow()
+                .as_ref()
+                .is_some_and(|(target, _)| target == path);
+            if matches {
+                slot.borrow_mut().take().map(|(_, hook)| hook)
+            } else {
+                None
+            }
+        });
+        if let Some(hook) = hook {
+            hook();
         }
-    });
-    if let Some(hook) = hook {
-        hook();
+    }
+
+    pub(crate) fn inject_post_replace_verify_read_fault(path: PathBuf) {
+        POST_REPLACE_VERIFY_READ_FAULT.with(|slot| {
+            *slot.borrow_mut() = Some(path);
+        });
+    }
+
+    pub(crate) fn inject_post_replace_external_write(path: PathBuf, bytes: Vec<u8>) {
+        POST_REPLACE_EXTERNAL_WRITE.with(|slot| {
+            *slot.borrow_mut() = Some((path, bytes));
+        });
+    }
+
+    pub(super) fn take_post_replace_verify_read_fault(path: &Path) -> Option<anyhow::Error> {
+        POST_REPLACE_VERIFY_READ_FAULT.with(|slot| {
+            if slot.borrow().as_deref() == Some(path) {
+                slot.borrow_mut().take();
+                Some(anyhow::anyhow!(
+                    "simulated verification read I/O failure for {}",
+                    path.display()
+                ))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(super) fn apply_post_replace_external_write_if_injected(path: &Path) {
+        POST_REPLACE_EXTERNAL_WRITE.with(|slot| {
+            let matches = slot
+                .borrow()
+                .as_ref()
+                .is_some_and(|(target, _)| target == path);
+            if matches && let Some((_, bytes)) = slot.borrow_mut().take() {
+                let _ = fs::write(path, bytes);
+            }
+        });
+    }
+
+    pub(crate) fn test_stage_drive_pull(
+        local_path: &Path,
+        remote_nb: &storage::Notebook,
+        head_revision_id: &str,
+    ) -> Result<StagedDrivePull> {
+        let abs_path = storage::absolute(local_path)?;
+        let expected_local = capture_expected_local_file(&abs_path)?;
+        let existing_manifest = load_manifest(&abs_path)?;
+        let had_manifest = existing_manifest.is_some();
+        let manifest = existing_manifest.unwrap_or_else(|| DriveSyncManifest {
+            file_id: "1TestFileId12345".into(),
+            name: "test.ipynb".into(),
+            web_view_link: None,
+            head_revision_id: Some("rev-0".into()),
+            remote_modified_time: None,
+            last_synced_at: None,
+            last_synced_sha256: match &expected_local {
+                ExpectedLocalFile::Digest(hash) => Some(hash.clone()),
+                ExpectedLocalFile::MustBeAbsent => None,
+            },
+            conflict: false,
+            conflict_message: None,
+        });
+        let staging_dir = tempfile::Builder::new()
+            .prefix("turbobook-drive-pull-test-")
+            .tempdir()?;
+        let staged_ipynb = staging_dir.path().join("pulled.ipynb");
+        let remote_bytes = crate::ipynb::build_ipynb_bytes(remote_nb)?;
+        fs::write(&staged_ipynb, &remote_bytes)?;
+        let (parsed_notebook, _) = storage::read_notebook(&staged_ipynb)?;
+        Ok(StagedDrivePull {
+            abs_path,
+            manifest,
+            had_manifest,
+            expected_local,
+            remote: DriveFileMeta {
+                id: "1TestFileId12345".into(),
+                name: "test.ipynb".into(),
+                head_revision_id: Some(head_revision_id.to_owned()),
+                ..DriveFileMeta::default()
+            },
+            _staging_dir: staging_dir,
+            staged_ipynb,
+            parsed_notebook,
+        })
     }
 }
 
 #[cfg(test)]
-pub(crate) fn inject_post_replace_verify_read_fault(path: PathBuf) {
-    POST_REPLACE_VERIFY_READ_FAULT.with(|slot| {
-        *slot.borrow_mut() = Some(path);
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn inject_post_replace_external_write(path: PathBuf, bytes: Vec<u8>) {
-    POST_REPLACE_EXTERNAL_WRITE.with(|slot| {
-        *slot.borrow_mut() = Some((path, bytes));
-    });
-}
-
-#[cfg(test)]
-fn take_post_replace_verify_read_fault(path: &Path) -> Option<anyhow::Error> {
-    POST_REPLACE_VERIFY_READ_FAULT.with(|slot| {
-        if slot.borrow().as_deref() == Some(path) {
-            slot.borrow_mut().take();
-            Some(anyhow::anyhow!(
-                "simulated verification read I/O failure for {}",
-                path.display()
-            ))
-        } else {
-            None
-        }
-    })
-}
-
-#[cfg(test)]
-fn apply_post_replace_external_write_if_injected(path: &Path) {
-    POST_REPLACE_EXTERNAL_WRITE.with(|slot| {
-        let matches = slot
-            .borrow()
-            .as_ref()
-            .is_some_and(|(target, _)| target == path);
-        if matches && let Some((_, bytes)) = slot.borrow_mut().take() {
-            let _ = fs::write(path, bytes);
-        }
-    });
-}
+pub(crate) use faults::{
+    inject_post_replace_external_write, inject_post_replace_verify_read_fault,
+    test_stage_drive_pull,
+};
 
 fn read_post_replace_verification_bytes(path: &Path) -> Result<Vec<u8>> {
     #[cfg(test)]
-    if let Some(err) = take_post_replace_verify_read_fault(path) {
-        return Err(err);
+    {
+        if let Some(err) = faults::take_post_replace_verify_read_fault(path) {
+            return Err(err);
+        }
+        faults::apply_post_replace_external_write_if_injected(path);
     }
-    #[cfg(test)]
-    apply_post_replace_external_write_if_injected(path);
     fs::read(path).with_context(|| format!("verify replaced notebook {}", path.display()))
 }
 
@@ -1803,44 +1787,232 @@ fn prepare_ipynb_for_upload(local_path: &Path) -> Result<PreparedUpload> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{ErrorCause, SessionRefusal};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct DriveTestFixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl DriveTestFixture {
+        fn new() -> Result<Self> {
+            Ok(Self {
+                dir: tempfile::tempdir()?,
+            })
+        }
+
+        fn new_in_tmp(prefix: &str) -> Result<Self> {
+            Ok(Self {
+                dir: tempfile::Builder::new().prefix(prefix).tempdir_in("/tmp")?,
+            })
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.dir.path().join(rel)
+        }
+
+        fn abs(&self, rel: &str) -> Result<PathBuf> {
+            storage::absolute(&self.path(rel))
+        }
+
+        fn write_code_nb(&self, rel: &str, code: &str) -> Result<(PathBuf, String)> {
+            let nb_path = self.abs(rel)?;
+            let sha = write_code_notebook(&nb_path, code)?;
+            Ok((nb_path, sha))
+        }
+
+        fn linked_nb(
+            &self,
+            rel: &str,
+            code: &str,
+            file_id: &str,
+            rev: &str,
+        ) -> Result<(PathBuf, String, DriveSyncManifest)> {
+            let (nb_path, sha) = self.write_code_nb(rel, code)?;
+            let manifest = test_manifest(file_id, rel, Some(rev), Some(&sha));
+            save_manifest(&nb_path, &manifest)?;
+            Ok((nb_path, sha, manifest))
+        }
+
+        fn linked_raw(
+            &self,
+            rel: &str,
+            bytes: &[u8],
+            file_id: &str,
+            manifest_bytes: &[u8],
+        ) -> Result<PathBuf> {
+            let nb_path = self.abs(rel)?;
+            fs::write(&nb_path, bytes)?;
+            let sha = storage::digest(manifest_bytes);
+            save_manifest(
+                &nb_path,
+                &test_manifest(file_id, rel, Some("rev-1"), Some(&sha)),
+            )?;
+            Ok(nb_path)
+        }
+
+        fn runtime_and_recovery(&self) -> Result<(PathBuf, PathBuf)> {
+            let rt = self.path("rt");
+            let rec = self.path("rec");
+            storage::private_dir(&rt)?;
+            storage::private_dir(&rec)?;
+            Ok((rt, rec))
+        }
+    }
+
+    fn code_nb(source: &str) -> storage::Notebook {
+        storage::Notebook {
+            cells: vec![storage::StoredCell::new(source.into())],
+            ..storage::Notebook::default()
+        }
+    }
+
+    fn write_code_notebook(path: &Path, source: &str) -> Result<String> {
+        storage::write_notebook(path, &mut code_nb(source))
+    }
+
+    fn read_first_cell(path: &Path) -> Result<(String, String)> {
+        let (nb, sha) = storage::read_notebook(path)?;
+        Ok((nb.cells[0].source.clone(), sha))
+    }
+
+    fn test_manifest(
+        file_id: &str,
+        name: &str,
+        head_rev: Option<&str>,
+        last_synced_sha256: Option<&str>,
+    ) -> DriveSyncManifest {
+        DriveSyncManifest {
+            file_id: file_id.into(),
+            name: name.into(),
+            web_view_link: None,
+            head_revision_id: head_rev.map(str::to_owned),
+            remote_modified_time: None,
+            last_synced_at: None,
+            last_synced_sha256: last_synced_sha256.map(str::to_owned),
+            conflict: false,
+            conflict_message: None,
+        }
+    }
+
+    fn test_remote_meta(id: &str, name: &str, head_rev: Option<&str>) -> DriveFileMeta {
+        DriveFileMeta {
+            id: id.into(),
+            name: name.into(),
+            head_revision_id: head_rev.map(str::to_owned),
+            ..DriveFileMeta::default()
+        }
+    }
+
+    fn stage_pull_bytes(
+        abs_path: &Path,
+        manifest: DriveSyncManifest,
+        had_manifest: bool,
+        remote: DriveFileMeta,
+        ipynb_bytes: &[u8],
+    ) -> Result<(StagedDrivePull, PathBuf)> {
+        let staging_dir = tempfile::Builder::new().prefix("tb-pull-test-").tempdir()?;
+        let staging_path = staging_dir.path().to_path_buf();
+        let staged_ipynb = staging_dir.path().join("pulled.ipynb");
+        fs::write(&staged_ipynb, ipynb_bytes)?;
+        let (parsed_notebook, _) = storage::read_notebook(&staged_ipynb)?;
+        Ok((
+            StagedDrivePull {
+                abs_path: abs_path.to_path_buf(),
+                manifest,
+                had_manifest,
+                expected_local: capture_expected_local_file(abs_path)?,
+                remote,
+                _staging_dir: staging_dir,
+                staged_ipynb,
+                parsed_notebook,
+            },
+            staging_path,
+        ))
+    }
+
+    fn finalize_open_drive_download(
+        local_path: &Path,
+        staged_path: &Path,
+        file_id: &str,
+        downloaded_meta: DriveFileMeta,
+    ) -> Result<DriveOpenReport> {
+        finalize_open_drive_download_in(
+            &ipc::root()?,
+            &storage::recovery_dir()?,
+            local_path,
+            staged_path,
+            file_id,
+            downloaded_meta,
+        )
+    }
+
+    fn assert_refusal_cause(err: &anyhow::Error, expected: ErrorCause) {
+        let refusal = err
+            .downcast_ref::<SessionRefusal>()
+            .unwrap_or_else(|| panic!("expected SessionRefusal, got {err:#}"));
+        assert_eq!(refusal.cause, Some(expected), "{refusal:?}");
+    }
+
+    fn assert_refusal_code<'a>(err: &'a anyhow::Error, code: &str) -> &'a SessionRefusal {
+        let refusal = err
+            .downcast_ref::<SessionRefusal>()
+            .unwrap_or_else(|| panic!("expected SessionRefusal, got {err:#}"));
+        assert_eq!(refusal.code, code, "{refusal:?}");
+        refusal
+    }
+
+    fn pull_expect_file_changed(
+        nb_path: &Path,
+        remote_nb: &storage::Notebook,
+        rev: &str,
+        expected: ExpectedLocalFile,
+        expected_source: &str,
+    ) -> Result<String> {
+        let staged = test_stage_drive_pull(nb_path, remote_nb, rev)?;
+        let err =
+            commit_drive_pull_checked_with_revisions(staged, true, &HashMap::new(), &expected)
+                .err()
+                .expect("pull must refuse after external race");
+        assert_refusal_cause(&err, ErrorCause::FileChanged);
+        let (src, sha) = read_first_cell(nb_path)?;
+        assert_eq!(src, expected_source);
+        Ok(sha)
+    }
 
     #[test]
     fn parses_all_colab_and_drive_url_formats() {
-        assert_eq!(
-            parse_drive_file_id(
-                "https://colab.research.google.com/drive/1AbCdEfGhIjKlMnOpQrStUvWxYz?usp=sharing#scrollTo=abc"
+        for (input, expected) in [
+            (
+                "https://colab.research.google.com/drive/1AbCdEfGhIjKlMnOpQrStUvWxYz?usp=sharing#scrollTo=abc",
+                Some("1AbCdEfGhIjKlMnOpQrStUvWxYz"),
             ),
-            Some("1AbCdEfGhIjKlMnOpQrStUvWxYz".into())
-        );
-        assert_eq!(
-            parse_drive_file_id(
-                "https://drive.google.com/file/d/1XyZ_0987654321-abc/view?usp=drive_link"
+            (
+                "https://drive.google.com/file/d/1XyZ_0987654321-abc/view?usp=drive_link",
+                Some("1XyZ_0987654321-abc"),
             ),
-            Some("1XyZ_0987654321-abc".into())
-        );
-        assert_eq!(
-            parse_drive_file_id("https://drive.google.com/open?id=1OpenQueryId12345"),
-            Some("1OpenQueryId12345".into())
-        );
-        assert_eq!(
-            parse_drive_file_id("gdrive://1DirectUriId98765/ignored"),
-            Some("1DirectUriId98765".into())
-        );
-        assert_eq!(
-            parse_drive_file_id("1BareFileId_123456"),
-            Some("1BareFileId_123456".into())
-        );
-        assert_eq!(
-            parse_drive_file_id(
-                "https://colab.research.google.com/github/org/repo/blob/main/nb.ipynb"
+            (
+                "https://drive.google.com/open?id=1OpenQueryId12345",
+                Some("1OpenQueryId12345"),
             ),
-            None
-        );
-        assert_eq!(parse_drive_file_id("short"), None);
-        assert_eq!(
-            parse_drive_file_id("https://example.com/file/1234567890"),
-            None
-        );
+            (
+                "gdrive://1DirectUriId98765/ignored",
+                Some("1DirectUriId98765"),
+            ),
+            ("1BareFileId_123456", Some("1BareFileId_123456")),
+            (
+                "https://colab.research.google.com/github/org/repo/blob/main/nb.ipynb",
+                None,
+            ),
+            ("short", None),
+            ("https://example.com/file/1234567890", None),
+        ] {
+            assert_eq!(parse_drive_file_id(input).as_deref(), expected, "{input}");
+        }
     }
 
     #[test]
@@ -1858,115 +2030,76 @@ mod tests {
             "id12345678.ipynb"
         );
 
-        let dir = tempfile::tempdir()?;
-        let nb_path = dir.path().join("demo.ipynb");
+        let fx = DriveTestFixture::new()?;
+        let nb_path = fx.path("demo.ipynb");
         fs::write(&nb_path, b"{}")?;
         let sha = storage::digest(b"{}");
-        let manifest = DriveSyncManifest {
-            file_id: "1AbCdEfGhIjK".into(),
-            name: "demo.ipynb".into(),
-            web_view_link: Some("https://colab.research.google.com/drive/1AbCdEfGhIjK".into()),
-            head_revision_id: Some("rev-1".into()),
-            remote_modified_time: Some("2026-12-05T10:00:00Z".into()),
-            last_synced_at: Some("2026-12-05T10:01:00Z".into()),
-            last_synced_sha256: Some(sha),
-            conflict: false,
-            conflict_message: None,
-        };
+        let mut manifest = test_manifest("1AbCdEfGhIjK", "demo.ipynb", Some("rev-1"), Some(&sha));
+        manifest.web_view_link =
+            Some("https://colab.research.google.com/drive/1AbCdEfGhIjK".into());
+        manifest.remote_modified_time = Some("2026-12-05T10:00:00Z".into());
+        manifest.last_synced_at = Some("2026-12-05T10:01:00Z".into());
         save_manifest(&nb_path, &manifest)?;
-        let loaded = load_manifest(&nb_path)?.expect("manifest loaded");
-        assert_eq!(loaded, manifest);
+        assert_eq!(load_manifest(&nb_path)?.expect("manifest"), manifest);
+        assert_eq!(
+            status_for_path(&nb_path, false).unwrap().state,
+            DriveSyncState::Synced
+        );
 
-        let synced = status_for_path(&nb_path, false).expect("status");
-        assert_eq!(synced.state, DriveSyncState::Synced);
-
-        // Editing local file makes status Dirty even when session_dirty=false.
+        // Editing local file marks status Dirty even when session_dirty=false.
         fs::write(&nb_path, b"{\"cells\":[]}")?;
-        let dirty = status_for_path(&nb_path, false).expect("status");
-        assert_eq!(dirty.state, DriveSyncState::Dirty);
+        assert_eq!(
+            status_for_path(&nb_path, false).unwrap().state,
+            DriveSyncState::Dirty
+        );
         Ok(())
     }
 
     #[test]
     fn drive_cache_dir_precedence() {
-        let explicit = drive_cache_dir_from(
-            Some(OsString::from("/tmp/state")),
-            Some(OsString::from("/tmp/drive-cache")),
-            Some(PathBuf::from("/Users/alice")),
-        )
-        .unwrap();
-        assert_eq!(explicit, PathBuf::from("/tmp/drive-cache"));
-
-        let from_state = drive_cache_dir_from(
-            Some(OsString::from("/tmp/state")),
-            None,
-            Some(PathBuf::from("/Users/alice")),
-        )
-        .unwrap();
-        assert_eq!(from_state, PathBuf::from("/tmp/state/drive"));
-
-        let from_home =
-            drive_cache_dir_from(None, None, Some(PathBuf::from("/Users/alice"))).unwrap();
+        let home = Some(PathBuf::from("/Users/alice"));
+        let state = Some(OsString::from("/tmp/state"));
         assert_eq!(
-            from_home,
+            drive_cache_dir_from(
+                state.clone(),
+                Some(OsString::from("/tmp/drive-cache")),
+                home.clone()
+            )
+            .unwrap(),
+            PathBuf::from("/tmp/drive-cache")
+        );
+        assert_eq!(
+            drive_cache_dir_from(state, None, home.clone()).unwrap(),
+            PathBuf::from("/tmp/state/drive")
+        );
+        assert_eq!(
+            drive_cache_dir_from(None, None, home).unwrap(),
             PathBuf::from("/Users/alice/.cache/turbobook/drive")
         );
     }
 
     #[test]
     fn staged_pull_converts_ipynb_to_tb_protects_dirty_local_and_cleans_up_tempdir() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let tb_path = dir.path().join("analysis.tb");
-        let mut initial = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 1".into())],
-            ..storage::Notebook::default()
-        };
-        let initial_sha = storage::write_notebook(&tb_path, &mut initial)?;
-        let manifest = DriveSyncManifest {
-            file_id: "1AbCdEfGhIjK".into(),
-            name: "analysis.ipynb".into(),
-            web_view_link: None,
-            head_revision_id: Some("rev-1".into()),
-            remote_modified_time: Some("2026-12-05T10:00:00Z".into()),
-            last_synced_at: Some("2026-12-05T10:01:00Z".into()),
-            last_synced_sha256: Some(initial_sha),
-            conflict: false,
-            conflict_message: None,
-        };
-        save_manifest(&tb_path, &manifest)?;
+        let fx = DriveTestFixture::new()?;
+        let (tb_path, _, manifest) =
+            fx.linked_nb("analysis.tb", "x = 1", "1AbCdEfGhIjK", "rev-1")?;
 
-        // Prepare a valid staged .ipynb download in a TempDir.
-        let staging_dir = tempfile::Builder::new()
-            .prefix("turbobook-drive-pull-test-")
-            .tempdir()?;
-        let staging_path = staging_dir.path().to_path_buf();
-        let staged_ipynb = staging_dir.path().join("pulled.ipynb");
-        let mut remote_nb = storage::Notebook::default();
         let mut sql =
             storage::StoredCell::new_with_kind(crate::protocol::CellKind::Sql, "SELECT 42".into());
         sql.set_sql_connection(Some("warehouse".into()));
         sql.set_sql_into(Some("out_df".into()));
-        remote_nb.cells.push(sql);
-        let remote_bytes = crate::ipynb::build_ipynb_bytes(&remote_nb)?;
-        fs::write(&staged_ipynb, &remote_bytes)?;
+        let remote_bytes = crate::ipynb::build_ipynb_bytes(&storage::Notebook {
+            cells: vec![sql],
+            ..storage::Notebook::default()
+        })?;
 
-        let (parsed_notebook, _) = storage::read_notebook(&staged_ipynb)?;
-        let staged = StagedDrivePull {
-            abs_path: tb_path.clone(),
-            manifest: manifest.clone(),
-            had_manifest: true,
-            expected_local: capture_expected_local_file(&tb_path)?,
-            remote: DriveFileMeta {
-                id: "1AbCdEfGhIjK".into(),
-                name: "analysis.ipynb".into(),
-                modified_time: Some("2026-12-06T10:00:00Z".into()),
-                head_revision_id: Some("rev-2".into()),
-                ..DriveFileMeta::default()
-            },
-            _staging_dir: staging_dir,
-            staged_ipynb,
-            parsed_notebook,
-        };
+        let (staged, staging_path) = stage_pull_bytes(
+            &tb_path,
+            manifest,
+            true,
+            test_remote_meta("1AbCdEfGhIjK", "analysis.ipynb", Some("rev-2")),
+            &remote_bytes,
+        )?;
         let outcome = commit_drive_pull(staged, false)?;
         assert_eq!(outcome.action, "pulled");
         assert!(!outcome.conflict);
@@ -1975,7 +2108,7 @@ mod tests {
             "staging temp dir must be cleaned up on commit"
         );
 
-        let (loaded, _) = storage::read_notebook(&tb_path)?;
+        let (mut loaded, _) = storage::read_notebook(&tb_path)?;
         assert_eq!(loaded.cells.len(), 1);
         assert_eq!(loaded.cells[0].kind, crate::protocol::CellKind::Sql);
         assert_eq!(loaded.cells[0].source, "SELECT 42");
@@ -1984,197 +2117,105 @@ mod tests {
             Some("warehouse")
         );
 
-        // Modifying local file on disk blocks subsequent pulls cleanly when discard_local=false.
+        // Local edits block subsequent pulls when discard_local=false.
         let updated_manifest = load_manifest(&tb_path)?.expect("updated manifest");
-        let mut dirty_nb = loaded;
-        dirty_nb.cells[0].source = "SELECT 99".into();
-        storage::write_notebook(&tb_path, &mut dirty_nb)?;
-        let err = ensure_pull_safe_on_disk(&tb_path, &updated_manifest)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unpushed changes"), "{err}");
+        loaded.cells[0].source = "SELECT 99".into();
+        storage::write_notebook(&tb_path, &mut loaded)?;
+        assert!(
+            ensure_pull_safe_on_disk(&tb_path, &updated_manifest)
+                .unwrap_err()
+                .to_string()
+                .contains("unpushed changes")
+        );
 
-        // Explicit discard_local=true permits overwriting unpushed local changes on pull.
-        let discard_dir = tempfile::Builder::new()
-            .prefix("turbobook-drive-pull-discard-")
-            .tempdir()?;
-        let discard_ipynb = discard_dir.path().join("pulled.ipynb");
-        fs::write(&discard_ipynb, &remote_bytes)?;
-        let (parsed_discard, _) = storage::read_notebook(&discard_ipynb)?;
-        let staged_discard = StagedDrivePull {
-            abs_path: tb_path.clone(),
-            manifest: updated_manifest,
-            had_manifest: true,
-            expected_local: capture_expected_local_file(&tb_path)?,
-            remote: DriveFileMeta {
-                id: "1AbCdEfGhIjK".into(),
-                name: "analysis.ipynb".into(),
-                modified_time: Some("2026-12-06T11:00:00Z".into()),
-                head_revision_id: Some("rev-3".into()),
-                ..DriveFileMeta::default()
-            },
-            _staging_dir: discard_dir,
-            staged_ipynb: discard_ipynb,
-            parsed_notebook: parsed_discard,
-        };
-        let discarded_outcome = commit_drive_pull(staged_discard, true)?;
-        assert_eq!(discarded_outcome.action, "pulled");
-        let (reloaded, _) = storage::read_notebook(&tb_path)?;
-        assert_eq!(reloaded.cells[0].source, "SELECT 42");
+        // Explicit discard_local=true overwrites unpushed local changes on pull.
+        let (staged_discard, _) = stage_pull_bytes(
+            &tb_path,
+            updated_manifest,
+            true,
+            test_remote_meta("1AbCdEfGhIjK", "analysis.ipynb", Some("rev-3")),
+            &remote_bytes,
+        )?;
+        assert_eq!(commit_drive_pull(staged_discard, true)?.action, "pulled");
+        assert_eq!(read_first_cell(&tb_path)?.0, "SELECT 42");
         Ok(())
     }
 
     #[test]
     fn staged_push_snapshots_bytes_and_leaves_mid_upload_save_b_unsynced() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let fx = DriveTestFixture::new()?;
         for filename in ["work.tb", "work.ipynb"] {
-            let path = dir.path().join(filename);
-            let mut nb_a = storage::Notebook {
-                cells: vec![storage::StoredCell::new("version = 'A'".into())],
-                ..storage::Notebook::default()
-            };
-            let sha_a = storage::write_notebook(&path, &mut nb_a)?;
-            let manifest = DriveSyncManifest {
-                file_id: "1AbCdEfGhIjK".into(),
-                name: "work.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: Some("2026-12-05T10:00:00Z".into()),
-                last_synced_at: Some("2026-12-05T10:01:00Z".into()),
-                last_synced_sha256: Some("old-sha".into()),
-                conflict: false,
-                conflict_message: None,
-            };
-            save_manifest(&path, &manifest)?;
+            let (path, sha_a) = fx.write_code_nb(filename, "version = 'A'")?;
+            save_manifest(
+                &path,
+                &test_manifest("1AbCdEfGhIjK", "work.ipynb", Some("rev-1"), Some("old-sha")),
+            )?;
 
-            // Stage push of snapshot A BEFORE save B occurs.
+            // Stage snapshot A before save B occurs.
             let staged = stage_drive_push(&path)?;
             assert_eq!(staged.source_sha256(), sha_a);
-            assert_ne!(staged.upload_path(), path.as_path());
-            let uploaded_snapshot = fs::read_to_string(staged.upload_path())?;
-            assert!(uploaded_snapshot.contains("version = 'A'"));
+            assert_ne!(staged.prepared.upload_path.as_path(), path.as_path());
+            assert!(fs::read_to_string(&staged.prepared.upload_path)?.contains("version = 'A'"));
 
-            // Save newer edit B to disk while upload A is in flight.
-            let mut nb_b = storage::Notebook {
-                cells: vec![storage::StoredCell::new("version = 'B'".into())],
-                ..storage::Notebook::default()
-            };
-            let sha_b = storage::write_notebook(&path, &mut nb_b)?;
-            assert_ne!(sha_a, sha_b);
-            // Upload temp snapshot must still hold immutable A, not B.
-            assert!(fs::read_to_string(staged.upload_path())?.contains("version = 'A'"));
+            // Save newer edit B while upload A is in flight; staged snapshot stays immutable A.
+            assert_ne!(sha_a, write_code_notebook(&path, "version = 'B'")?);
+            assert!(fs::read_to_string(&staged.prepared.upload_path)?.contains("version = 'A'"));
 
-            // Complete upload A.
             let outcome = finalize_drive_push(
                 staged,
-                json!({
-                    "file": {
-                        "id": "1AbCdEfGhIjK",
-                        "name": "work.ipynb",
-                        "headRevisionId": "rev-2",
-                        "modifiedTime": "2026-12-05T10:05:00Z"
-                    }
-                }),
+                json!({ "file": { "id": "1AbCdEfGhIjK", "name": "work.ipynb", "headRevisionId": "rev-2" } }),
             )?;
             assert_eq!(outcome.action, "pushed");
-            // Newer save B must remain marked Dirty (unsynced).
             assert_eq!(outcome.drive.state, DriveSyncState::Dirty);
-            let saved_manifest = load_manifest(&path)?.expect("manifest persisted");
-            assert_eq!(
-                saved_manifest.last_synced_sha256.as_deref(),
-                Some(sha_a.as_str())
+            let saved = load_manifest(&path)?.expect("manifest persisted");
+            assert_eq!(saved.last_synced_sha256.as_deref(), Some(sha_a.as_str()));
+            assert!(
+                ensure_pull_safe_on_disk(&path, &saved)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unpushed changes")
             );
-            // Subsequent pull without discard_local must refuse to overwrite B.
-            let err = ensure_pull_safe_on_disk(&path, &saved_manifest)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("unpushed changes"), "{err}");
         }
         Ok(())
     }
 
     #[test]
     fn commit_drive_pull_checked_reports_manifest_error_after_disk_replacement() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let tb_path = dir.path().join("manifest_fail.tb");
-        let mut initial = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'old'".into())],
-            ..storage::Notebook::default()
-        };
-        let initial_sha = storage::write_notebook(&tb_path, &mut initial)?;
-        let manifest = DriveSyncManifest {
-            file_id: "1AbCdEfGhIjK".into(),
-            name: "manifest_fail.ipynb".into(),
-            web_view_link: None,
-            head_revision_id: Some("rev-1".into()),
-            remote_modified_time: Some("2026-12-05T10:00:00Z".into()),
-            last_synced_at: Some("2026-12-05T10:01:00Z".into()),
-            last_synced_sha256: Some(initial_sha),
-            conflict: false,
-            conflict_message: None,
-        };
-        // Block manifest write by placing a directory at the manifest path.
-        let manifest_path = manifest_path_for(&tb_path).expect("manifest path");
-        fs::create_dir_all(&manifest_path)?;
+        let fx = DriveTestFixture::new()?;
+        let (tb_path, initial_sha) = fx.write_code_nb("manifest_fail.tb", "x = 'old'")?;
+        fs::create_dir_all(manifest_path_for(&tb_path).expect("manifest path"))?;
 
-        let staging_dir = tempfile::Builder::new()
-            .prefix("turbobook-drive-manifest-err-")
-            .tempdir()?;
-        let staged_ipynb = staging_dir.path().join("pulled.ipynb");
-        let remote_nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'pulled'".into())],
-            ..storage::Notebook::default()
-        };
-        fs::write(&staged_ipynb, crate::ipynb::build_ipynb_bytes(&remote_nb)?)?;
-        let (parsed_notebook, _) = storage::read_notebook(&staged_ipynb)?;
-        let staged = StagedDrivePull {
-            abs_path: tb_path.clone(),
-            manifest,
-            had_manifest: false,
-            expected_local: capture_expected_local_file(&tb_path)?,
-            remote: DriveFileMeta {
-                id: "1AbCdEfGhIjK".into(),
-                name: "manifest_fail.ipynb".into(),
-                head_revision_id: Some("rev-2".into()),
-                ..DriveFileMeta::default()
-            },
-            _staging_dir: staging_dir,
-            staged_ipynb,
-            parsed_notebook,
-        };
-
-        let committed = commit_drive_pull_checked(staged, false)?;
-        assert!(
-            matches!(
-                committed.status,
-                DrivePullCommitStatus::ManifestWriteFailed(_)
+        let remote_bytes = crate::ipynb::build_ipynb_bytes(&code_nb("x = 'pulled'"))?;
+        let (staged, _) = stage_pull_bytes(
+            &tb_path,
+            test_manifest(
+                "1AbCdEfGhIjK",
+                "manifest_fail.ipynb",
+                Some("rev-1"),
+                Some(&initial_sha),
             ),
-            "expected manifest save failure to be surfaced"
-        );
-        let (reloaded, _) = storage::read_notebook(&tb_path)?;
-        assert_eq!(reloaded.cells[0].source, "x = 'pulled'");
+            false,
+            test_remote_meta("1AbCdEfGhIjK", "manifest_fail.ipynb", Some("rev-2")),
+            &remote_bytes,
+        )?;
+        let committed = commit_drive_pull_checked(staged, false)?;
+        assert!(matches!(
+            committed.status,
+            DrivePullCommitStatus::ManifestWriteFailed(_)
+        ));
+        assert_eq!(read_first_cell(&tb_path)?.0, "x = 'pulled'");
         Ok(())
     }
 
     #[test]
     fn sanitize_web_view_link_accepts_allowed_google_https_and_rejects_unsafe_urls() -> Result<()> {
-        assert_eq!(
-            sanitize_web_view_link("https://colab.research.google.com/drive/1AbCdEfGhIjK")
-                .as_deref(),
-            Some("https://colab.research.google.com/drive/1AbCdEfGhIjK")
-        );
-        assert_eq!(
-            sanitize_web_view_link(
-                "https://drive.google.com/file/d/1AbCdEfGhIjK/view?usp=drivesdk&authuser=a@b.com"
-            )
-            .as_deref(),
-            Some("https://drive.google.com/file/d/1AbCdEfGhIjK/view?usp=drivesdk&authuser=a@b.com")
-        );
-        assert_eq!(
-            sanitize_web_view_link("https://docs.google.com/document/d/1AbCdEfGhIjK/edit")
-                .as_deref(),
-            Some("https://docs.google.com/document/d/1AbCdEfGhIjK/edit")
-        );
+        for allowed in [
+            "https://colab.research.google.com/drive/1AbCdEfGhIjK",
+            "https://drive.google.com/file/d/1AbCdEfGhIjK/view?usp=drivesdk&authuser=a@b.com",
+            "https://docs.google.com/document/d/1AbCdEfGhIjK/edit",
+        ] {
+            assert_eq!(sanitize_web_view_link(allowed).as_deref(), Some(allowed));
+        }
 
         for evil in [
             "file:///tmp/evil.command",
@@ -2196,16 +2237,12 @@ mod tests {
             "https:drive.google.com/file/d/123",
             "",
         ] {
-            assert_eq!(
-                sanitize_web_view_link(evil),
-                None,
-                "expected unsafe web_view_link to be rejected: {evil:?}"
-            );
+            assert_eq!(sanitize_web_view_link(evil), None, "unsafe link: {evil:?}");
         }
 
-        // Tampered sidecar `.drive.json` must strip unsafe `web_view_link` on load and status.
-        let dir = tempfile::tempdir()?;
-        let nb_path = dir.path().join("tampered.ipynb");
+        // Tampered sidecar `.drive.json` strips unsafe `web_view_link` on load and status.
+        let fx = DriveTestFixture::new()?;
+        let nb_path = fx.path("tampered.ipynb");
         fs::write(&nb_path, b"{}")?;
         let sidecar = manifest_path_for(&nb_path).expect("manifest path");
         fs::write(
@@ -2217,51 +2254,23 @@ mod tests {
                 "conflict": false
             }))?,
         )?;
-        let loaded = load_manifest(&nb_path)?.expect("manifest loaded");
-        assert_eq!(loaded.web_view_link, None);
-        let meta = status_for_path(&nb_path, false).expect("status");
-        assert_eq!(meta.web_view_link, None);
+        assert_eq!(load_manifest(&nb_path)?.unwrap().web_view_link, None);
+        assert_eq!(
+            status_for_path(&nb_path, false).unwrap().web_view_link,
+            None
+        );
 
-        // `save_manifest` also strips unsafe `web_view_link` before writing to disk.
-        let unsafe_manifest = DriveSyncManifest {
-            file_id: "1AbCdEfGhIjK".into(),
-            name: "tampered.ipynb".into(),
-            web_view_link: Some("javascript:alert(1)".into()),
-            head_revision_id: None,
-            remote_modified_time: None,
-            last_synced_at: None,
-            last_synced_sha256: None,
-            conflict: false,
-            conflict_message: None,
-        };
+        // `save_manifest` strips unsafe `web_view_link` before persisting.
+        let mut unsafe_manifest = test_manifest("1AbCdEfGhIjK", "tampered.ipynb", None, None);
+        unsafe_manifest.web_view_link = Some("javascript:alert(1)".into());
         save_manifest(&nb_path, &unsafe_manifest)?;
-        let persisted_raw: serde_json::Value = serde_json::from_slice(&fs::read(&sidecar)?)?;
+        let persisted_raw: Value = serde_json::from_slice(&fs::read(&sidecar)?)?;
         assert!(persisted_raw.get("web_view_link").is_none());
 
-        // Drive API parse (`finalize_drive_push`) strips unsafe `webViewLink` from API response.
-        let mut nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 1".into())],
-            ..storage::Notebook::default()
-        };
-        let nb_tb = dir.path().join("api_link.tb");
-        storage::write_notebook(&nb_tb, &mut nb)?;
-        save_manifest(
-            &nb_tb,
-            &DriveSyncManifest {
-                file_id: "1AbCdEfGhIjK".into(),
-                name: "api_link.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: None,
-                conflict: false,
-                conflict_message: None,
-            },
-        )?;
-        let staged = stage_drive_push(&nb_tb)?;
+        // `finalize_drive_push` strips unsafe `webViewLink` from API response.
+        let (nb_tb, _, _) = fx.linked_nb("api_link.tb", "x = 1", "1AbCdEfGhIjK", "rev-1")?;
         let outcome = finalize_drive_push(
-            staged,
+            stage_drive_push(&nb_tb)?,
             json!({
                 "file": {
                     "id": "1AbCdEfGhIjK",
@@ -2284,246 +2293,152 @@ mod tests {
 
     #[test]
     fn open_drive_download_refuses_to_overwrite_unsynced_or_untracked_local_files() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let staged_dir = tempfile::tempdir()?;
-        let staged = staged_dir.path().join("remote.ipynb");
+        let fx = DriveTestFixture::new()?;
+        let staged = fx.path("remote.ipynb");
         let remote_bytes = b"{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":[]}\n";
         fs::write(&staged, remote_bytes)?;
-        let remote_meta = DriveFileMeta {
-            id: "1DriveFileAbcdef".into(),
-            name: "demo.ipynb".into(),
-            head_revision_id: Some("rev-2".into()),
-            ..DriveFileMeta::default()
-        };
+        let meta = test_remote_meta("1DriveFileAbcdef", "demo.ipynb", Some("rev-2"));
 
-        // 1. Existing local file WITHOUT a `.drive.json` manifest must NOT be overwritten.
-        let untracked = dir.path().join("untracked.tb");
+        // 1. Untracked local file without manifest -> refused.
+        let untracked = fx.path("untracked.tb");
         fs::write(&untracked, b"LOCAL_UNTRACKED_EDITS")?;
-        let err = finalize_open_drive_download(
-            &untracked,
-            &staged,
-            "1DriveFileAbcdef",
-            remote_meta.clone(),
-        )
-        .unwrap_err();
-        let refusal = err
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected SessionRefusal");
-        assert_eq!(
-            refusal.cause,
-            Some(crate::protocol::ErrorCause::FileChanged)
-        );
+        let err =
+            finalize_open_drive_download(&untracked, &staged, "1DriveFileAbcdef", meta.clone())
+                .unwrap_err();
+        assert_refusal_cause(&err, ErrorCause::FileChanged);
         assert_eq!(fs::read(&untracked)?, b"LOCAL_UNTRACKED_EDITS");
 
-        // 2. Existing local file with unsynced local changes (SHA mismatch) must NOT be overwritten.
-        let dirty = dir.path().join("dirty.tb");
-        fs::write(&dirty, b"UNSYNCED_LOCAL_CHANGES")?;
-        save_manifest(
-            &dirty,
-            &DriveSyncManifest {
-                file_id: "1DriveFileAbcdef".into(),
-                name: "dirty.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(storage::digest(b"OLDER_SYNCED_VERSION")),
-                conflict: false,
-                conflict_message: None,
-            },
+        // 2. Dirty local file (SHA mismatch) -> refused.
+        let dirty = fx.linked_raw(
+            "dirty.tb",
+            b"UNSYNCED_LOCAL_CHANGES",
+            "1DriveFileAbcdef",
+            b"OLDER_SYNCED_VERSION",
         )?;
-        let err =
-            finalize_open_drive_download(&dirty, &staged, "1DriveFileAbcdef", remote_meta.clone())
-                .unwrap_err();
-        let refusal = err
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected SessionRefusal");
-        assert_eq!(
-            refusal.cause,
-            Some(crate::protocol::ErrorCause::FileChanged)
-        );
+        let err = finalize_open_drive_download(&dirty, &staged, "1DriveFileAbcdef", meta.clone())
+            .unwrap_err();
+        assert_refusal_cause(&err, ErrorCause::FileChanged);
         assert_eq!(fs::read(&dirty)?, b"UNSYNCED_LOCAL_CHANGES");
 
-        // 3. Existing local file linked to a DIFFERENT Drive file ID must NOT be overwritten.
-        let wrong_id = dir.path().join("wrong_id.tb");
-        fs::write(&wrong_id, b"OTHER_NOTEBOOK")?;
-        save_manifest(
-            &wrong_id,
-            &DriveSyncManifest {
-                file_id: "1OtherDriveFile99".into(),
-                name: "other.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(storage::digest(b"OTHER_NOTEBOOK")),
-                conflict: false,
-                conflict_message: None,
-            },
+        // 3. Local file linked to a different Drive file ID -> refused.
+        let wrong_id = fx.linked_raw(
+            "wrong_id.tb",
+            b"OTHER_NOTEBOOK",
+            "1OtherDriveFile99",
+            b"OTHER_NOTEBOOK",
         )?;
-        let err = finalize_open_drive_download(
-            &wrong_id,
-            &staged,
-            "1DriveFileAbcdef",
-            remote_meta.clone(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<crate::protocol::SessionRefusal>()
-                .and_then(|r| r.cause),
-            Some(crate::protocol::ErrorCause::FileChanged)
-        );
+        let err =
+            finalize_open_drive_download(&wrong_id, &staged, "1DriveFileAbcdef", meta.clone())
+                .unwrap_err();
+        assert_refusal_cause(&err, ErrorCause::FileChanged);
         assert_eq!(fs::read(&wrong_id)?, b"OTHER_NOTEBOOK");
 
-        // 4. Existing file matching manifest file_id AND last_synced_sha256 CAN be updated cleanly.
-        let clean = dir.path().join("clean.ipynb");
-        fs::write(&clean, b"CLEAN_SYNCED_BASE")?;
-        save_manifest(
-            &clean,
-            &DriveSyncManifest {
-                file_id: "1DriveFileAbcdef".into(),
-                name: "clean.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(storage::digest(b"CLEAN_SYNCED_BASE")),
-                conflict: false,
-                conflict_message: None,
-            },
+        // 4. Clean file matching file_id and SHA updates cleanly; brand-new destination succeeds.
+        let clean = fx.linked_raw(
+            "clean.ipynb",
+            b"CLEAN_SYNCED_BASE",
+            "1DriveFileAbcdef",
+            b"CLEAN_SYNCED_BASE",
         )?;
-        let report =
-            finalize_open_drive_download(&clean, &staged, "1DriveFileAbcdef", remote_meta.clone())?;
-        assert_eq!(fs::read(&clean)?, remote_bytes);
-        assert_eq!(report.drive.state, DriveSyncState::Synced);
-
-        // 5. Brand-new destination succeeds and writes matching manifest.
-        let fresh = dir.path().join("fresh.ipynb");
-        let report =
-            finalize_open_drive_download(&fresh, &staged, "1DriveFileAbcdef", remote_meta)?;
-        assert_eq!(fs::read(&fresh)?, remote_bytes);
-        assert_eq!(report.drive.state, DriveSyncState::Synced);
+        for dest in [clean, fx.path("fresh.ipynb")] {
+            let report =
+                finalize_open_drive_download(&dest, &staged, "1DriveFileAbcdef", meta.clone())?;
+            assert_eq!(fs::read(&dest)?, remote_bytes);
+            assert_eq!(report.drive.state, DriveSyncState::Synced);
+        }
         Ok(())
     }
 
     #[test]
     fn stage_drive_push_rejects_duplicate_and_empty_tb_cell_ids() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let link = |path: &Path| -> Result<()> {
-            save_manifest(
-                path,
-                &DriveSyncManifest {
-                    file_id: "1PushValidateId1".into(),
-                    name: "val.ipynb".into(),
-                    web_view_link: None,
-                    head_revision_id: Some("rev-1".into()),
-                    remote_modified_time: None,
-                    last_synced_at: None,
-                    last_synced_sha256: None,
-                    conflict: false,
-                    conflict_message: None,
-                },
-            )
-        };
-
-        // Duplicate cell IDs in `.tb` MUST be rejected by shared `storage::decode_tb_bytes`.
-        let dup_path = dir.path().join("dup.tb");
-        fs::write(
-            &dup_path,
-            serde_json::to_vec(&json!({
-                "version": 1,
-                "metadata": {},
-                "cells": [
+        let fx = DriveTestFixture::new()?;
+        for (name, cells) in [
+            (
+                "dup.tb",
+                json!([
                     {"id": "dup-id", "type": "code", "source": "a = 1", "outputs": []},
                     {"id": "dup-id", "type": "code", "source": "b = 2", "outputs": []}
-                ]
-            }))?,
-        )?;
-        link(&dup_path)?;
-        let dup_err = stage_drive_push(&dup_path)
-            .err()
-            .expect("reject duplicate IDs");
-        assert!(
-            format!("{dup_err:#}").contains("invalid or duplicate cell ID"),
-            "{dup_err:#}"
-        );
-
-        // Empty cell ID in `.tb` MUST also be rejected.
-        let empty_path = dir.path().join("empty.tb");
-        fs::write(
-            &empty_path,
-            serde_json::to_vec(&json!({
-                "version": 1,
-                "metadata": {},
-                "cells": [
-                    {"id": "", "type": "code", "source": "a = 1", "outputs": []}
-                ]
-            }))?,
-        )?;
-        link(&empty_path)?;
-        let empty_err = stage_drive_push(&empty_path)
-            .err()
-            .expect("reject empty ID");
-        assert!(
-            format!("{empty_err:#}").contains("invalid or duplicate cell ID"),
-            "{empty_err:#}"
-        );
+                ]),
+            ),
+            (
+                "empty.tb",
+                json!([{"id": "", "type": "code", "source": "a = 1", "outputs": []}]),
+            ),
+        ] {
+            let path = fx.path(name);
+            fs::write(
+                &path,
+                serde_json::to_vec(&json!({ "version": 1, "metadata": {}, "cells": cells }))?,
+            )?;
+            save_manifest(
+                &path,
+                &test_manifest("1PushValidateId1", "val.ipynb", Some("rev-1"), None),
+            )?;
+            let err = stage_drive_push(&path).err().expect("reject invalid IDs");
+            assert!(
+                format!("{err:#}").contains("invalid or duplicate cell ID"),
+                "{name}: {err:#}"
+            );
+        }
         Ok(())
     }
 
     #[test]
     fn commit_drive_pull_with_revisions_writes_final_bytes_once_with_exact_manifest_sha()
     -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let fx = DriveTestFixture::new()?;
         for filename in ["single_write.tb", "single_write.ipynb"] {
-            let path = dir.path().join(filename);
+            let path = fx.abs(filename)?;
             let mut local = storage::StoredCell::new("x = 1".into());
             local.id = "cell-sw-1".into();
             local.set_source_revision(1);
-            let mut local_nb = storage::Notebook {
-                cells: vec![local],
-                ..storage::Notebook::default()
-            };
-            let sha = storage::write_notebook(&path, &mut local_nb)?;
+            let sha = storage::write_notebook(
+                &path,
+                &mut storage::Notebook {
+                    cells: vec![local],
+                    ..Default::default()
+                },
+            )?;
             save_manifest(
                 &path,
-                &DriveSyncManifest {
-                    file_id: "1SingleWriteTest".into(),
-                    name: "single_write.ipynb".into(),
-                    web_view_link: None,
-                    head_revision_id: Some("rev-1".into()),
-                    remote_modified_time: None,
-                    last_synced_at: None,
-                    last_synced_sha256: Some(sha),
-                    conflict: false,
-                    conflict_message: None,
-                },
+                &test_manifest(
+                    "1SingleWriteTest",
+                    "single_write.ipynb",
+                    Some("rev-1"),
+                    Some(&sha),
+                ),
             )?;
 
             let mut remote = storage::StoredCell::new("x = 2".into());
             remote.id = "cell-sw-1".into();
             remote.set_source_revision(1);
-            let remote_nb = storage::Notebook {
-                cells: vec![remote],
-                ..storage::Notebook::default()
-            };
-            let staged = test_stage_drive_pull(&path, &remote_nb, "rev-2")?;
-            let bumped = HashMap::from([("cell-sw-1".to_owned(), 7u64)]);
+            let staged = test_stage_drive_pull(
+                &path,
+                &storage::Notebook {
+                    cells: vec![remote],
+                    ..Default::default()
+                },
+                "rev-2",
+            )?;
             let expected_local = staged.expected_local.clone();
-            let committed =
-                commit_drive_pull_checked_with_revisions(staged, false, &bumped, &expected_local)?;
+            let committed = commit_drive_pull_checked_with_revisions(
+                staged,
+                false,
+                &HashMap::from([("cell-sw-1".to_owned(), 7u64)]),
+                &expected_local,
+            )?;
             assert!(matches!(committed.status, DrivePullCommitStatus::Clean));
 
-            let disk_bytes = fs::read(&path)?;
-            let disk_sha = storage::digest(&disk_bytes);
+            let disk_sha = storage::digest(&fs::read(&path)?);
             assert_eq!(committed.written_sha256, disk_sha);
-            let manifest = load_manifest(&path)?.expect("manifest written");
             assert_eq!(
-                manifest.last_synced_sha256.as_deref(),
+                load_manifest(&path)?.unwrap().last_synced_sha256.as_deref(),
                 Some(disk_sha.as_str())
             );
-            let (reloaded, _) = storage::read_notebook(&path)?;
-            assert_eq!(reloaded.cells[0].source_revision(), 7);
+            assert_eq!(
+                storage::read_notebook(&path)?.0.cells[0].source_revision(),
+                7
+            );
             assert_eq!(committed.outcome.drive.state, DriveSyncState::Synced);
         }
         Ok(())
@@ -2532,158 +2447,95 @@ mod tests {
     #[test]
     fn open_drive_download_refuses_active_session_pending_recovery_and_concurrent_local_save()
     -> Result<()> {
-        use std::os::unix::net::UnixListener;
-        use std::sync::Arc;
-
-        let dir = tempfile::Builder::new()
-            .prefix("tb-drv-open-")
-            .tempdir_in("/tmp")?;
-        let runtime_root = dir.path().join("rt");
-        let recovery_root = dir.path().join("rec");
-        storage::private_dir(&runtime_root)?;
-        storage::private_dir(&recovery_root)?;
-        let staged = dir.path().join("remote.ipynb");
-        let remote_bytes = b"{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":[]}\n";
-        fs::write(&staged, remote_bytes)?;
-        let remote_meta = DriveFileMeta {
-            id: "1DriveLockTest99".into(),
-            name: "demo.ipynb".into(),
-            head_revision_id: Some("rev-2".into()),
-            ..DriveFileMeta::default()
-        };
-
-        // 1. Pending recovery journal for destination MUST refuse destructive replacement even
-        // when the on-disk file matches the synced manifest SHA-256!
-        let rec_nb = storage::absolute(&dir.path().join("with_recovery.ipynb"))?;
-        fs::write(&rec_nb, b"SYNCED_BASE")?;
-        save_manifest(
-            &rec_nb,
-            &DriveSyncManifest {
-                file_id: "1DriveLockTest99".into(),
-                name: "with_recovery.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(storage::digest(b"SYNCED_BASE")),
-                conflict: false,
-                conflict_message: None,
-            },
+        let fx = DriveTestFixture::new_in_tmp("tb-drv-open-")?;
+        let (rt, rec) = fx.runtime_and_recovery()?;
+        let staged = fx.path("remote.ipynb");
+        fs::write(
+            &staged,
+            b"{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":[]}\n",
         )?;
-        let rec_file = storage::recovery_path_for_notebook_in(&recovery_root, &rec_nb);
+        let meta = test_remote_meta("1DriveLockTest99", "demo.ipynb", Some("rev-2"));
+
+        // 1. Pending recovery journal refuses replacement even when on-disk SHA matches manifest.
+        let rec_nb = fx.linked_raw(
+            "with_recovery.ipynb",
+            b"SYNCED_BASE",
+            "1DriveLockTest99",
+            b"SYNCED_BASE",
+        )?;
+        let rec_file = storage::recovery_path_for_notebook_in(&rec, &rec_nb);
         fs::write(&rec_file, b"{\"recovery\":true}")?;
         let err = finalize_open_drive_download_in(
-            &runtime_root,
-            &recovery_root,
+            &rt,
+            &rec,
             &rec_nb,
             &staged,
             "1DriveLockTest99",
-            remote_meta.clone(),
+            meta.clone(),
         )
         .unwrap_err();
-        let refusal = err
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected SessionRefusal");
-        assert_eq!(
-            refusal.cause,
-            Some(crate::protocol::ErrorCause::DestinationRecovery)
-        );
+        assert_refusal_cause(&err, ErrorCause::DestinationRecovery);
         assert_eq!(fs::read(&rec_nb)?, b"SYNCED_BASE");
         assert!(rec_file.is_file());
 
-        // 2. Active session bound to destination MUST refuse and direct to session-aware Drive pull.
-        let open_nb = storage::absolute(&dir.path().join("open_in_session.ipynb"))?;
-        fs::write(&open_nb, b"OPEN_BASE")?;
-        save_manifest(
-            &open_nb,
-            &DriveSyncManifest {
-                file_id: "1DriveLockTest99".into(),
-                name: "open_in_session.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(storage::digest(b"OPEN_BASE")),
-                conflict: false,
-                conflict_message: None,
-            },
+        // 2. Active session bound to destination refuses and directs to session-aware Drive pull.
+        let open_nb = fx.linked_raw(
+            "open_in_session.ipynb",
+            b"OPEN_BASE",
+            "1DriveLockTest99",
+            b"OPEN_BASE",
         )?;
         let session_id = "0123456789abcdef0123456789abcdef";
-        let sock_path = ipc::session_socket(&runtime_root, session_id);
-        let _listener = UnixListener::bind(&sock_path)?;
-        ipc::write_binding(&runtime_root, &open_nb, session_id)?;
+        let _listener = UnixListener::bind(ipc::session_socket(&rt, session_id))?;
+        ipc::write_binding(&rt, &open_nb, session_id)?;
         let err = finalize_open_drive_download_in(
-            &runtime_root,
-            &recovery_root,
+            &rt,
+            &rec,
             &open_nb,
             &staged,
             "1DriveLockTest99",
-            remote_meta.clone(),
+            meta.clone(),
         )
         .unwrap_err();
-        let refusal = err
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected SessionRefusal");
-        assert_eq!(
-            refusal.cause,
-            Some(crate::protocol::ErrorCause::DestinationOpen)
-        );
+        assert_refusal_cause(&err, ErrorCause::DestinationOpen);
         assert!(
-            refusal.message.contains("drive sync --pull"),
-            "{}",
-            refusal.message
+            err.downcast_ref::<SessionRefusal>()
+                .unwrap()
+                .message
+                .contains("drive sync --pull")
         );
         assert_eq!(fs::read(&open_nb)?, b"OPEN_BASE");
 
-        // 3. Concurrent local save under the shared registry lock changes destination digest
-        // immediately before replacement -> refused with FileChanged without clobbering!
-        let race_nb = storage::absolute(&dir.path().join("concurrent_save.ipynb"))?;
-        fs::write(&race_nb, b"SYNCED_BEFORE_SAVE")?;
-        save_manifest(
-            &race_nb,
-            &DriveSyncManifest {
-                file_id: "1DriveLockTest99".into(),
-                name: "concurrent_save.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(storage::digest(b"SYNCED_BEFORE_SAVE")),
-                conflict: false,
-                conflict_message: None,
-            },
+        // 3. Concurrent local save under registry lock changes digest before replacement.
+        let race_nb = fx.linked_raw(
+            "concurrent_save.ipynb",
+            b"SYNCED_BEFORE_SAVE",
+            "1DriveLockTest99",
+            b"SYNCED_BEFORE_SAVE",
         )?;
-        let lock_guard = ipc::registry_lock(&runtime_root)?;
-        let runtime_clone = runtime_root.clone();
-        let recovery_clone = recovery_root.clone();
-        let race_nb_clone = race_nb.clone();
-        let staged_clone = staged.clone();
-        let meta_clone = remote_meta.clone();
-        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let started_t = started.clone();
+        let lock_guard = ipc::registry_lock(&rt)?;
+        let started = Arc::new(AtomicBool::new(false));
+        let (started_t, rt_c, rec_c, nb_c, st_c) = (
+            started.clone(),
+            rt.clone(),
+            rec.clone(),
+            race_nb.clone(),
+            staged.clone(),
+        );
         let opener = std::thread::spawn(move || {
-            started_t.store(true, std::sync::atomic::Ordering::SeqCst);
-            finalize_open_drive_download_in(
-                &runtime_clone,
-                &recovery_clone,
-                &race_nb_clone,
-                &staged_clone,
-                "1DriveLockTest99",
-                meta_clone,
-            )
+            started_t.store(true, Ordering::SeqCst);
+            finalize_open_drive_download_in(&rt_c, &rec_c, &nb_c, &st_c, "1DriveLockTest99", meta)
         });
-        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+        while !started.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         std::thread::sleep(std::time::Duration::from_millis(40));
-        // Concurrent local save writes new content while holding the registry lock.
         storage::write_atomic(&race_nb, b"CONCURRENT_LOCAL_SAVE_BYTES")?;
         drop(lock_guard);
-        let err = opener.join().unwrap().unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<crate::protocol::SessionRefusal>()
-                .and_then(|r| r.cause),
-            Some(crate::protocol::ErrorCause::FileChanged)
+
+        assert_refusal_cause(
+            &opener.join().unwrap().unwrap_err(),
+            ErrorCause::FileChanged,
         );
         assert_eq!(fs::read(&race_nb)?, b"CONCURRENT_LOCAL_SAVE_BYTES");
         Ok(())
@@ -2692,226 +2544,136 @@ mod tests {
     #[test]
     fn ipynb_drive_pull_duplicate_cell_ids_patches_by_position_and_persists_unique_ids()
     -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let nb_path = dir.path().join("dup_cells.ipynb");
+        let fx = DriveTestFixture::new()?;
+        let nb_path = fx.abs("dup_cells.ipynb")?;
         let mut local_cell = storage::StoredCell::new("x = 1".into());
         local_cell.id = "dup-id-1".into();
         local_cell.set_source_revision(2);
-        let mut local_nb = storage::Notebook {
-            cells: vec![local_cell],
-            ..storage::Notebook::default()
-        };
-        let local_sha = storage::write_notebook(&nb_path, &mut local_nb)?;
-        save_manifest(
+        let local_sha = storage::write_notebook(
             &nb_path,
-            &DriveSyncManifest {
-                file_id: "1DupIpynbFile123".into(),
-                name: "dup_cells.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(local_sha),
-                conflict: false,
-                conflict_message: None,
+            &mut storage::Notebook {
+                cells: vec![local_cell],
+                ..Default::default()
             },
         )?;
+        let manifest = test_manifest(
+            "1DupIpynbFile123",
+            "dup_cells.ipynb",
+            Some("rev-1"),
+            Some(&local_sha),
+        );
+        save_manifest(&nb_path, &manifest)?;
 
-        // Craft raw `.ipynb` containing TWO cells with identical `"id": "dup-id-1"`.
-        let raw_dup_ipynb = json!({
-            "nbformat": 4,
-            "nbformat_minor": 5,
-            "metadata": {},
+        // Craft raw `.ipynb` containing two cells with identical `"id": "dup-id-1"`.
+        let raw_dup_ipynb = serde_json::to_vec_pretty(&json!({
+            "nbformat": 4, "nbformat_minor": 5, "metadata": {},
             "cells": [
                 {
-                    "id": "dup-id-1",
-                    "cell_type": "code",
-                    "metadata": {
-                        "turbobook": {
-                            "source_revision": 1,
-                            "result_revision": 1,
-                            "result_actor": { "id": "colab", "kind": "cli" }
-                        }
-                    },
-                    "execution_count": 1,
-                    "source": ["x = 1"],
-                    "outputs": []
+                    "id": "dup-id-1", "cell_type": "code", "execution_count": 1,
+                    "metadata": { "turbobook": { "source_revision": 1, "result_revision": 1, "result_actor": { "id": "colab", "kind": "cli" } } },
+                    "source": ["x = 1"], "outputs": []
                 },
                 {
-                    "id": "dup-id-1",
-                    "cell_type": "code",
-                    "metadata": {
-                        "turbobook": {
-                            "source_revision": 1
-                        }
-                    },
-                    "execution_count": null,
-                    "source": ["y = 2"],
-                    "outputs": []
+                    "id": "dup-id-1", "cell_type": "code", "execution_count": null,
+                    "metadata": { "turbobook": { "source_revision": 1 } },
+                    "source": ["y = 2"], "outputs": []
                 }
             ]
-        });
-        let staging_dir = tempfile::Builder::new()
-            .prefix("turbobook-dup-ipynb-")
-            .tempdir()?;
-        let staged_ipynb = staging_dir.path().join("pulled.ipynb");
-        fs::write(&staged_ipynb, serde_json::to_vec_pretty(&raw_dup_ipynb)?)?;
-        let (parsed_notebook, _) = storage::read_notebook(&staged_ipynb)?;
-        assert_eq!(parsed_notebook.cells.len(), 2);
-        assert_eq!(parsed_notebook.cells[0].id, "dup-id-1");
-        assert_ne!(parsed_notebook.cells[1].id, "dup-id-1");
-        let second_unique_id = parsed_notebook.cells[1].id.clone();
+        }))?;
+        let (staged, _) = stage_pull_bytes(
+            &nb_path,
+            manifest,
+            true,
+            test_remote_meta("1DupIpynbFile123", "dup_cells.ipynb", Some("rev-2")),
+            &raw_dup_ipynb,
+        )?;
+        assert_eq!(staged.parsed_notebook.cells.len(), 2);
+        assert_eq!(staged.parsed_notebook.cells[0].id, "dup-id-1");
+        assert_ne!(staged.parsed_notebook.cells[1].id, "dup-id-1");
+        let second_unique_id = staged.parsed_notebook.cells[1].id.clone();
 
-        let abs_nb = storage::absolute(&nb_path)?;
-        let staged = StagedDrivePull {
-            abs_path: abs_nb.clone(),
-            manifest: load_manifest(&nb_path)?.unwrap(),
-            had_manifest: true,
-            expected_local: capture_expected_local_file(&abs_nb)?,
-            remote: DriveFileMeta {
-                id: "1DupIpynbFile123".into(),
-                name: "dup_cells.ipynb".into(),
-                head_revision_id: Some("rev-2".into()),
-                ..DriveFileMeta::default()
-            },
-            _staging_dir: staging_dir,
-            staged_ipynb,
-            parsed_notebook,
-        };
-        let bumped = HashMap::from([("dup-id-1".to_owned(), 3u64)]);
         let expected_local = staged.expected_local.clone();
-        let committed =
-            commit_drive_pull_checked_with_revisions(staged, false, &bumped, &expected_local)?;
+        let committed = commit_drive_pull_checked_with_revisions(
+            staged,
+            false,
+            &HashMap::from([("dup-id-1".to_owned(), 3u64)]),
+            &expected_local,
+        )?;
         assert!(matches!(committed.status, DrivePullCommitStatus::Clean));
 
-        // Cell 0 gets bumped source_revision=3 AND translated fresh result_revision=3;
-        // Cell 1 keeps source_revision=1 (NOT bumped!) and persists its normalized unique ID!
-        assert_eq!(committed.notebook.cells[0].id, "dup-id-1");
-        assert_eq!(committed.notebook.cells[0].source_revision(), 3);
-        assert_eq!(committed.notebook.cells[0].result_revision(), Some(3));
-        assert_eq!(committed.notebook.cells[1].id, second_unique_id);
-        assert_eq!(committed.notebook.cells[1].source_revision(), 1);
-
-        // Reopening from disk yields IDENTICAL cell IDs and revisions!
+        // Cell 0 gets bumped source_revision=3 and translated fresh result_revision=3;
+        // cell 1 keeps source_revision=1 and persists its normalized unique ID.
         let (reopened, disk_sha) = storage::read_notebook(&nb_path)?;
         assert_eq!(disk_sha, committed.written_sha256);
-        assert_eq!(reopened.cells.len(), 2);
-        assert_eq!(reopened.cells[0].id, "dup-id-1");
-        assert_eq!(reopened.cells[0].source_revision(), 3);
-        assert_eq!(reopened.cells[0].result_revision(), Some(3));
-        assert_eq!(reopened.cells[1].id, second_unique_id);
-        assert_eq!(reopened.cells[1].source_revision(), 1);
+        for nb in [&committed.notebook, &reopened] {
+            assert_eq!(nb.cells.len(), 2);
+            assert_eq!(nb.cells[0].id, "dup-id-1");
+            assert_eq!(nb.cells[0].source_revision(), 3);
+            assert_eq!(nb.cells[0].result_revision(), Some(3));
+            assert_eq!(nb.cells[1].id, second_unique_id);
+            assert_eq!(nb.cells[1].source_revision(), 1);
+        }
         Ok(())
     }
 
     #[test]
     fn stale_drive_push_and_pull_cannot_overwrite_relinked_manifest_and_manifest_writes_are_locked()
     -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let nb_path = storage::absolute(&dir.path().join("relink_guard.ipynb"))?;
-        let mut nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'local'".into())],
-            ..storage::Notebook::default()
-        };
-        let initial_sha = storage::write_notebook(&nb_path, &mut nb)?;
+        let fx = DriveTestFixture::new()?;
+        let (nb_path, initial_sha, _) = fx.linked_nb(
+            "relink_guard.ipynb",
+            "x = 'local'",
+            "1FileAlpha000001",
+            "rev-a1",
+        )?;
 
-        // 1. Link notebook to file A and stage BOTH a push and a pull for file A.
-        let manifest_a = DriveSyncManifest {
-            file_id: "1FileAlpha000001".into(),
-            name: "alpha.ipynb".into(),
-            web_view_link: Some("https://colab.research.google.com/drive/1FileAlpha000001".into()),
-            head_revision_id: Some("rev-a1".into()),
-            remote_modified_time: Some("2026-12-30T00:00:00Z".into()),
-            last_synced_at: Some("2026-12-30T00:00:00Z".into()),
-            last_synced_sha256: Some(initial_sha.clone()),
-            conflict: false,
-            conflict_message: None,
-        };
-        save_manifest(&nb_path, &manifest_a)?;
         let staged_push_ok = stage_drive_push(&nb_path)?;
         let staged_push_conflict = stage_drive_push(&nb_path)?;
-        let remote_nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'stale_remote_a'".into())],
-            ..storage::Notebook::default()
-        };
-        let staged_pull = test_stage_drive_pull(&nb_path, &remote_nb, "rev-a2")?;
+        let staged_pull =
+            test_stage_drive_pull(&nb_path, &code_nb("x = 'stale_remote_a'"), "rev-a2")?;
 
-        // 2. Relink the notebook to newly created file B (simulating `push_local_notebook`).
-        let manifest_b = DriveSyncManifest {
-            file_id: "1FileBravo000002".into(),
-            name: "bravo.ipynb".into(),
-            web_view_link: Some("https://colab.research.google.com/drive/1FileBravo000002".into()),
-            head_revision_id: Some("rev-b1".into()),
-            remote_modified_time: Some("2026-12-31T00:00:00Z".into()),
-            last_synced_at: Some("2026-12-31T00:00:00Z".into()),
-            last_synced_sha256: Some(initial_sha.clone()),
-            conflict: false,
-            conflict_message: None,
-        };
+        let manifest_b = test_manifest(
+            "1FileBravo000002",
+            "bravo.ipynb",
+            Some("rev-b1"),
+            Some(&initial_sha),
+        );
         save_manifest(&nb_path, &manifest_b)?;
 
-        // 3. Stale push (success response) for file A MUST fail and preserve file B metadata!
+        // Stale push (success and conflict) and stale pull for file A all refuse and preserve file B.
         let err_ok = finalize_drive_push(
             staged_push_ok,
-            json!({
-                "file": {
-                    "id": "1FileAlpha000001",
-                    "name": "alpha.ipynb",
-                    "headRevisionId": "rev-a2",
-                    "modifiedTime": "2026-12-31T00:05:00Z"
-                }
-            }),
+            json!({ "file": { "id": "1FileAlpha000001", "name": "alpha.ipynb", "headRevisionId": "rev-a2" } }),
         )
         .unwrap_err();
-        let refusal_ok = err_ok
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected conflict refusal");
-        assert_eq!(refusal_ok.code, "conflict");
-        assert_eq!(
-            load_manifest(&nb_path)?.unwrap().file_id,
-            "1FileBravo000002",
-            "stale file A push success must NEVER overwrite file B manifest"
-        );
-
-        // 4. Stale push (conflict response) for file A MUST ALSO fail and preserve file B metadata!
-        let err_conflict = finalize_drive_push(
-            staged_push_conflict,
-            json!({
-                "conflict": true,
-                "remote": {
-                    "id": "1FileAlpha000001",
-                    "name": "alpha.ipynb",
-                    "headRevisionId": "rev-a2"
-                }
-            }),
-        )
-        .unwrap_err();
-        let refusal_conflict = err_conflict
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected conflict refusal");
-        assert_eq!(refusal_conflict.code, "conflict");
-        let preserved = load_manifest(&nb_path)?.unwrap();
-        assert_eq!(preserved.file_id, "1FileBravo000002");
-        assert!(!preserved.conflict);
-
-        // 5. Stale pull for file A MUST refuse BEFORE replacing local file and keep file B!
-        let err_pull = commit_drive_pull_checked(staged_pull, true)
-            .err()
-            .expect("stale pull must refuse");
-        let refusal_pull = err_pull
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected conflict refusal");
-        assert_eq!(refusal_pull.code, "conflict");
-        let (still_local, _) = storage::read_notebook(&nb_path)?;
-        assert_eq!(still_local.cells[0].source, "x = 'local'");
+        assert_refusal_code(&err_ok, "conflict");
         assert_eq!(
             load_manifest(&nb_path)?.unwrap().file_id,
             "1FileBravo000002"
         );
 
-        // 6. Verify `save_manifest` serializes through `manifest_lock_path_for`.
-        let lock_path = manifest_lock_path_for(&nb_path).expect("lock path");
-        let held_lock = storage::lock(&lock_path)?;
+        let err_conflict = finalize_drive_push(
+            staged_push_conflict,
+            json!({ "conflict": true, "remote": { "id": "1FileAlpha000001", "name": "alpha.ipynb", "headRevisionId": "rev-a2" } }),
+        )
+        .unwrap_err();
+        assert_refusal_code(&err_conflict, "conflict");
+        let preserved = load_manifest(&nb_path)?.unwrap();
+        assert_eq!(preserved.file_id, "1FileBravo000002");
+        assert!(!preserved.conflict);
+
+        let err_pull = commit_drive_pull_checked(staged_pull, true)
+            .err()
+            .expect("stale pull must refuse");
+        assert_refusal_code(&err_pull, "conflict");
+        assert_eq!(read_first_cell(&nb_path)?.0, "x = 'local'");
+        assert_eq!(
+            load_manifest(&nb_path)?.unwrap().file_id,
+            "1FileBravo000002"
+        );
+
+        // `save_manifest` serializes through `manifest_lock_path_for`.
+        let held_lock = storage::lock(&manifest_lock_path_for(&nb_path).expect("lock path"))?;
         let nb_for_thread = nb_path.clone();
         let updated_b = DriveSyncManifest {
             head_revision_id: Some("rev-b2".into()),
@@ -2925,13 +2687,12 @@ mod tests {
         assert!(
             done_rx
                 .recv_timeout(std::time::Duration::from_millis(80))
-                .is_err(),
-            "save_manifest must wait while manifest lock is held"
+                .is_err()
         );
         drop(held_lock);
         done_rx
             .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("save_manifest must complete once manifest lock is released");
+            .expect("completed after unlock");
         writer.join().unwrap();
         assert_eq!(
             load_manifest(&nb_path)?
@@ -2946,85 +2707,45 @@ mod tests {
     #[test]
     fn commit_drive_pull_holds_single_manifest_lock_across_verify_replace_and_manifest_write()
     -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let nb_path = storage::absolute(&dir.path().join("single_lock_pull.ipynb"))?;
-        let mut initial = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'local-a'".into())],
-            ..storage::Notebook::default()
-        };
-        let initial_sha = storage::write_notebook(&nb_path, &mut initial)?;
-        let manifest_a = DriveSyncManifest {
-            file_id: "1FileAlphaLock01".into(),
-            name: "alpha.ipynb".into(),
-            web_view_link: None,
-            head_revision_id: Some("rev-a1".into()),
-            remote_modified_time: Some("2026-12-31T00:00:00Z".into()),
-            last_synced_at: Some("2026-12-31T00:00:00Z".into()),
-            last_synced_sha256: Some(initial_sha.clone()),
-            conflict: false,
-            conflict_message: None,
-        };
-        save_manifest(&nb_path, &manifest_a)?;
+        let fx = DriveTestFixture::new()?;
+        let (nb_path, initial_sha, manifest_a) = fx.linked_nb(
+            "single_lock_pull.ipynb",
+            "x = 'local-a'",
+            "1FileAlphaLock01",
+            "rev-a1",
+        )?;
+        let remote_bytes = crate::ipynb::build_ipynb_bytes(&code_nb("x = 'remote-a-v2'"))?;
+        let (staged, _) = stage_pull_bytes(
+            &nb_path,
+            manifest_a,
+            true,
+            test_remote_meta("1FileAlphaLock01", "alpha.ipynb", Some("rev-a2")),
+            &remote_bytes,
+        )?;
 
-        let remote_nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'remote-a-v2'".into())],
-            ..storage::Notebook::default()
-        };
-        let staging_dir = tempfile::Builder::new()
-            .prefix("turbobook-single-lock-pull-")
-            .tempdir()?;
-        let staged_ipynb = staging_dir.path().join("pulled.ipynb");
-        fs::write(&staged_ipynb, crate::ipynb::build_ipynb_bytes(&remote_nb)?)?;
-        let (parsed_notebook, _) = storage::read_notebook(&staged_ipynb)?;
-        let staged = StagedDrivePull {
-            abs_path: nb_path.clone(),
-            manifest: manifest_a,
-            had_manifest: true,
-            expected_local: capture_expected_local_file(&nb_path)?,
-            remote: DriveFileMeta {
-                id: "1FileAlphaLock01".into(),
-                name: "alpha.ipynb".into(),
-                head_revision_id: Some("rev-a2".into()),
-                ..DriveFileMeta::default()
-            },
-            _staging_dir: staging_dir,
-            staged_ipynb,
-            parsed_notebook,
-        };
-
-        // Attempt a concurrent relink A -> B RIGHT BETWEEN file_id verification and local file
-        // replacement. Because ONE manifest lock covers verify -> write_atomic_checked ->
-        // manifest publication, the concurrent relink MUST block until AFTER BOTH replace AND
-        // manifest A write finish!
-        let relink_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Concurrent relink A -> B between verify and replace stays blocked under the single lock.
+        let relink_finished = Arc::new(AtomicBool::new(false));
         let relink_finished_hook = relink_finished.clone();
-        let relink_handle_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let relink_handle_slot = Arc::new(Mutex::new(None));
         let relink_handle_hook = relink_handle_slot.clone();
         let nb_for_hook = nb_path.clone();
-        let sha_for_b = initial_sha;
-        set_post_verify_before_replace_hook(nb_path.clone(), move || {
-            let nb_thread = nb_for_hook.clone();
-            let flag = relink_finished_hook.clone();
+        faults::set_post_verify_before_replace_hook(nb_path.clone(), move || {
+            let (nb_thread, flag) = (nb_for_hook.clone(), relink_finished_hook.clone());
             let handle = std::thread::spawn(move || {
-                let manifest_b = DriveSyncManifest {
-                    file_id: "1FileBravoLock02".into(),
-                    name: "bravo.ipynb".into(),
-                    web_view_link: None,
-                    head_revision_id: Some("rev-b1".into()),
-                    remote_modified_time: None,
-                    last_synced_at: None,
-                    last_synced_sha256: Some(sha_for_b),
-                    conflict: false,
-                    conflict_message: None,
-                };
-                save_manifest(&nb_thread, &manifest_b).unwrap();
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                save_manifest(
+                    &nb_thread,
+                    &test_manifest(
+                        "1FileBravoLock02",
+                        "bravo.ipynb",
+                        Some("rev-b1"),
+                        Some(&initial_sha),
+                    ),
+                )
+                .unwrap();
+                flag.store(true, Ordering::SeqCst);
             });
             std::thread::sleep(std::time::Duration::from_millis(80));
-            assert!(
-                !relink_finished_hook.load(std::sync::atomic::Ordering::SeqCst),
-                "concurrent relink MUST remain blocked on manifest lock until pull replaces file and publishes manifest"
-            );
+            assert!(!relink_finished_hook.load(Ordering::SeqCst));
             *relink_handle_hook.lock().unwrap() = Some(handle);
         });
 
@@ -3036,16 +2757,15 @@ mod tests {
             Some("rev-a2")
         );
 
-        let handle = relink_handle_slot
+        relink_handle_slot
             .lock()
             .unwrap()
             .take()
-            .expect("hook ran and spawned relink thread");
-        handle.join().unwrap();
-        assert!(relink_finished.load(std::sync::atomic::Ordering::SeqCst));
-        let (on_disk, _) = storage::read_notebook(&nb_path)?;
-        assert_eq!(on_disk.cells[0].source, "x = 'remote-a-v2'");
-        // Relink completed cleanly strictly AFTER pull finished and released its single lock.
+            .expect("hook ran")
+            .join()
+            .unwrap();
+        assert!(relink_finished.load(Ordering::SeqCst));
+        assert_eq!(read_first_cell(&nb_path)?.0, "x = 'remote-a-v2'");
         assert_eq!(
             load_manifest(&nb_path)?.unwrap().file_id,
             "1FileBravoLock02"
@@ -3056,68 +2776,47 @@ mod tests {
     #[test]
     fn push_local_notebook_cas_preserves_concurrent_manifest_and_reports_created_copy() -> Result<()>
     {
-        let dir = tempfile::tempdir()?;
-        let nb_path = storage::absolute(&dir.path().join("cas_push.ipynb"))?;
-        let mut nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 1".into())],
-            ..storage::Notebook::default()
-        };
-        let sha = storage::write_notebook(&nb_path, &mut nb)?;
+        let fx = DriveTestFixture::new()?;
+        let (nb_path, sha) = fx.write_code_nb("cas_push.ipynb", "x = 1")?;
 
-        // 1. Unlinked -> concurrent CLI/Desktop `drive push` links to file B before our upload ends.
+        let assert_cas_conflict = |expected: Option<DriveSyncManifest>, id: &str, url: &str| {
+            let err = finalize_push_local_notebook(
+                nb_path.clone(),
+                sha.clone(),
+                expected,
+                json!({ "file": { "id": id, "name": "copy.ipynb", "webViewLink": url, "headRevisionId": "rev-1" } }),
+            )
+            .unwrap_err();
+            let r = assert_refusal_code(&err, "conflict");
+            assert!(
+                r.message.contains(id) && r.message.contains(url),
+                "{}",
+                r.message
+            );
+        };
+
+        // 1. Unlinked -> concurrent link to B refuses, preserves B, and reports created copy.
         let expected_unlinked = load_manifest_locked(&nb_path)?;
         assert!(expected_unlinked.is_none());
-        let concurrent_b = DriveSyncManifest {
-            file_id: "1ConcurrentBravo01".into(),
-            name: "bravo.ipynb".into(),
-            web_view_link: Some("https://drive.google.com/file/d/1ConcurrentBravo01/view".into()),
-            head_revision_id: Some("rev-b1".into()),
-            remote_modified_time: Some("2026-12-31T01:00:00Z".into()),
-            last_synced_at: Some("2026-12-31T01:00:00Z".into()),
-            last_synced_sha256: Some(sha.clone()),
-            conflict: false,
-            conflict_message: None,
-        };
+        let concurrent_b = test_manifest(
+            "1ConcurrentBravo01",
+            "bravo.ipynb",
+            Some("rev-b1"),
+            Some(&sha),
+        );
         save_manifest(&nb_path, &concurrent_b)?;
-
-        let err_unlinked = finalize_push_local_notebook(
-            nb_path.clone(),
-            sha.clone(),
+        assert_cas_conflict(
             expected_unlinked,
-            json!({
-                "file": {
-                    "id": "1CreatedCopyC001",
-                    "name": "copy_c.ipynb",
-                    "webViewLink": "https://drive.google.com/file/d/1CreatedCopyC001/view",
-                    "headRevisionId": "rev-c1",
-                    "modifiedTime": "2026-12-31T01:01:00Z"
-                }
-            }),
-        )
-        .unwrap_err();
-        let refusal1 = err_unlinked
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected conflict refusal");
-        assert_eq!(refusal1.code, "conflict");
-        assert!(
-            refusal1.message.contains("1CreatedCopyC001"),
-            "conflict message must report created copy ID: {}",
-            refusal1.message
+            "1CreatedCopyC001",
+            "https://drive.google.com/file/d/1CreatedCopyC001/view",
         );
-        assert!(
-            refusal1
-                .message
-                .contains("https://drive.google.com/file/d/1CreatedCopyC001/view"),
-            "conflict message must report created copy URL: {}",
-            refusal1.message
+        assert_eq!(
+            load_manifest(&nb_path)?.unwrap().file_id,
+            "1ConcurrentBravo01"
         );
-        let preserved_b = load_manifest(&nb_path)?.unwrap();
-        assert_eq!(preserved_b.file_id, "1ConcurrentBravo01");
-        assert_eq!(preserved_b.head_revision_id.as_deref(), Some("rev-b1"));
 
-        // 2. Linked to B@rev-b1 -> concurrent DriveSync push updates B to rev-b2 before our upload ends.
+        // 2. Linked to B@rev-b1 -> concurrent bump to B@rev-b2 refuses and preserves rev-b2.
         let expected_b1 = load_manifest_locked(&nb_path)?;
-        assert!(expected_b1.is_some());
         save_manifest(
             &nb_path,
             &DriveSyncManifest {
@@ -3125,48 +2824,43 @@ mod tests {
                 ..concurrent_b
             },
         )?;
-        let err_rev = finalize_push_local_notebook(
-            nb_path.clone(),
-            sha.clone(),
+        assert_cas_conflict(
             expected_b1,
-            json!({
-                "file": {
-                    "id": "1CreatedCopyD002",
-                    "name": "copy_d.ipynb",
-                    "webViewLink": "https://drive.google.com/file/d/1CreatedCopyD002/view",
-                    "headRevisionId": "rev-d1"
-                }
-            }),
-        )
-        .unwrap_err();
-        let refusal2 = err_rev
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected conflict refusal");
-        assert_eq!(refusal2.code, "conflict");
-        assert!(refusal2.message.contains("1CreatedCopyD002"));
-        assert!(
-            refusal2
-                .message
-                .contains("https://drive.google.com/file/d/1CreatedCopyD002/view")
+            "1CreatedCopyD002",
+            "https://drive.google.com/file/d/1CreatedCopyD002/view",
         );
-        let preserved_b2 = load_manifest(&nb_path)?.unwrap();
-        assert_eq!(preserved_b2.file_id, "1ConcurrentBravo01");
-        assert_eq!(preserved_b2.head_revision_id.as_deref(), Some("rev-b2"));
+        assert_eq!(
+            load_manifest(&nb_path)?
+                .unwrap()
+                .head_revision_id
+                .as_deref(),
+            Some("rev-b2")
+        );
 
-        // 3. Matching manifest -> commits new link cleanly!
+        // 3. Same file_id & rev-b2 -> concurrent sync records conflict flag/message; CAS refuses.
         let expected_b2 = load_manifest_locked(&nb_path)?;
+        assert!(
+            finalize_drive_push(
+                stage_drive_push(&nb_path)?,
+                json!({ "conflict": true, "remote": { "id": "1ConcurrentBravo01", "name": "bravo.ipynb", "headRevisionId": "rev-b3" } }),
+            )?
+            .conflict
+        );
+        let on_disk_conflict = load_manifest(&nb_path)?.unwrap();
+        assert!(on_disk_conflict.conflict && on_disk_conflict.conflict_message.is_some());
+        assert_cas_conflict(
+            expected_b2,
+            "1NewCopyConflict99",
+            "https://colab.research.google.com/drive/1NewCopyConflict99",
+        );
+        assert_eq!(load_manifest(&nb_path)?.unwrap(), on_disk_conflict);
+
+        // 4. Matching manifest commits the new link cleanly.
         let report = finalize_push_local_notebook(
             nb_path.clone(),
             sha,
-            expected_b2,
-            json!({
-                "file": {
-                    "id": "1CreatedCopyE003",
-                    "name": "copy_e.ipynb",
-                    "webViewLink": "https://drive.google.com/file/d/1CreatedCopyE003/view",
-                    "headRevisionId": "rev-e1"
-                }
-            }),
+            load_manifest_locked(&nb_path)?,
+            json!({ "file": { "id": "1CreatedCopyE003", "name": "copy_e.ipynb", "headRevisionId": "rev-e1" } }),
         )?;
         assert_eq!(report.file.id, "1CreatedCopyE003");
         assert_eq!(
@@ -3177,326 +2871,102 @@ mod tests {
     }
 
     #[test]
-    fn push_local_notebook_cas_detects_concurrent_conflict_flag_and_message() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let nb_path = storage::absolute(&dir.path().join("cas_conflict_flag.ipynb"))?;
-        let mut nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 1".into())],
-            ..storage::Notebook::default()
-        };
-        let sha = storage::write_notebook(&nb_path, &mut nb)?;
-
-        let initial_manifest = DriveSyncManifest {
-            file_id: "1FileOriginal0001".into(),
-            name: "orig.ipynb".into(),
-            web_view_link: Some("https://drive.google.com/file/d/1FileOriginal0001/view".into()),
-            head_revision_id: Some("rev-1".into()),
-            remote_modified_time: Some("2026-12-31T01:00:00Z".into()),
-            last_synced_at: Some("2026-12-31T01:00:00Z".into()),
-            last_synced_sha256: Some(sha.clone()),
-            conflict: false,
-            conflict_message: None,
-        };
-        save_manifest(&nb_path, &initial_manifest)?;
-
-        // Capture full manifest before new-copy upload starts.
-        let expected_before = load_manifest_locked(&nb_path)?;
-        assert_eq!(expected_before.as_ref(), Some(&initial_manifest));
-
-        // Concurrently, an ordinary sync records a remote conflict on the SAME file_id & rev-1!
-        let staged_sync = stage_drive_push(&nb_path)?;
-        let sync_conflict = finalize_drive_push(
-            staged_sync,
-            json!({
-                "conflict": true,
-                "remote": {
-                    "id": "1FileOriginal0001",
-                    "name": "orig.ipynb",
-                    "headRevisionId": "rev-2"
-                }
-            }),
-        )?;
-        assert!(sync_conflict.conflict);
-        let on_disk_conflict = load_manifest(&nb_path)?.unwrap();
-        assert!(on_disk_conflict.conflict);
-        assert!(on_disk_conflict.conflict_message.is_some());
-        assert_eq!(on_disk_conflict.head_revision_id.as_deref(), Some("rev-1"));
-
-        // New-copy CAS MUST refuse to overwrite the newly recorded conflict manifest and MUST
-        // report the created copy ID and URL!
-        let err = finalize_push_local_notebook(
-            nb_path.clone(),
-            sha,
-            expected_before,
-            json!({
-                "file": {
-                    "id": "1NewCopyConflict99",
-                    "name": "new_copy.ipynb",
-                    "webViewLink": "https://colab.research.google.com/drive/1NewCopyConflict99",
-                    "headRevisionId": "rev-new-1"
-                }
-            }),
-        )
-        .unwrap_err();
-        let refusal = err
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected conflict SessionRefusal");
-        assert_eq!(refusal.code, "conflict");
-        assert!(
-            refusal.message.contains("1NewCopyConflict99"),
-            "missing created copy ID: {}",
-            refusal.message
-        );
-        assert!(
-            refusal
-                .message
-                .contains("https://colab.research.google.com/drive/1NewCopyConflict99"),
-            "missing created copy URL: {}",
-            refusal.message
-        );
-        let preserved = load_manifest(&nb_path)?.unwrap();
-        assert_eq!(preserved, on_disk_conflict);
-        assert!(preserved.conflict);
-        Ok(())
-    }
-
-    #[test]
-    fn confirmed_destructive_drive_pull_refuses_external_disk_write_under_manifest_lock()
-    -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let nb_path = storage::absolute(&dir.path().join("external_save_race.ipynb"))?;
-        let mut initial = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'initial'".into())],
-            ..storage::Notebook::default()
-        };
-        let initial_sha = storage::write_notebook(&nb_path, &mut initial)?;
-        save_manifest(
-            &nb_path,
-            &DriveSyncManifest {
-                file_id: "1TestFileId12345".into(),
-                name: "external_save_race.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(initial_sha.clone()),
-                conflict: false,
-                conflict_message: None,
-            },
-        )?;
-
-        let remote_nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'remote-overwrite'".into())],
-            ..storage::Notebook::default()
-        };
-        let staged = test_stage_drive_pull(&nb_path, &remote_nb, "rev-2")?;
-
-        // Hold manifest lock, spawn confirmed destructive pull (`discard_local = true`) expecting
-        // `initial_sha`, write an external local edit while lock is held, then release lock.
-        let (_, manifest_lock) = lock_manifest(&nb_path)?;
-        let expected_hash = initial_sha.clone();
-        let pull_thread = std::thread::spawn(move || {
-            commit_drive_pull_checked_with_revisions(
-                staged,
-                true,
-                &HashMap::new(),
-                &ExpectedLocalFile::Digest(expected_hash),
-            )
-        });
-
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let mut external_nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new(
-                "x = 'external-save-after-confirm'".into(),
-            )],
-            ..storage::Notebook::default()
-        };
-        let external_sha = storage::write_notebook(&nb_path, &mut external_nb)?;
-        assert_ne!(external_sha, initial_sha);
-        drop(manifest_lock);
-
-        let Err(err) = pull_thread.join().expect("pull thread panicked") else {
-            panic!("destructive pull must refuse after external disk write");
-        };
-        let refusal = err
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected SessionRefusal");
-        assert_eq!(
-            refusal.cause,
-            Some(crate::protocol::ErrorCause::FileChanged)
-        );
-        assert_eq!(refusal.code, "changed");
-
-        // External local edit MUST remain completely intact on disk!
-        let (on_disk, on_disk_sha) = storage::read_notebook(&nb_path)?;
-        assert_eq!(on_disk_sha, external_sha);
-        assert_eq!(on_disk.cells[0].source, "x = 'external-save-after-confirm'");
-        Ok(())
-    }
-
-    #[test]
     fn stage_drive_push_validates_expected_file_id_before_upload() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let nb_path = storage::absolute(&dir.path().join("push_expected_id.ipynb"))?;
-        let mut nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 1".into())],
-            ..storage::Notebook::default()
-        };
-        let sha = storage::write_notebook(&nb_path, &mut nb)?;
-        save_manifest(
-            &nb_path,
-            &DriveSyncManifest {
-                file_id: "1FileAuthoritativeB".into(),
-                name: "b.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-b1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(sha),
-                conflict: false,
-                conflict_message: None,
-            },
+        let fx = DriveTestFixture::new()?;
+        let (nb_path, _, _) = fx.linked_nb(
+            "push_expected_id.ipynb",
+            "x = 1",
+            "1FileAuthoritativeB",
+            "rev-b1",
         )?;
 
-        let Err(err) = stage_drive_push_with_expected_file_id(&nb_path, Some("1FileStaleA0000001"))
-        else {
-            panic!("expected mismatch refusal");
-        };
-        let refusal = err
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected SessionRefusal");
-        assert_eq!(refusal.code, "conflict");
-        assert!(refusal.message.contains("1FileStaleA0000001"));
-        assert!(refusal.message.contains("1FileAuthoritativeB"));
-
-        let staged_ok =
-            stage_drive_push_with_expected_file_id(&nb_path, Some("1FileAuthoritativeB"))?;
-        assert_eq!(staged_ok.manifest.file_id, "1FileAuthoritativeB");
+        let err = stage_drive_push_with_expected_file_id(&nb_path, Some("1FileStaleA0000001"))
+            .err()
+            .expect("expected mismatch refusal");
+        let refusal = assert_refusal_code(&err, "conflict");
+        assert!(
+            refusal.message.contains("1FileStaleA0000001")
+                && refusal.message.contains("1FileAuthoritativeB")
+        );
+        assert_eq!(
+            stage_drive_push_with_expected_file_id(&nb_path, Some("1FileAuthoritativeB"))?
+                .manifest
+                .file_id,
+            "1FileAuthoritativeB"
+        );
         Ok(())
     }
 
     #[test]
     fn drive_open_holds_registry_and_manifest_locks_preventing_concurrent_link_overwrite()
     -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let runtime_root = dir.path().join("runtime");
-        let recovery_root = dir.path().join("recovery");
-        fs::create_dir_all(&runtime_root)?;
-        fs::create_dir_all(&recovery_root)?;
+        let fx = DriveTestFixture::new()?;
+        let (rt, rec) = fx.runtime_and_recovery()?;
+        let (nb_path, sha_v1, _) =
+            fx.linked_nb("open_race.ipynb", "x = 'v1'", "1OpenFileOld00001", "rev-1")?;
+        let (staged_path, _) = fx.write_code_nb("staged_open.ipynb", "x = 'from-old-file'")?;
 
-        let nb_path = storage::absolute(&dir.path().join("open_race.ipynb"))?;
-        let mut initial = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'v1'".into())],
-            ..storage::Notebook::default()
-        };
-        let sha_v1 = storage::write_notebook(&nb_path, &mut initial)?;
-        save_manifest(
-            &nb_path,
-            &DriveSyncManifest {
-                file_id: "1OpenFileOld00001".into(),
-                name: "open_race.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(sha_v1.clone()),
-                conflict: false,
-                conflict_message: None,
-            },
-        )?;
-
-        let staged_path = dir.path().join("staged_open.ipynb");
-        let mut remote = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'from-old-file'".into())],
-            ..storage::Notebook::default()
-        };
-        storage::write_notebook(&staged_path, &mut remote)?;
-
-        // Part A: A concurrent publisher holds `manifest_lock`, publishes a new Drive link
-        // (`1OpenFileNew00002`), and releases `manifest_lock` while `finalize_open_drive_download_in`
-        // for `1OpenFileOld00001` is waiting -> Drive Open MUST observe the new link under lock
-        // and REFUSE to overwrite!
+        // Part A: concurrent publisher changes Drive link while Drive Open waits on manifest_lock.
         let (manifest_path, manifest_lock) = lock_manifest(&nb_path)?;
-        let rt_a = runtime_root.clone();
-        let rec_a = recovery_root.clone();
-        let nb_a = nb_path.clone();
-        let staged_a = staged_path.clone();
+        let (rt_a, rec_a, nb_a, st_a) = (
+            rt.clone(),
+            rec.clone(),
+            nb_path.clone(),
+            staged_path.clone(),
+        );
         let open_thread = std::thread::spawn(move || {
             finalize_open_drive_download_in(
                 &rt_a,
                 &rec_a,
                 &nb_a,
-                &staged_a,
+                &st_a,
                 "1OpenFileOld00001",
-                DriveFileMeta {
-                    id: "1OpenFileOld00001".into(),
-                    name: "open_race.ipynb".into(),
-                    head_revision_id: Some("rev-2".into()),
-                    ..DriveFileMeta::default()
-                },
+                test_remote_meta("1OpenFileOld00001", "open_race.ipynb", Some("rev-2")),
             )
         });
-
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let new_manifest = DriveSyncManifest {
-            file_id: "1OpenFileNew00002".into(),
-            name: "open_race.ipynb".into(),
-            web_view_link: Some("https://drive.google.com/file/d/1OpenFileNew00002/view".into()),
-            head_revision_id: Some("rev-new-1".into()),
-            remote_modified_time: None,
-            last_synced_at: None,
-            last_synced_sha256: Some(sha_v1.clone()),
-            conflict: false,
-            conflict_message: None,
-        };
-        write_manifest_with_guard(&manifest_path, &new_manifest, &manifest_lock)?;
+        write_manifest_with_guard(
+            &manifest_path,
+            &test_manifest(
+                "1OpenFileNew00002",
+                "open_race.ipynb",
+                Some("rev-new-1"),
+                Some(&sha_v1),
+            ),
+            &manifest_lock,
+        )?;
         drop(manifest_lock);
 
-        let err = open_thread
-            .join()
-            .expect("open thread panicked")
-            .expect_err("Drive Open must refuse after concurrent new link publish");
-        let refusal = err
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected SessionRefusal");
-        assert_eq!(
-            refusal.cause,
-            Some(crate::protocol::ErrorCause::FileChanged)
+        assert_refusal_cause(
+            &open_thread.join().unwrap().unwrap_err(),
+            ErrorCause::FileChanged,
         );
         assert_eq!(
             load_manifest(&nb_path)?.unwrap().file_id,
             "1OpenFileNew00002"
         );
-        let (on_disk, _) = storage::read_notebook(&nb_path)?;
-        assert_eq!(on_disk.cells[0].source, "x = 'v1'");
+        assert_eq!(read_first_cell(&nb_path)?.0, "x = 'v1'");
 
-        // Part B: Verify `finalize_open_drive_download_in` STILL holds `manifest_lock` between
-        // destination verification and replacement/manifest write (so `try_lock` returns WouldBlock!).
+        // Part B: `manifest_lock` remains continuously held across verify, replace, and manifest write.
         let lock_path = manifest_lock_path_for(&nb_path).unwrap();
-        let lock_path_hook = lock_path.clone();
-        set_post_verify_before_replace_hook(nb_path.clone(), move || {
+        faults::set_post_verify_before_replace_hook(nb_path.clone(), move || {
             let probe = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(&lock_path_hook)
+                .open(&lock_path)
                 .unwrap();
-            assert!(
-                matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
-                "manifest_lock MUST remain continuously held across verification, replacement, and manifest write"
-            );
+            assert!(matches!(
+                probe.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
         });
         let report = finalize_open_drive_download_in(
-            &runtime_root,
-            &recovery_root,
+            &rt,
+            &rec,
             &nb_path,
             &staged_path,
             "1OpenFileNew00002",
-            DriveFileMeta {
-                id: "1OpenFileNew00002".into(),
-                name: "open_race.ipynb".into(),
-                head_revision_id: Some("rev-new-2".into()),
-                ..DriveFileMeta::default()
-            },
+            test_remote_meta("1OpenFileNew00002", "open_race.ipynb", Some("rev-new-2")),
         )?;
         assert_eq!(report.drive.file_id, "1OpenFileNew00002");
         assert_eq!(
@@ -3512,91 +2982,47 @@ mod tests {
     #[test]
     fn confirmed_drive_pull_must_be_absent_refuses_concurrent_file_creation_even_after_verify()
     -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let nb_path = storage::absolute(&dir.path().join("missing_until_race.ipynb"))?;
+        let fx = DriveTestFixture::new()?;
+        let nb_path = fx.abs("missing_until_race.ipynb")?;
         save_manifest(
             &nb_path,
-            &DriveSyncManifest {
-                file_id: "1TestFileId12345".into(),
-                name: "missing_until_race.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: None,
-                conflict: false,
-                conflict_message: None,
-            },
+            &test_manifest(
+                "1TestFileId12345",
+                "missing_until_race.ipynb",
+                Some("rev-1"),
+                None,
+            ),
         )?;
-        assert!(!nb_path.exists());
+        let remote_nb = code_nb("x = 'remote-pull'");
 
-        let remote_nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'remote-pull'".into())],
-            ..storage::Notebook::default()
-        };
-
-        // 1. Another process creates the file DURING temp-file write/fsync -> refused under lock!
-        let staged_1 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-2")?;
-        let nb_for_prepare = nb_path.clone();
+        // 1. Created during temp-file prepare/fsync -> refused under lock.
+        let nb_1 = nb_path.clone();
         storage::set_during_prepare_atomic_write_hook(nb_path.clone(), move || {
-            let mut ext = storage::Notebook {
-                cells: vec![storage::StoredCell::new(
-                    "x = 'created-during-prepare'".into(),
-                )],
-                ..storage::Notebook::default()
-            };
-            storage::write_notebook(&nb_for_prepare, &mut ext).unwrap();
+            write_code_notebook(&nb_1, "x = 'created-during-prepare'").unwrap();
         });
-        let err_1 = commit_drive_pull_checked_with_revisions(
-            staged_1,
-            true,
-            &HashMap::new(),
-            &ExpectedLocalFile::MustBeAbsent,
-        )
-        .err()
-        .expect("MustBeAbsent pull must refuse file created during temp-file prepare");
-        let refusal_1 = err_1
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected SessionRefusal");
-        assert_eq!(
-            refusal_1.cause,
-            Some(crate::protocol::ErrorCause::FileChanged)
-        );
-        let (on_disk_1, _) = storage::read_notebook(&nb_path)?;
-        assert_eq!(on_disk_1.cells[0].source, "x = 'created-during-prepare'");
+        pull_expect_file_changed(
+            &nb_path,
+            &remote_nb,
+            "rev-2",
+            ExpectedLocalFile::MustBeAbsent,
+            "x = 'created-during-prepare'",
+        )?;
 
-        // 2. Remove file and race creation AFTER absence verification right before exclusive link!
+        // 2. Created after absence verification right before exclusive hard_link -> refused.
         fs::remove_file(&nb_path)?;
-        let staged_2 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-3")?;
-        let nb_for_link = nb_path.clone();
-        set_post_verify_before_replace_hook(nb_path.clone(), move || {
-            let mut ext = storage::Notebook {
-                cells: vec![storage::StoredCell::new(
-                    "x = 'created-before-hardlink'".into(),
-                )],
-                ..storage::Notebook::default()
-            };
-            storage::write_notebook(&nb_for_link, &mut ext).unwrap();
+        let nb_2 = nb_path.clone();
+        faults::set_post_verify_before_replace_hook(nb_path.clone(), move || {
+            write_code_notebook(&nb_2, "x = 'created-before-hardlink'").unwrap();
         });
-        let err_2 = commit_drive_pull_checked_with_revisions(
-            staged_2,
-            true,
-            &HashMap::new(),
-            &ExpectedLocalFile::MustBeAbsent,
-        )
-        .err()
-        .expect("MustBeAbsent exclusive hard_link must refuse file created after verify");
-        let refusal_2 = err_2
-            .downcast_ref::<crate::protocol::SessionRefusal>()
-            .expect("expected SessionRefusal");
-        assert_eq!(
-            refusal_2.cause,
-            Some(crate::protocol::ErrorCause::FileChanged)
-        );
-        let (on_disk_2, _) = storage::read_notebook(&nb_path)?;
-        assert_eq!(on_disk_2.cells[0].source, "x = 'created-before-hardlink'");
+        pull_expect_file_changed(
+            &nb_path,
+            &remote_nb,
+            "rev-3",
+            ExpectedLocalFile::MustBeAbsent,
+            "x = 'created-before-hardlink'",
+        )?;
 
-        // 3. When destination stays absent, MustBeAbsent exclusive hard_link commits cleanly!
+        // 3. When destination stays absent, MustBeAbsent exclusive hard_link commits cleanly.
         fs::remove_file(&nb_path)?;
         let staged_3 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-4")?;
         let committed = commit_drive_pull_checked_with_revisions(
@@ -3606,162 +3032,104 @@ mod tests {
             &ExpectedLocalFile::MustBeAbsent,
         )?;
         assert!(matches!(committed.status, DrivePullCommitStatus::Clean));
-        let (on_disk_3, _) = storage::read_notebook(&nb_path)?;
-        assert_eq!(on_disk_3.cells[0].source, "x = 'remote-pull'");
+        assert_eq!(read_first_cell(&nb_path)?.0, "x = 'remote-pull'");
         Ok(())
     }
 
     #[test]
-    fn confirmed_drive_pull_digest_preserves_external_edit_across_prepare_verify_and_rename_races()
-    -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let nb_path = storage::absolute(&dir.path().join("digest_race.ipynb"))?;
-        let mut initial = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'initial'".into())],
-            ..storage::Notebook::default()
-        };
-        let initial_sha = storage::write_notebook(&nb_path, &mut initial)?;
-        save_manifest(
-            &nb_path,
-            &DriveSyncManifest {
-                file_id: "1TestFileId12345".into(),
-                name: "digest_race.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(initial_sha.clone()),
-                conflict: false,
-                conflict_message: None,
-            },
+    fn confirmed_drive_pull_digest_preserves_external_edit_across_races() -> Result<()> {
+        let fx = DriveTestFixture::new()?;
+        let (nb_path, initial_sha, _) = fx.linked_nb(
+            "digest_race.ipynb",
+            "x = 'initial'",
+            "1TestFileId12345",
+            "rev-1",
         )?;
+        let remote_nb = code_nb("x = 'remote-pull'");
 
-        let remote_nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'remote-pull'".into())],
-            ..storage::Notebook::default()
-        };
+        // 1. Concurrent thread writes an external edit while manifest_lock is held.
+        let staged_0 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-2")?;
+        let (_, manifest_lock) = lock_manifest(&nb_path)?;
+        let expected_0 = initial_sha.clone();
+        let pull_thread = std::thread::spawn(move || {
+            commit_drive_pull_checked_with_revisions(
+                staged_0,
+                true,
+                &HashMap::new(),
+                &ExpectedLocalFile::Digest(expected_0),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let sha_0 = write_code_notebook(&nb_path, "x = 'external-save-after-confirm'")?;
+        assert_ne!(sha_0, initial_sha);
+        drop(manifest_lock);
+        assert_refusal_cause(
+            &pull_thread.join().unwrap().err().unwrap(),
+            ErrorCause::FileChanged,
+        );
+        assert_eq!(
+            read_first_cell(&nb_path)?.0,
+            "x = 'external-save-after-confirm'"
+        );
 
-        // 1. External edit during temp-file write/sync -> caught by lock-protected re-verify!
-        let staged_1 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-2")?;
+        // 2. External edit during temp-file prepare/sync -> caught by lock-protected re-verify.
         let nb_1 = nb_path.clone();
         storage::set_during_prepare_atomic_write_hook(nb_path.clone(), move || {
-            let mut ext = storage::Notebook {
-                cells: vec![storage::StoredCell::new("x = 'edit-during-prepare'".into())],
-                ..storage::Notebook::default()
-            };
-            storage::write_notebook(&nb_1, &mut ext).unwrap();
+            write_code_notebook(&nb_1, "x = 'edit-during-prepare'").unwrap();
         });
-        let err_1 = commit_drive_pull_checked_with_revisions(
-            staged_1,
-            true,
-            &HashMap::new(),
-            &ExpectedLocalFile::Digest(initial_sha.clone()),
-        )
-        .err()
-        .expect("pull must refuse external edit written during temp-file prepare/sync");
-        assert_eq!(
-            err_1
-                .downcast_ref::<crate::protocol::SessionRefusal>()
-                .unwrap()
-                .cause,
-            Some(crate::protocol::ErrorCause::FileChanged)
-        );
-        let (on_disk_1, sha_1) = storage::read_notebook(&nb_path)?;
-        assert_eq!(on_disk_1.cells[0].source, "x = 'edit-during-prepare'");
+        let sha_1 = pull_expect_file_changed(
+            &nb_path,
+            &remote_nb,
+            "rev-3",
+            ExpectedLocalFile::Digest(sha_0),
+            "x = 'edit-during-prepare'",
+        )?;
 
-        // 2. External edit written AFTER initial lock digest verification (before backup/rename)!
-        let staged_2 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-3")?;
+        // 3. External edit after initial lock digest verification (before swap).
         let nb_2 = nb_path.clone();
-        set_post_verify_before_replace_hook(nb_path.clone(), move || {
-            let mut ext = storage::Notebook {
-                cells: vec![storage::StoredCell::new("x = 'edit-after-verify'".into())],
-                ..storage::Notebook::default()
-            };
-            storage::write_notebook(&nb_2, &mut ext).unwrap();
+        faults::set_post_verify_before_replace_hook(nb_path.clone(), move || {
+            write_code_notebook(&nb_2, "x = 'edit-after-verify'").unwrap();
         });
-        let err_2 = commit_drive_pull_checked_with_revisions(
-            staged_2,
-            true,
-            &HashMap::new(),
-            &ExpectedLocalFile::Digest(sha_1),
-        )
-        .err()
-        .expect("pull must refuse external edit written after initial verification");
-        assert_eq!(
-            err_2
-                .downcast_ref::<crate::protocol::SessionRefusal>()
-                .unwrap()
-                .cause,
-            Some(crate::protocol::ErrorCause::FileChanged)
-        );
-        let (on_disk_2, sha_2) = storage::read_notebook(&nb_path)?;
-        assert_eq!(on_disk_2.cells[0].source, "x = 'edit-after-verify'");
+        let sha_2 = pull_expect_file_changed(
+            &nb_path,
+            &remote_nb,
+            "rev-4",
+            ExpectedLocalFile::Digest(sha_1),
+            "x = 'edit-after-verify'",
+        )?;
 
-        // 3. In-place unlocked external edit written AFTER hard-link backup & RIGHT BEFORE rename!
-        //    Post-rename backup digest check detects the mismatch and cleanly restores external bytes!
-        let staged_3 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-4")?;
-        let mut ext_inplace = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'inplace-race-rename'".into())],
-            ..storage::Notebook::default()
-        };
-        let ext_inplace_bytes = storage::notebook_bytes_for_path(&nb_path, &mut ext_inplace)?;
+        // 4. In-place external edit right before swap -> post-swap check restores external bytes.
+        let ext_inplace_bytes =
+            storage::notebook_bytes_for_path(&nb_path, &mut code_nb("x = 'inplace-race-rename'"))?;
         let ext_inplace_sha = storage::digest(&ext_inplace_bytes);
         let nb_3 = nb_path.clone();
         storage::set_post_backup_before_rename_hook(nb_path.clone(), move || {
             fs::write(&nb_3, &ext_inplace_bytes).unwrap();
         });
-        let err_3 = commit_drive_pull_checked_with_revisions(
-            staged_3,
-            true,
-            &HashMap::new(),
-            &ExpectedLocalFile::Digest(sha_2),
-        )
-        .err()
-        .expect(
-            "pull must detect in-place race during rename and restore displaced external bytes",
-        );
-        assert_eq!(
-            err_3
-                .downcast_ref::<crate::protocol::SessionRefusal>()
-                .unwrap()
-                .cause,
-            Some(crate::protocol::ErrorCause::FileChanged)
-        );
-        let (on_disk_3, sha_3) = storage::read_notebook(&nb_path)?;
+        let sha_3 = pull_expect_file_changed(
+            &nb_path,
+            &remote_nb,
+            "rev-5",
+            ExpectedLocalFile::Digest(sha_2),
+            "x = 'inplace-race-rename'",
+        )?;
         assert_eq!(sha_3, ext_inplace_sha);
-        assert_eq!(on_disk_3.cells[0].source, "x = 'inplace-race-rename'");
 
-        // 4. External ATOMIC temp+rename save (`storage::write_notebook`) right before swap!
-        //    Atomic exchange catches the new inode, restores it cleanly, and reports FileChanged!
-        let staged_4 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-5")?;
+        // 5. External atomic temp+rename save right before swap -> atomic exchange restores new inode.
         let nb_4 = nb_path.clone();
         storage::set_post_backup_before_rename_hook(nb_path.clone(), move || {
-            let mut ext_atomic = storage::Notebook {
-                cells: vec![storage::StoredCell::new("x = 'atomic-rename-race'".into())],
-                ..storage::Notebook::default()
-            };
-            storage::write_notebook(&nb_4, &mut ext_atomic).unwrap();
+            write_code_notebook(&nb_4, "x = 'atomic-rename-race'").unwrap();
         });
-        let err_4 = commit_drive_pull_checked_with_revisions(
-            staged_4,
-            true,
-            &HashMap::new(),
-            &ExpectedLocalFile::Digest(sha_3),
-        )
-        .err()
-        .expect("pull must catch external atomic write_notebook right before swap");
-        assert_eq!(
-            err_4
-                .downcast_ref::<crate::protocol::SessionRefusal>()
-                .unwrap()
-                .cause,
-            Some(crate::protocol::ErrorCause::FileChanged)
-        );
-        let (on_disk_4, sha_4) = storage::read_notebook(&nb_path)?;
-        assert_eq!(on_disk_4.cells[0].source, "x = 'atomic-rename-race'");
+        let sha_4 = pull_expect_file_changed(
+            &nb_path,
+            &remote_nb,
+            "rev-6",
+            ExpectedLocalFile::Digest(sha_3),
+            "x = 'atomic-rename-race'",
+        )?;
 
-        // 5. Simulated unsupported filesystem (ENOTSUP) -> Drive Pull refuses cleanly!
-        let staged_5 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-6")?;
+        // 6. Simulated unsupported filesystem (ENOTSUP) refuses cleanly without overwriting.
+        let staged_5 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-7")?;
         storage::inject_atomic_exchange_unsupported_fault(nb_path.clone());
         let err_5 = commit_drive_pull_checked_with_revisions(
             staged_5,
@@ -3770,172 +3138,102 @@ mod tests {
             &ExpectedLocalFile::Digest(sha_4.clone()),
         )
         .err()
-        .expect("pull must refuse replacement when filesystem lacks atomic exchange");
+        .expect("refuse when filesystem lacks atomic exchange");
         assert!(
             format!("{err_5:#}").contains("atomic file exchange"),
-            "unexpected error: {err_5:#}"
+            "{err_5:#}"
         );
-        let (on_disk_5, sha_5) = storage::read_notebook(&nb_path)?;
-        assert_eq!(sha_5, sha_4);
-        assert_eq!(on_disk_5.cells[0].source, "x = 'atomic-rename-race'");
+        assert_eq!(
+            read_first_cell(&nb_path)?,
+            ("x = 'atomic-rename-race'".into(), sha_4)
+        );
         Ok(())
     }
 
     #[test]
     fn drive_open_atomic_exchange_catches_external_write_notebook_and_refuses_unsupported_fs()
     -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let runtime_root = dir.path().join("rt");
-        let recovery_root = dir.path().join("rec");
-        fs::create_dir_all(&runtime_root)?;
-        fs::create_dir_all(&recovery_root)?;
-
-        let nb_path = storage::absolute(&dir.path().join("open_atomic_race.ipynb"))?;
-        let mut initial = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'synced-v1'".into())],
-            ..storage::Notebook::default()
-        };
-        let sha_v1 = storage::write_notebook(&nb_path, &mut initial)?;
-        save_manifest(
-            &nb_path,
-            &DriveSyncManifest {
-                file_id: "1OpenAtomicFile01".into(),
-                name: "open_atomic_race.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(sha_v1.clone()),
-                conflict: false,
-                conflict_message: None,
-            },
+        let fx = DriveTestFixture::new()?;
+        let (rt, rec) = fx.runtime_and_recovery()?;
+        let (nb_path, _, _) = fx.linked_nb(
+            "open_atomic_race.ipynb",
+            "x = 'synced-v1'",
+            "1OpenAtomicFile01",
+            "rev-1",
         )?;
+        let (staged_path, _) = fx.write_code_nb("staged_open_v2.ipynb", "x = 'remote-open-v2'")?;
+        let meta = test_remote_meta("1OpenAtomicFile01", "open_atomic_race.ipynb", Some("rev-2"));
 
-        let staged_path = dir.path().join("staged_open_v2.ipynb");
-        let mut remote = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'remote-open-v2'".into())],
-            ..storage::Notebook::default()
-        };
-        storage::write_notebook(&staged_path, &mut remote)?;
-
-        // 1. External atomic `storage::write_notebook` races Drive Open right before atomic swap!
+        // 1. External atomic `storage::write_notebook` races Drive Open right before swap.
         let nb_hook = nb_path.clone();
         storage::set_post_backup_before_rename_hook(nb_path.clone(), move || {
-            let mut ext = storage::Notebook {
-                cells: vec![storage::StoredCell::new(
-                    "x = 'open-external-atomic'".into(),
-                )],
-                ..storage::Notebook::default()
-            };
-            storage::write_notebook(&nb_hook, &mut ext).unwrap();
+            write_code_notebook(&nb_hook, "x = 'open-external-atomic'").unwrap();
         });
         let err = finalize_open_drive_download_in(
-            &runtime_root,
-            &recovery_root,
+            &rt,
+            &rec,
             &nb_path,
             &staged_path,
             "1OpenAtomicFile01",
-            DriveFileMeta {
-                id: "1OpenAtomicFile01".into(),
-                name: "open_atomic_race.ipynb".into(),
-                head_revision_id: Some("rev-2".into()),
-                ..DriveFileMeta::default()
-            },
+            meta.clone(),
         )
-        .expect_err("Drive Open MUST catch external atomic write_notebook right before swap");
-        assert_eq!(
-            err.downcast_ref::<crate::protocol::SessionRefusal>()
-                .expect("expected SessionRefusal")
-                .cause,
-            Some(crate::protocol::ErrorCause::FileChanged)
-        );
-        let (on_disk, sha_ext) = storage::read_notebook(&nb_path)?;
-        assert_eq!(on_disk.cells[0].source, "x = 'open-external-atomic'");
+        .unwrap_err();
+        assert_refusal_cause(&err, ErrorCause::FileChanged);
+        let (src_ext, sha_ext) = read_first_cell(&nb_path)?;
+        assert_eq!(src_ext, "x = 'open-external-atomic'");
         assert_eq!(
             load_manifest(&nb_path)?
                 .unwrap()
                 .head_revision_id
                 .as_deref(),
-            Some("rev-1"),
-            "manifest must NOT advance after rejected Drive Open"
+            Some("rev-1")
         );
 
-        // 2. Simulated unsupported filesystem (ENOTSUP) -> Drive Open refuses cleanly!
+        // 2. Simulated unsupported filesystem (ENOTSUP) refuses cleanly without overwriting.
         save_manifest(
             &nb_path,
-            &DriveSyncManifest {
-                file_id: "1OpenAtomicFile01".into(),
-                name: "open_atomic_race.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: None,
-                last_synced_at: None,
-                last_synced_sha256: Some(sha_ext.clone()),
-                conflict: false,
-                conflict_message: None,
-            },
+            &test_manifest(
+                "1OpenAtomicFile01",
+                "open_atomic_race.ipynb",
+                Some("rev-1"),
+                Some(&sha_ext),
+            ),
         )?;
         storage::inject_atomic_exchange_unsupported_fault(nb_path.clone());
         let err_unsup = finalize_open_drive_download_in(
-            &runtime_root,
-            &recovery_root,
+            &rt,
+            &rec,
             &nb_path,
             &staged_path,
             "1OpenAtomicFile01",
-            DriveFileMeta {
-                id: "1OpenAtomicFile01".into(),
-                name: "open_atomic_race.ipynb".into(),
-                head_revision_id: Some("rev-2".into()),
-                ..DriveFileMeta::default()
-            },
+            meta,
         )
-        .expect_err("Drive Open must refuse replacement on unsupported filesystem");
+        .unwrap_err();
         assert!(
             format!("{err_unsup:#}").contains("atomic file exchange"),
-            "unexpected error: {err_unsup:#}"
+            "{err_unsup:#}"
         );
-        let (on_disk_after, sha_after) = storage::read_notebook(&nb_path)?;
-        assert_eq!(sha_after, sha_ext);
-        assert_eq!(on_disk_after.cells[0].source, "x = 'open-external-atomic'");
+        assert_eq!(
+            read_first_cell(&nb_path)?,
+            ("x = 'open-external-atomic'".into(), sha_ext)
+        );
         Ok(())
     }
 
     #[test]
     fn sync_notebook_pull_uses_atomic_exchange_and_preserves_concurrent_external_edit() -> Result<()>
     {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir()?;
-        let real_py = crate::python::resolve_python(None, dir.path())?;
-        let nb_path = storage::absolute(&dir.path().join("public_sync_pull.ipynb"))?;
-        let mut initial = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'initial-synced'".into())],
-            ..storage::Notebook::default()
-        };
-        let initial_sha = storage::write_notebook(&nb_path, &mut initial)?;
-        save_manifest(
-            &nb_path,
-            &DriveSyncManifest {
-                file_id: "1SyncPullAtomic01".into(),
-                name: "public_sync_pull.ipynb".into(),
-                web_view_link: None,
-                head_revision_id: Some("rev-1".into()),
-                remote_modified_time: Some("2026-12-31T00:00:00Z".into()),
-                last_synced_at: Some("2026-12-31T00:00:00Z".into()),
-                last_synced_sha256: Some(initial_sha),
-                conflict: false,
-                conflict_message: None,
-            },
+        let fx = DriveTestFixture::new()?;
+        let real_py = crate::python::resolve_python(None, fx.dir.path())?;
+        let (nb_path, _, _) = fx.linked_nb(
+            "public_sync_pull.ipynb",
+            "x = 'initial-synced'",
+            "1SyncPullAtomic01",
+            "rev-1",
         )?;
+        let (remote_fixture, _) = fx.write_code_nb("remote_sync.ipynb", "x = 'remote-v2'")?;
 
-        let remote_fixture = dir.path().join("remote_sync.ipynb");
-        let mut remote_nb = storage::Notebook {
-            cells: vec![storage::StoredCell::new("x = 'remote-v2'".into())],
-            ..storage::Notebook::default()
-        };
-        storage::write_notebook(&remote_fixture, &mut remote_nb)?;
-
-        let mock_py_script = dir.path().join("mock_sync_pull.py");
+        let mock_py_script = fx.path("mock_sync_pull.py");
         fs::write(
             &mock_py_script,
             format!(
@@ -3948,7 +3246,7 @@ print(json.dumps({{"ok": True, "data": {{"file": {{"id": "1SyncPullAtomic01", "n
                 fixture = remote_fixture.display()
             ),
         )?;
-        let mock_py = dir.path().join("mock_sync_pull");
+        let mock_py = fx.path("mock_sync_pull");
         fs::write(
             &mock_py,
             format!(
@@ -3959,67 +3257,38 @@ print(json.dumps({{"ok": True, "data": {{"file": {{"id": "1SyncPullAtomic01", "n
         )?;
         fs::set_permissions(&mock_py, fs::Permissions::from_mode(0o700))?;
 
-        // 1. Existing local file: an external save arrives RIGHT AFTER manifest-locked verification
-        //    and right before replacement. Public `sync_notebook(..., false, true)` MUST catch it
-        //    via atomic exchange, return a FileChanged conflict, and preserve the external edit!
-        let nb_for_hook = nb_path.clone();
-        set_post_verify_before_replace_hook(nb_path.clone(), move || {
-            let mut ext = storage::Notebook {
-                cells: vec![storage::StoredCell::new("x = 'external-save-race'".into())],
-                ..storage::Notebook::default()
-            };
-            storage::write_notebook(&nb_for_hook, &mut ext).unwrap();
+        // 1. Existing file: external save right after verification is caught via atomic exchange.
+        let nb_hook = nb_path.clone();
+        faults::set_post_verify_before_replace_hook(nb_path.clone(), move || {
+            write_code_notebook(&nb_hook, "x = 'external-save-race'").unwrap();
         });
-        let err = sync_notebook(Some(&mock_py), &nb_path, false, true)
-            .expect_err("public sync_notebook pull must reject concurrent external edit");
-        assert_eq!(
-            err.downcast_ref::<crate::protocol::SessionRefusal>()
-                .expect("expected SessionRefusal")
-                .cause,
-            Some(crate::protocol::ErrorCause::FileChanged),
-            "expected FileChanged refusal, got: {err:#}"
-        );
-        let (preserved, _) = storage::read_notebook(&nb_path)?;
-        assert_eq!(preserved.cells[0].source, "x = 'external-save-race'");
+        let err = sync_notebook(Some(&mock_py), &nb_path, false, true).unwrap_err();
+        assert_refusal_cause(&err, ErrorCause::FileChanged);
+        assert_eq!(read_first_cell(&nb_path)?.0, "x = 'external-save-race'");
         assert_eq!(
             load_manifest(&nb_path)?
                 .unwrap()
                 .head_revision_id
                 .as_deref(),
-            Some("rev-1"),
-            "manifest must NOT advance after conflicted sync_notebook pull"
+            Some("rev-1")
         );
 
-        // 2. Initially absent local file: an external file created right after verification MUST
-        //    be caught via commit_exclusive (MustBeAbsent) and preserved intact!
+        // 2. Initially absent file: external creation right after verification is caught via MustBeAbsent.
         fs::remove_file(&nb_path)?;
-        let nb_for_absent_hook = nb_path.clone();
-        set_post_verify_before_replace_hook(nb_path.clone(), move || {
-            let mut created = storage::Notebook {
-                cells: vec![storage::StoredCell::new("x = 'created-mid-pull'".into())],
-                ..storage::Notebook::default()
-            };
-            storage::write_notebook(&nb_for_absent_hook, &mut created).unwrap();
+        let nb_absent = nb_path.clone();
+        faults::set_post_verify_before_replace_hook(nb_path.clone(), move || {
+            write_code_notebook(&nb_absent, "x = 'created-mid-pull'").unwrap();
         });
-        let err_absent = sync_notebook(Some(&mock_py), &nb_path, false, true)
-            .expect_err("public sync_notebook pull must refuse overwriting newly created file");
-        assert_eq!(
-            err_absent
-                .downcast_ref::<crate::protocol::SessionRefusal>()
-                .expect("expected SessionRefusal")
-                .cause,
-            Some(crate::protocol::ErrorCause::FileChanged)
+        assert_refusal_cause(
+            &sync_notebook(Some(&mock_py), &nb_path, false, true).unwrap_err(),
+            ErrorCause::FileChanged,
         );
-        let (created_on_disk, _) = storage::read_notebook(&nb_path)?;
-        assert_eq!(created_on_disk.cells[0].source, "x = 'created-mid-pull'");
+        assert_eq!(read_first_cell(&nb_path)?.0, "x = 'created-mid-pull'");
 
-        // 3. Unverifiable destination (directory instead of regular file) -> refused before pull!
+        // 3. Unverifiable destination (directory instead of regular file) is refused before pull.
         fs::remove_file(&nb_path)?;
         fs::create_dir(&nb_path)?;
-        assert!(
-            sync_notebook(Some(&mock_py), &nb_path, false, true).is_err(),
-            "public sync_notebook pull must refuse when initial destination cannot be verified"
-        );
+        assert!(sync_notebook(Some(&mock_py), &nb_path, false, true).is_err());
         assert!(nb_path.is_dir());
         Ok(())
     }

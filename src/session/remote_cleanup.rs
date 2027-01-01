@@ -276,9 +276,8 @@ impl RemoteCaptureCleanupTracker {
         branch: &mut branches::Branch,
         deadline: Option<Instant>,
     ) {
-        // Persist ONLY locally created records whose earlier disk write failed (Dirty). Never
-        // re-persist untouched Synced records loaded from shared disk, which another session
-        // (e.g. parent/child branch) may already have completed and removed.
+        // Persist only locally created Dirty records; Synced records loaded from shared disk
+        // may already have been completed and removed by a sibling session.
         if !self.has_dirty() {
             return;
         }
@@ -673,86 +672,55 @@ impl RemoteCaptureCleanupTracker {
             }
         }
     }
-
-    #[cfg(test)]
-    pub(in crate::session) fn unresolved_is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(in crate::session) fn unresolved_contains(&self, checkpoint_id: &str) -> bool {
-        self.entries.contains_key(checkpoint_id)
-    }
-
-    #[cfg(test)]
-    pub(in crate::session) fn unresolved_get(
-        &self,
-        checkpoint_id: &str,
-    ) -> Option<&UnresolvedRemoteCaptureCleanup> {
-        self.entries.get(checkpoint_id).map(|t| &t.entry)
-    }
-
-    #[cfg(test)]
-    pub(in crate::session) fn unresolved_keys(&self) -> impl Iterator<Item = &String> {
-        self.entries.keys()
-    }
-
-    #[cfg(test)]
-    pub(in crate::session) fn insert_unresolved_for_test(
-        &mut self,
-        entry: UnresolvedRemoteCaptureCleanup,
-        persistence: PersistenceState,
-    ) {
-        self.entries.insert(
-            entry.checkpoint_id.clone(),
-            TrackedCleanup { entry, persistence },
-        );
-    }
-
-    #[cfg(test)]
-    pub(in crate::session) fn is_dirty(&self, checkpoint_id: &str) -> bool {
-        self.entries
-            .get(checkpoint_id)
-            .is_some_and(|t| t.persistence == PersistenceState::Dirty)
-    }
-
-    #[cfg(test)]
-    pub(in crate::session) fn is_synced(&self, checkpoint_id: &str) -> bool {
-        self.entries
-            .get(checkpoint_id)
-            .is_some_and(|t| t.persistence == PersistenceState::Synced)
-    }
-
-    #[cfg(test)]
-    pub(in crate::session) fn in_flight_map(
-        &self,
-    ) -> &HashMap<String, InFlightRemoteCaptureCleanup> {
-        &self.in_flight
-    }
-
-    #[cfg(test)]
-    pub(in crate::session) fn in_flight_map_mut(
-        &mut self,
-    ) -> &mut HashMap<String, InFlightRemoteCaptureCleanup> {
-        &mut self.in_flight
-    }
-
-    #[cfg(test)]
-    pub(in crate::session) fn expired_map(&self) -> &HashMap<String, InFlightRemoteCaptureCleanup> {
-        &self.expired
-    }
-
-    #[cfg(test)]
-    pub(in crate::session) fn expired_map_mut(
-        &mut self,
-    ) -> &mut HashMap<String, InFlightRemoteCaptureCleanup> {
-        &mut self.expired
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ipc::Config, protocol::Lifetime, storage};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn test_branch(dir: &std::path::Path) -> branches::Branch {
+        let nb_path = dir.join("cleanup.tb");
+        let mut nb = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 1".into())],
+            ..storage::Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut nb).unwrap();
+        let config = Config {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            root: dir.to_path_buf(),
+            path: Some(nb_path),
+            lifetime: Lifetime::Headless,
+            explicit_python: None,
+            python: PathBuf::new(),
+            cwd: dir.to_path_buf(),
+            state_dir: Some(dir.to_path_buf()),
+            connections_path: None,
+            schema_cache_dir: None,
+        };
+        let revisions = HashMap::from([(nb.cells[0].id.clone(), 1)]);
+        let branch = branches::Branch::load(&config, &nb, &revisions, false).unwrap();
+        let family_dir = branch.data().parent().unwrap().to_path_buf();
+        let project_dir = family_dir.parent().unwrap();
+        let branches_dir = project_dir.parent().unwrap();
+        storage::private_dir(branches_dir).unwrap();
+        storage::private_dir(project_dir).unwrap();
+        storage::private_dir(&family_dir).unwrap();
+        branch
+    }
+
+    fn colab_backend(rt: &str) -> KernelBackend {
+        KernelBackend::Colab {
+            runtime_name: rt.into(),
+            variant: "VARIANT_GPU".into(),
+            accelerator: "T4".into(),
+            shape: "SHAPE_STANDARD".into(),
+            label: "Colab · T4".into(),
+            kernel_id: Some("k-1".into()),
+        }
+    }
 
     #[test]
     fn loaded_entries_start_synced_and_normalize_runtime_name() {
@@ -762,13 +730,372 @@ mod tests {
                 runtime_name: "rt-1".into(),
                 manifest_sha256: "a".repeat(64),
             }]);
-        assert!(tracker.is_synced("cp-1"));
-        assert!(!tracker.is_dirty("cp-1"));
+        assert_eq!(
+            tracker.entries["cp-1"].persistence,
+            PersistenceState::Synced
+        );
         assert!(!tracker.has_dirty());
         assert!(!tracker.has_pending_local_work());
-        assert_eq!(
-            tracker.unresolved_get("cp-1").unwrap().runtime_name,
-            "runtimes/rt-1"
+        assert_eq!(tracker.entries["cp-1"].entry.runtime_name, "runtimes/rt-1");
+    }
+
+    #[test]
+    fn retains_on_error_malformed_timeout_and_disconnect_until_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut branch = test_branch(dir.path());
+        let cp = "73333333333333333333333333333333";
+        let rt = "runtimes/cleanup-confirm-a";
+        let sha = "3".repeat(64);
+        let mut tracker = RemoteCaptureCleanupTracker::from_loaded(Vec::new());
+
+        tracker.record(
+            UnresolvedRemoteCaptureCleanup {
+                checkpoint_id: cp.into(),
+                runtime_name: rt.into(),
+                manifest_sha256: sha.clone(),
+            },
+            &mut branch,
+            None,
         );
+        assert!(tracker.entries.contains_key(cp));
+
+        let make_inflight = |generation: u64, deadline: Instant| InFlightRemoteCaptureCleanup {
+            worker_generation: generation,
+            checkpoint_id: cp.into(),
+            runtime_name: rt.into(),
+            manifest_sha256: sha.clone(),
+            deadline,
+        };
+
+        // 1. Worker error retains record.
+        tracker.finish_rpc(
+            make_inflight(1, Instant::now() + CHECKPOINT_TIMEOUT),
+            1,
+            serde_json::json!({}),
+            Some("transient 503".into()),
+            &mut branch,
+        );
+        assert!(tracker.entries.contains_key(cp));
+
+        // 2. Incomplete or mismatched checkpoint_id receipts retain record.
+        for malformed in [
+            serde_json::json!({}),
+            serde_json::json!({"checkpoint_id": null}),
+            serde_json::json!({"checkpoint_id": 12345}),
+            serde_json::json!({"checkpoint_id": "wrong-cp"}),
+        ] {
+            tracker.finish_rpc(
+                make_inflight(1, Instant::now() + CHECKPOINT_TIMEOUT),
+                1,
+                malformed,
+                None,
+                &mut branch,
+            );
+            assert!(tracker.entries.contains_key(cp));
+        }
+
+        // 3. Timeout moves in_flight -> expired and retains unresolved entry.
+        let past = Instant::now() - Duration::from_secs(1);
+        tracker
+            .in_flight
+            .insert("req-timeout".into(), make_inflight(1, past));
+        assert!(tracker.expire_in_flight(Instant::now(), &mut branch));
+        assert!(tracker.in_flight.is_empty());
+        assert!(tracker.expired.contains_key("req-timeout"));
+        assert!(tracker.entries.contains_key(cp));
+
+        // 4. Worker exit reconciles both in_flight and expired without dropping entry.
+        tracker.in_flight.insert(
+            "req-disconnect".into(),
+            make_inflight(1, Instant::now() + CHECKPOINT_TIMEOUT),
+        );
+        tracker.reconcile_exited_workers(|_| false, Some(1), &mut branch);
+        assert!(tracker.in_flight.is_empty());
+        assert!(tracker.expired.is_empty());
+        assert!(tracker.entries.contains_key(cp));
+
+        // 5. Matching confirmed receipt removes entry and disk sidecar.
+        tracker.finish_rpc(
+            make_inflight(2, Instant::now() + CHECKPOINT_TIMEOUT),
+            2,
+            serde_json::json!({"checkpoint_id": cp}),
+            None,
+            &mut branch,
+        );
+        assert!(tracker.entries.is_empty());
+        assert!(tracker.is_completed(cp, rt, &sha));
+        assert!(branch.load_remote_capture_cleanups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn completion_and_disappeared_shared_record_prevent_older_generation_resurrection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut branch = test_branch(dir.path());
+        let cp = "86666666666666666666666666666666";
+        let rt = "runtimes/gen-race-rt";
+        let sha = "d".repeat(64);
+        let entry = UnresolvedRemoteCaptureCleanup {
+            checkpoint_id: cp.into(),
+            runtime_name: rt.into(),
+            manifest_sha256: sha.clone(),
+        };
+
+        let mut tracker = RemoteCaptureCleanupTracker::from_loaded(Vec::new());
+        tracker.record(entry.clone(), &mut branch, None);
+        let gen1 = InFlightRemoteCaptureCleanup {
+            worker_generation: 1,
+            checkpoint_id: cp.into(),
+            runtime_name: rt.into(),
+            manifest_sha256: sha.clone(),
+            deadline: Instant::now() + CHECKPOINT_TIMEOUT,
+        };
+        tracker.in_flight.insert("req-gen1".into(), gen1.clone());
+        tracker.in_flight.insert(
+            "req-gen2".into(),
+            InFlightRemoteCaptureCleanup {
+                worker_generation: 2,
+                ..gen1.clone()
+            },
+        );
+
+        // Gen 2 completes -> retires gen 1's in-flight request and marks tuple completed.
+        let req2 = tracker.take_rpc("req-gen2").unwrap();
+        tracker.finish_rpc(
+            req2,
+            2,
+            serde_json::json!({"checkpoint_id": cp}),
+            None,
+            &mut branch,
+        );
+        assert!(tracker.entries.is_empty());
+        assert!(tracker.in_flight.is_empty());
+
+        // Delayed gen 1 error, timeout, or worker exit cannot resurrect the completed tuple.
+        tracker.finish_rpc(
+            gen1.clone(),
+            1,
+            Value::Null,
+            Some("stale error".into()),
+            &mut branch,
+        );
+        tracker.in_flight.insert(
+            "stale-timeout".into(),
+            InFlightRemoteCaptureCleanup {
+                deadline: Instant::now() - Duration::from_secs(1),
+                ..gen1.clone()
+            },
+        );
+        let _ = tracker.expire_in_flight(Instant::now(), &mut branch);
+        tracker.in_flight.insert("stale-retire".into(), gen1);
+        tracker.reconcile_exited_workers(|_| false, Some(1), &mut branch);
+        assert!(tracker.entries.is_empty());
+        assert!(branch.load_remote_capture_cleanups().unwrap().is_empty());
+
+        // Sibling session removing a shared Synced record marks it completed on reconcile
+        // so subsequent retain/failure/shutdown never rewrites it to shared disk.
+        let cp_shared = "f3333333333333333333333333333333";
+        let shared_entry = UnresolvedRemoteCaptureCleanup {
+            checkpoint_id: cp_shared.into(),
+            runtime_name: rt.into(),
+            manifest_sha256: sha.clone(),
+        };
+        let mut child = RemoteCaptureCleanupTracker::from_loaded(Vec::new());
+        child.record(shared_entry.clone(), &mut branch, None);
+        assert_eq!(
+            child.entries[cp_shared].persistence,
+            PersistenceState::Synced
+        );
+        let shared_inflight = InFlightRemoteCaptureCleanup {
+            worker_generation: 1,
+            checkpoint_id: cp_shared.into(),
+            runtime_name: rt.into(),
+            manifest_sha256: sha.clone(),
+            deadline: Instant::now() + CHECKPOINT_TIMEOUT,
+        };
+        child
+            .in_flight
+            .insert("child-active".into(), shared_inflight.clone());
+        child
+            .expired
+            .insert("child-expired".into(), shared_inflight.clone());
+
+        branch
+            .remove_remote_capture_cleanups_with_deadline(
+                &[(cp_shared.into(), rt.into(), sha.clone())],
+                None,
+            )
+            .unwrap();
+        assert!(child.reconcile_synced(&branch, None));
+        assert!(child.is_completed(cp_shared, rt, &sha));
+        assert!(child.in_flight.is_empty());
+        assert!(child.expired.is_empty());
+        assert!(!child.entries.contains_key(cp_shared));
+
+        child.retain(shared_entry, &mut branch, None);
+        child.finish_rpc(
+            shared_inflight,
+            1,
+            Value::Null,
+            Some("timeout".into()),
+            &mut branch,
+        );
+        child.persist_all_for_shutdown(&mut branch);
+        assert!(branch.load_remote_capture_cleanups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn retiring_worker_cleanups_and_lock_contention_never_block_and_flush_after_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut branch = test_branch(dir.path());
+        let rt = "runtimes/cleanup-lock-rt";
+        let sha = "a".repeat(64);
+        let mut tracker = RemoteCaptureCleanupTracker::from_loaded(Vec::new());
+
+        // Retiring worker confirms both active and expired RPCs cleanly.
+        let cp_active = "f1111111111111111111111111111111";
+        let cp_expired = "f2222222222222222222222222222222";
+        for cp in [cp_active, cp_expired] {
+            tracker.record(
+                UnresolvedRemoteCaptureCleanup {
+                    checkpoint_id: cp.into(),
+                    runtime_name: rt.into(),
+                    manifest_sha256: sha.clone(),
+                },
+                &mut branch,
+                None,
+            );
+        }
+        tracker.in_flight.insert(
+            "req-active".into(),
+            InFlightRemoteCaptureCleanup {
+                worker_generation: 1,
+                checkpoint_id: cp_active.into(),
+                runtime_name: rt.into(),
+                manifest_sha256: sha.clone(),
+                deadline: Instant::now() + CHECKPOINT_TIMEOUT,
+            },
+        );
+        tracker.expired.insert(
+            "req-expired".into(),
+            InFlightRemoteCaptureCleanup {
+                worker_generation: 1,
+                checkpoint_id: cp_expired.into(),
+                runtime_name: rt.into(),
+                manifest_sha256: sha.clone(),
+                deadline: Instant::now() - Duration::from_secs(1),
+            },
+        );
+        for (req_id, cp) in [("req-active", cp_active), ("req-expired", cp_expired)] {
+            let rpc = tracker.take_rpc(req_id).unwrap();
+            tracker.finish_rpc(
+                rpc,
+                1,
+                serde_json::json!({"checkpoint_id": cp}),
+                None,
+                &mut branch,
+            );
+        }
+        assert!(tracker.entries.is_empty());
+        assert!(tracker.in_flight.is_empty());
+        assert!(tracker.expired.is_empty());
+
+        // Under held `remote_capture_cleanups.lock`, error/mismatch/gen-mismatch receipts and
+        // dispatch respect immediate deadlines, mark entries Dirty, and flush after unlock.
+        let lock_path = branch
+            .data()
+            .parent()
+            .unwrap()
+            .join("remote_capture_cleanups.lock");
+        // Pre-seed one Synced record on disk before holding the lock so dispatch exercises
+        // lock-contended `reconcile_synced` with an existing cleanups file.
+        let cp_synced = "c3000000000000000000000000000004";
+        tracker.record(
+            UnresolvedRemoteCaptureCleanup {
+                checkpoint_id: cp_synced.into(),
+                runtime_name: rt.into(),
+                manifest_sha256: sha.clone(),
+            },
+            &mut branch,
+            None,
+        );
+        assert_eq!(
+            tracker.entries[cp_synced].persistence,
+            PersistenceState::Synced
+        );
+
+        let held = storage::lock_guard(&lock_path).unwrap();
+
+        let cp_err = "c3000000000000000000000000000001";
+        let cp_mismatch = "c3000000000000000000000000000002";
+        let cp_gen = "c3000000000000000000000000000003";
+        let far = Instant::now() + CHECKPOINT_TIMEOUT;
+
+        let started = Instant::now();
+        tracker.finish_rpc(
+            InFlightRemoteCaptureCleanup {
+                worker_generation: 3,
+                checkpoint_id: cp_err.into(),
+                runtime_name: rt.into(),
+                manifest_sha256: sha.clone(),
+                deadline: far,
+            },
+            3,
+            Value::Null,
+            Some("remote 503".into()),
+            &mut branch,
+        );
+        tracker.finish_rpc(
+            InFlightRemoteCaptureCleanup {
+                worker_generation: 3,
+                checkpoint_id: cp_mismatch.into(),
+                runtime_name: rt.into(),
+                manifest_sha256: sha.clone(),
+                deadline: far,
+            },
+            3,
+            serde_json::json!({"checkpoint_id": "wrong-id"}),
+            None,
+            &mut branch,
+        );
+        tracker.finish_rpc(
+            InFlightRemoteCaptureCleanup {
+                worker_generation: 2,
+                checkpoint_id: cp_gen.into(),
+                runtime_name: rt.into(),
+                manifest_sha256: sha.clone(),
+                deadline: far,
+            },
+            3,
+            serde_json::json!({"checkpoint_id": cp_gen}),
+            None,
+            &mut branch,
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "unsuccessful receipts blocked on held lock: {:?}",
+            started.elapsed()
+        );
+        for cp in [cp_err, cp_mismatch, cp_gen] {
+            assert_eq!(tracker.entries[cp].persistence, PersistenceState::Dirty);
+        }
+
+        // Dispatch against a Synced record respects op_deadline under held lock.
+        let t_disp = Instant::now();
+        assert!(!tracker.dispatch(
+            cp_synced,
+            rt,
+            &sha,
+            &colab_backend(rt),
+            None,
+            3,
+            &branch,
+            Some(Instant::now() + Duration::from_millis(50)),
+        ));
+        assert!(t_disp.elapsed() < Duration::from_millis(400));
+
+        drop(held);
+        tracker.persist_all_for_shutdown(&mut branch);
+        assert!(!tracker.has_dirty());
+        assert_eq!(branch.load_remote_capture_cleanups().unwrap().len(), 4);
     }
 }

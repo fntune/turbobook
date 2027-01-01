@@ -82,10 +82,8 @@ impl Notebook {
         }
     }
 
-    /// Authoritatively verify via `Request::GetCell` before discarding a pending SQL connection
-    /// when a stream `CellChange::Delete` or mid-session `Projection` omits the cell, so a
-    /// delayed delete/projection for a deleted-then-undone cell NEVER drops the pending
-    /// connection needed by `:ours`.
+    /// Confirm via `Request::GetCell` that a cell is actually gone before dropping its pending
+    /// SQL connection, so a delayed delete frame for a restored cell does not clear `:ours`.
     pub(super) fn verify_and_prune_missing_pending_sql_connection(&mut self, cell_id: &str) {
         let Some(pending) = self.pending_sql_connections.get(cell_id).cloned() else {
             return;
@@ -117,8 +115,7 @@ impl Notebook {
                 self.pending_sql_connections.remove(cell_id);
             }
             _ => {
-                // Fail safe: preserve the pending SQL connection if authoritative absence
-                // could not be confirmed.
+                // Keep the pending connection when absence cannot be confirmed.
             }
         }
     }
@@ -204,11 +201,8 @@ impl Notebook {
                                 current.revision,
                             );
                         }
-                        // Preserve the original edit base (`self.target`: base_revision, base_source,
-                        // base_kind) so the old local buffer can NEVER be submitted against the newer
-                        // server revision or silently replaced with another editor's source on retry.
-                        // Record `self.conflict` on ANY revision or content divergence (including
-                        // metadata-only SQL connection/result-var changes) so `:ours`/`:theirs` work!
+                        // Keep the original edit base in `self.target` and record even metadata-only
+                        // revision divergence as a conflict so `:ours`/`:theirs` resolve cleanly.
                         if self.target.as_ref().is_some_and(|target| {
                             target.id == cell_id
                                 && (current.revision != target.revision
@@ -333,13 +327,10 @@ impl Notebook {
             .take()
             .ok_or_else(|| anyhow::anyhow!("No edit conflict"))?;
         if accept_theirs {
-            // Accepting `:theirs` discards any pending local SQL connection for this cell so a
-            // later save/run uses the remote connection instead of overwriting it!
             self.pending_sql_connections.remove(&published.id);
             self.activate(Some(published), false, None);
         } else {
-            // Explicitly choosing `:ours` retains any pending local SQL connection (advancing its
-            // minimum validated revision so older delayed stream frames cannot cancel it) and publishes!
+            // Advance min_revision so delayed stream frames older than `published` cannot clear pending.
             if let Some(pending) = self.pending_sql_connections.get_mut(&published.id) {
                 pending.min_revision = pending.min_revision.max(published.revision);
             }
@@ -370,13 +361,11 @@ impl Notebook {
         run: bool,
     ) -> Result<()> {
         if published.revision <= target.revision {
-            // Never run concurrent-edit merge logic against a lagged stream revision or the
-            // already-validated target revision.
+            // Ignore lagged stream revisions at or behind the validated target.
             return Ok(());
         }
         let has_pending_sql = self.pending_sql_connections.contains_key(&target.id);
         let has_conflict = self.conflict.as_ref().is_some_and(|c| c.id == target.id);
-        // Check kind divergence BEFORE any automatic merge or adoption!
         if published.kind != target.kind {
             if published.kind != CellKind::Sql {
                 self.pending_sql_connections.remove(&target.id);
@@ -386,9 +375,6 @@ impl Notebook {
                 "Cell type changed in another editor. Choose :ours for your edits, :theirs for the latest code, or :keep for a new cell."
             );
         }
-        // If source diverged on the server, never silently auto-adopt or auto-execute
-        // another editor's source (nor auto-merge across a pending SQL connection retry
-        // or an unresolved concurrent conflict).
         if published.base != target.base {
             if *source == target.base {
                 if run || has_pending_sql || has_conflict {
@@ -420,8 +406,6 @@ impl Notebook {
                 };
             }
         } else if has_pending_sql {
-            // Another editor updated SQL metadata on this cell while a pending SQL connection
-            // retry was outstanding; require explicit resolution before overwriting it.
             self.conflict = Some(published);
             bail!(
                 "This SQL cell's metadata changed in another editor before its SQL connection could be applied. Choose :ours for your edits, :theirs for the latest code, or :keep for a new cell."
@@ -478,8 +462,7 @@ impl Notebook {
                                 );
                             }
                         }
-                        // Use authoritative SQL result metadata from `target` (same revision as
-                        // `target.revision`) so a lagged stream never overwrites a newer `sql_into`.
+                        // Read `sql_into` from `target` so a lagged stream frame cannot revert it.
                         let sql_into = target.sql_into.clone();
                         let updated = self.configure_sql_cell_connection_by_id(
                             &target.id,
@@ -650,10 +633,7 @@ impl Notebook {
             let published = match self.cells.iter().find(|cell| cell.id == target.id) {
                 Some(cell) if cell.revision >= target.revision => Target::from(cell),
                 Some(_) => {
-                    // Cached stream state lagged behind our already-validated `target.revision`.
-                    // Refresh authoritative server state via `GetCell` (or retain `target` if the
-                    // server still matches `target.revision`) so a delayed stream never triggers a
-                    // false conflict against an older cached revision.
+                    // Stream lagged behind `target.revision`; fetch server state to avoid a false conflict.
                     match self.request_raw(Request::GetCell {
                         id: target.id.clone(),
                     }) {
@@ -696,23 +676,15 @@ impl Notebook {
         match self.target.as_ref() {
             Some(target) if target.id == cid => {
                 if cell.revision <= target.revision {
-                    // Retain the exact validated revision and base from our RPC reply
-                    // (never regress if stream lagged behind).
                     return;
                 }
-                // Stream delivered a newer revision (`cell.revision > target.revision`) from a
-                // concurrent mutation (e.g., another editor merged or edited this cell) before
-                // post-publish stream sync completed.
                 if cell.source == target.base && cell.kind == target.kind {
                     if !self.pending_sql_connections.contains_key(cid) {
                         self.target = Some(Target::from(&cell));
                     }
                     return;
                 }
-                // Source or kind changed concurrently! NEVER blindly bump `target.revision`
-                // while retaining the old editor buffer text (the next save would send an Edit
-                // at the newer revision and erase the concurrent edit/merge!). Retain the exact
-                // validated target revision/base and record the conflict for explicit resolution.
+                // Keep `target` at our validated revision so the next save cannot overwrite the concurrent change.
                 self.conflict = Some(Target::from(&cell));
             }
             Some(_) => {}
@@ -1001,9 +973,7 @@ impl Notebook {
                 if live_target.kind != CellKind::Sql {
                     self.pending_sql_connections.remove(&validated_target.id);
                 }
-                // Record ANY divergence (including metadata-only revision bumps such as a
-                // remote SQL connection/result-var change) as a real `self.conflict` so `:ours`
-                // and `:theirs` execute cleanly instead of failing with `No edit conflict`!
+                // Record metadata-only revision bumps as conflicts too so `:ours`/`:theirs` can resolve them.
                 self.conflict = Some(live_target);
                 bail!(
                     "Cell changed in another editor. Choose :ours for your edits, :theirs for the latest code, or :keep for a new cell before changing the cell type."
@@ -1127,8 +1097,7 @@ impl Notebook {
             }
             self.default_sql_connection = name.to_owned();
             if target.kind == CellKind::Sql {
-                // Always take `sql_into` from the authoritative `target` revision rather than a
-                // potentially lagged stream frame (`live.revision < target.revision`)!
+                // Read `sql_into` from `target` rather than `self.cells`, which may lag behind.
                 let sql_into = target.sql_into.clone();
                 let before_seq = self.cursor.sequence;
                 self.configure_sql_cell_connection_by_id(

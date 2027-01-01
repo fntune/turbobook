@@ -53,11 +53,6 @@ impl ExclusiveOp {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::session) fn is_backend_switch(&self) -> bool {
-        matches!(self, Self::BackendSwitch { .. })
-    }
-
     pub(in crate::session) fn is_checkpoint_async(&self) -> bool {
         matches!(
             self,
@@ -451,12 +446,6 @@ impl WorkerSupervisor {
             )
         });
     }
-
-    #[cfg(test)]
-    pub(in crate::session) fn register_forwarder_for_test(&mut self, generation: u64) {
-        self.forwarder_handles
-            .insert(generation, thread::spawn(|| {}));
-    }
 }
 
 #[cfg(test)]
@@ -467,7 +456,7 @@ mod tests {
     fn exclusive_op_state_machine_enforces_single_op_and_cancel() {
         let mut op = ExclusiveOp::Idle;
         assert!(!op.is_drive_sync());
-        assert!(!op.is_backend_switch());
+        assert!(!matches!(op, ExclusiveOp::BackendSwitch { .. }));
         assert!(!op.is_checkpoint_async());
         assert!(!op.is_worker_init());
 
@@ -484,7 +473,7 @@ mod tests {
             cancel: cancel.clone(),
             task: None,
         };
-        assert!(op.is_backend_switch());
+        assert!(matches!(op, ExclusiveOp::BackendSwitch { .. }));
         assert!(op.is_worker_init());
         op.request_cancel();
         assert!(cancel.load(Ordering::SeqCst));
@@ -513,7 +502,7 @@ mod tests {
     #[test]
     fn retiring_worker_barrier_requires_both_exit_and_forwarder_close() {
         let mut sup = WorkerSupervisor::new(KernelBackend::Local);
-        sup.register_forwarder_for_test(1);
+        sup.forwarder_handles.insert(1, thread::spawn(|| {}));
         sup.register_retiring_worker(1, false);
         assert!(sup.has_active_forwarder(1));
         assert!(sup.retiring_workers.contains_key(&1));
@@ -528,7 +517,7 @@ mod tests {
         assert!(!sup.retiring_workers.contains_key(&1));
 
         // Reverse order: forwarder closes first, then process exits.
-        sup.register_forwarder_for_test(2);
+        sup.forwarder_handles.insert(2, thread::spawn(|| {}));
         sup.register_retiring_worker(2, false);
         assert!(!sup.mark_forwarder_closed(2));
         assert!(sup.retiring_workers.contains_key(&2));

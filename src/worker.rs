@@ -669,7 +669,7 @@ impl Worker {
         lookup: impl FnOnce() -> Option<std::path::PathBuf>,
         sink: Sender<WorkerEvent>,
     ) -> Result<Self> {
-        // Clamp to `min(caller_deadline, now + COLAB_STARTUP_TIMEOUT)` BEFORE interpreter lookup
+        // Clamp to `min(caller_deadline, now + COLAB_STARTUP_TIMEOUT)` before interpreter lookup
         // and preserve that single absolute `Instant` (never reconstructing `now + duration`).
         let effective_deadline = deadline.min(Instant::now() + COLAB_STARTUP_TIMEOUT);
         if Instant::now() >= effective_deadline {
@@ -691,68 +691,6 @@ impl Worker {
             },
             sink,
         )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn start_with_script(
-        python: &Path,
-        cwd: &Path,
-        script: &str,
-        sink: Sender<WorkerEvent>,
-    ) -> Result<Self> {
-        Self::start_with_script_deadline(
-            python,
-            cwd,
-            script,
-            Instant::now() + Duration::from_secs(8),
-            sink,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn start_with_script_deadline(
-        python: &Path,
-        cwd: &Path,
-        script: &str,
-        deadline: Instant,
-        sink: Sender<WorkerEvent>,
-    ) -> Result<Self> {
-        Self::start_internal(
-            python,
-            cwd,
-            WorkerLaunch {
-                script,
-                python_flags: &[],
-                arguments: &[],
-                initial_frame: None,
-                deadline,
-            },
-            sink,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_shutdown_timeout_for_test(&mut self, timeout: Duration) {
-        self.shutdown_timeout = timeout;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_send_buf_size_for_test(&self, size: libc::c_int) -> std::io::Result<()> {
-        // SAFETY: `self.socket` is an open socket fd and `&size` is a valid `c_int` buffer.
-        let rc = unsafe {
-            libc::setsockopt(
-                self.socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&size as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
     }
 
     fn start_internal(
@@ -795,7 +733,7 @@ impl Worker {
         let (checkpoint_tx, checkpoints) = std::sync::mpsc::channel();
         let sync_checkpoints = Arc::new(Mutex::new(HashSet::new()));
         let reader_sync_checkpoints = sync_checkpoints.clone();
-        // Keep `shutdown_timeout` at ZERO while startup is still pending so a startup timeout
+        // Keep `shutdown_timeout` at zero while startup is still pending so a startup timeout
         // never blocks an extra 40s in `Drop` past the caller's deadline; promote to the
         // graceful shutdown timeout only once `Incoming::Ready` succeeds.
         let ready_shutdown_timeout = if launch.initial_frame.is_some() {
@@ -1389,10 +1327,107 @@ impl Drop for Worker {
 }
 
 #[cfg(test)]
+impl Worker {
+    pub(crate) fn start_with_script(
+        python: &Path,
+        cwd: &Path,
+        script: &str,
+        sink: Sender<WorkerEvent>,
+    ) -> Result<Self> {
+        Self::start_internal(
+            python,
+            cwd,
+            WorkerLaunch {
+                script,
+                python_flags: &[],
+                arguments: &[],
+                initial_frame: None,
+                deadline: Instant::now() + Duration::from_secs(8),
+            },
+            sink,
+        )
+    }
+
+    pub(crate) fn set_shutdown_timeout_for_test(&mut self, timeout: Duration) {
+        self.shutdown_timeout = timeout;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::mpsc;
+
+    fn echo_inspect_script(include_offset: bool) -> String {
+        let tag_expr = if include_offset {
+            r#"f"t={msg.get('timeout_ms')}|o={msg.get('deadline_offset_ms')}""#
+        } else {
+            r#"f"t={msg.get('timeout_ms')}""#
+        };
+        format!(
+            r#"
+import json, os, socket, sys
+
+def send(sock, obj):
+    sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    send(sock, {{"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.9"}})
+    with sock.makefile("rb") as ch:
+        while line := ch.readline():
+            msg = json.loads(line)
+            cmd = msg["command"]
+            tag = {tag_expr}
+            if cmd == "inspect_vars":
+                send(sock, {{
+                    "event": "variables",
+                    "request_id": msg["request_id"],
+                    "variables": [{{"name": tag, "type_name": "int", "preview": "1"}}],
+                }})
+            elif cmd == "complete":
+                send(sock, {{
+                    "event": "completions",
+                    "request_id": msg["request_id"],
+                    "items": [{{"label": tag, "kind": "text", "source": "runtime"}}],
+                }})
+            elif cmd == "introspect_schema":
+                send(sock, {{
+                    "event": "schema",
+                    "request_id": msg["request_id"],
+                    "tables": [{{"name": tag, "columns": []}}],
+                }})
+"#
+        )
+    }
+
+    fn set_send_buf_size(worker: &Worker, size: libc::c_int) -> std::io::Result<()> {
+        // SAFETY: `worker.socket` is an open socket fd and `&size` is a valid `c_int` buffer.
+        let rc = unsafe {
+            libc::setsockopt(
+                worker.socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn start_mock_worker(
+        script: &str,
+    ) -> Result<(tempfile::TempDir, Worker, mpsc::Receiver<WorkerEvent>)> {
+        let cwd = tempfile::tempdir()?;
+        let python = crate::python::resolve_python(None, cwd.path())?;
+        let (sender, receiver) = mpsc::channel();
+        let worker = Worker::start_with_script(&python, cwd.path(), script, sender)?;
+        Ok((cwd, worker, receiver))
+    }
 
     #[test]
     fn embedded_worker_script_fits_within_linux_argv_limit() {
@@ -1660,11 +1695,16 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         let (sender, _receiver) = mpsc::channel();
         let started = Instant::now();
         let deadline = started + Duration::from_millis(300);
-        let err = Worker::start_with_script_deadline(
+        let err = Worker::start_internal(
             &python,
             cwd.path(),
-            trickle_script,
-            deadline,
+            WorkerLaunch {
+                script: trickle_script,
+                python_flags: &[],
+                arguments: &[],
+                initial_frame: None,
+                deadline,
+            },
             sender,
         )
         .err()
@@ -1679,7 +1719,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             "trickle partial startup frame stretched deadline to {elapsed:?}"
         );
 
-        // Also verify ready + immediate follow-up event in one packet preserves buffered bytes!
+        // Ready plus an immediate follow-up event in one packet preserves buffered bytes.
         let coalesced_script = r#"
 import json, os, socket, sys
 
@@ -1722,8 +1762,8 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         let connect = serde_json::json!({"command": "connect", "runtime_name": "runtimes/t1"});
         let (tx, _rx) = mpsc::channel();
         // Deadline is 80ms from now, while interpreter lookup consumes 130ms.
-        // Because the absolute deadline is clamped BEFORE lookup and re-checked BEFORE spawn,
-        // `start_colab_with_deadline_and_lookup` MUST fail immediately and NEVER spawn the child!
+        // Because the absolute deadline is clamped before lookup and re-checked before spawn,
+        // `start_colab_with_deadline_and_lookup` fails immediately without spawning the child.
         let deadline = Instant::now() + Duration::from_millis(80);
         let err = Worker::start_colab_with_deadline_and_lookup(
             &sentinel_python,
@@ -1767,42 +1807,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
 
     #[test]
     fn worker_inspection_rpcs_serialize_timeout_ms() -> Result<()> {
-        let mock_script = r#"
-import json, os, socket, sys
-
-def send(sock, obj):
-    sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
-
-with socket.socket(fileno=int(sys.argv[1])) as sock:
-    send(sock, {"event": "ready", "version": 1, "pid": os.getpid(), "python_version": "3.12.9"})
-    with sock.makefile("rb") as ch:
-        while line := ch.readline():
-            msg = json.loads(line)
-            cmd = msg["command"]
-            t_ms = msg.get("timeout_ms")
-            if cmd == "inspect_vars":
-                send(sock, {
-                    "event": "variables",
-                    "request_id": msg["request_id"],
-                    "variables": [{"name": f"t={t_ms}", "type_name": "int", "preview": "1"}],
-                })
-            elif cmd == "complete":
-                send(sock, {
-                    "event": "completions",
-                    "request_id": msg["request_id"],
-                    "items": [{"label": f"t={t_ms}", "kind": "text", "source": "runtime"}],
-                })
-            elif cmd == "introspect_schema":
-                send(sock, {
-                    "event": "schema",
-                    "request_id": msg["request_id"],
-                    "tables": [{"name": f"t={t_ms}", "columns": []}],
-                })
-"#;
-        let cwd = tempfile::tempdir()?;
-        let python = crate::python::resolve_python(None, cwd.path())?;
-        let (sender, receiver) = mpsc::channel();
-        let worker = Worker::start_with_script(&python, cwd.path(), mock_script, sender)?;
+        let (_cwd, worker, receiver) = start_mock_worker(&echo_inspect_script(false))?;
 
         worker.inspect_vars_with_deadline("v-t", Duration::from_secs(8), None)?;
         match receiver.recv_timeout(Duration::from_secs(5))? {
@@ -1847,7 +1852,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         let python = crate::python::resolve_python(None, cwd.path())?;
         let log_path = cwd.path().join("cmds.log");
         // Ready worker pauses reading for 400ms so a large completion frame fills the kernel
-        // socket buffer and stalls mid-write past the 100ms deadline!
+        // socket buffer and stalls mid-write past the 100ms deadline.
         let mock_script = format!(
             r#"
 import json, os, socket, sys, time
@@ -1911,8 +1916,8 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         let cwd = tempfile::tempdir()?;
         let python = crate::python::resolve_python(None, cwd.path())?;
         let log_path = cwd.path().join("slow_drain.log");
-        // Reproduce Astra Ultra's exact macOS socket scenario: 16 KiB socket buffer, 65 KiB
-        // completion frame, slow reader draining 16 KiB every 95ms, 260ms absolute deadline!
+        // 16 KiB socket buffer, 65 KiB completion frame, slow reader draining 16 KiB every 95ms,
+        // 260ms absolute deadline.
         let mock_script = format!(
             r#"
 import json, os, socket, sys, time
@@ -1939,7 +1944,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         );
         let (sender, _receiver) = mpsc::channel();
         let worker = Worker::start_with_script(&python, cwd.path(), &mock_script, sender)?;
-        worker.set_send_buf_size_for_test(16 * 1024)?;
+        set_send_buf_size(&worker, 16 * 1024)?;
 
         let frame_code = "x".repeat(65 * 1024);
         let started = Instant::now();
@@ -1977,44 +1982,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
 
     #[test]
     fn worker_inspection_rpcs_with_deadline_emit_deadline_offset_ms() -> Result<()> {
-        let mock_script = r#"
-import json, os, socket, sys
-
-def send(sock, obj):
-    sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
-
-with socket.socket(fileno=int(sys.argv[1])) as sock:
-    send(sock, {"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.9"})
-    with sock.makefile("rb") as ch:
-        while line := ch.readline():
-            msg = json.loads(line)
-            cmd = msg["command"]
-            t_ms = msg.get("timeout_ms")
-            off_ms = msg.get("deadline_offset_ms")
-            tag = f"t={t_ms}|o={off_ms}"
-            if cmd == "inspect_vars":
-                send(sock, {
-                    "event": "variables",
-                    "request_id": msg["request_id"],
-                    "variables": [{"name": tag, "type_name": "int", "preview": "1"}],
-                })
-            elif cmd == "complete":
-                send(sock, {
-                    "event": "completions",
-                    "request_id": msg["request_id"],
-                    "items": [{"label": tag, "kind": "text", "source": "runtime"}],
-                })
-            elif cmd == "introspect_schema":
-                send(sock, {
-                    "event": "schema",
-                    "request_id": msg["request_id"],
-                    "tables": [{"name": tag, "columns": []}],
-                })
-"#;
-        let cwd = tempfile::tempdir()?;
-        let python = crate::python::resolve_python(None, cwd.path())?;
-        let (sender, receiver) = mpsc::channel();
-        let worker = Worker::start_with_script(&python, cwd.path(), mock_script, sender)?;
+        let (_cwd, worker, receiver) = start_mock_worker(&echo_inspect_script(true))?;
 
         // Wait briefly after `ready` so `deadline_offset_ms` is measurably larger than `timeout_ms`.
         thread::sleep(Duration::from_millis(30));
@@ -2114,10 +2082,10 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         let cwd = tempfile::tempdir()?;
         let python = crate::python::resolve_python(None, cwd.path())?;
         // 16 KiB socket buffer + 65 KiB completion frame so the writer stays in nonblocking mode
-        // (`O_NONBLOCK` shared with the event reader fd!) across multiple `WouldBlock`/`poll` cycles.
-        // While the writer is actively stalled in nonblocking mode, the worker emits a valid event
-        // in TWO split chunks (exercising partial-frame preservation across `WouldBlock`) and then
-        // drains the 65 KiB completion frame and answers a follow-up `inspect_vars` RPC!
+        // (`O_NONBLOCK` shared with the event reader fd) across multiple `WouldBlock`/`poll` cycles.
+        // While the writer is stalled in nonblocking mode, the worker emits a valid event in two
+        // split chunks (exercising partial-frame preservation across `WouldBlock`), then drains
+        // the 65 KiB completion frame and answers a follow-up `inspect_vars` RPC.
         let mock_script = r#"
 import json, os, socket, sys, time
 
@@ -2174,7 +2142,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
 "#;
         let (sender, receiver) = mpsc::channel();
         let worker = Worker::start_with_script(&python, cwd.path(), mock_script, sender)?;
-        worker.set_send_buf_size_for_test(16 * 1024)?;
+        set_send_buf_size(&worker, 16 * 1024)?;
 
         let frame_code = "x".repeat(65 * 1024);
         worker
@@ -2207,7 +2175,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             other => bail!("expected Completions event, got: {other:?}"),
         }
 
-        // Worker MUST remain connected and healthy for follow-up RPCs (NO Disconnected event!).
+        // Worker stays connected and healthy for follow-up RPCs without emitting Disconnected.
         worker.inspect_vars_with_deadline("v-after-nonblock", Duration::from_secs(8), None)?;
         let third = receiver.recv_timeout(Duration::from_secs(5))?;
         match third {

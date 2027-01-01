@@ -59,7 +59,7 @@ impl Session {
                 "The notebook changed after this operation. Review the cells first.",
             ));
         }
-        // Pre-validate and compute strictly monotonic revisions BEFORE popping the undo/redo
+        // Pre-validate and compute strictly monotonic revisions before popping the undo/redo
         // entry so overflow aborts cleanly without mutating history or notebook state.
         let live: HashMap<_, _> = self
             .notebook
@@ -97,10 +97,10 @@ impl Session {
                 } else if highest.is_some_and(|h| target_rev <= h)
                     || live.contains_key(cell.id.as_str())
                 {
-                    // Cell content/kind/SQL metadata changed OR previously known cell ID is being
-                    // restored after deletion/removal: strictly advance past session high-water
-                    // mark AND any retained stale result_revision so new source_revision never
-                    // collides with a stale result_revision!
+                    // Cell content/kind/SQL metadata changed or previously known cell ID is being
+                    // restored after deletion/removal: advance past session high-water mark and
+                    // any retained stale result_revision so the new source_revision cannot collide
+                    // with a stale result_revision.
                     let retained_stale = cell
                         .result_revision()
                         .filter(|&res_rev| res_rev != target_rev)
@@ -122,7 +122,7 @@ impl Session {
             .history(self)
             .pop_back()
             .expect("validated structure history");
-        // Preserve the untouched original history entry BEFORE mutating revisions so a failed
+        // Preserve the untouched original history entry before mutating revisions so a failed
         // journal checkpoint restores the exact pre-bump snapshot (keeping prior undo guards valid).
         let original_target = target.clone();
         let mut current = self.capture_structure();
@@ -194,8 +194,8 @@ impl Session {
                         .copied()
                         .unwrap_or_else(|| cell.source_revision());
                     // Translate fresh result_revision (`result_revision == restored_source_rev`)
-                    // to the monotonically bumped revision in BOTH stored cell metadata and the
-                    // live `results` map; leave genuinely stale results untouched!
+                    // to the monotonically bumped revision in both stored cell metadata and the
+                    // live `results` map; leave genuinely stale results untouched.
                     if cell.result_revision() == Some(restored_source_rev) {
                         cell.set_result_revision(next_rev);
                     }

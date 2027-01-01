@@ -106,6 +106,12 @@ pub(crate) struct Config {
     pub explicit_python: Option<PathBuf>,
     pub python: PathBuf,
     pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connections_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_cache_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -131,6 +137,9 @@ impl Config {
             explicit_python,
             python,
             cwd,
+            state_dir: None,
+            connections_path: None,
+            schema_cache_dir: None,
         })
     }
 }

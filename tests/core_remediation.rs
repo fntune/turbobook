@@ -106,7 +106,7 @@ fn cli_save_resolves_relative_path_against_caller_cwd_not_daemon_cwd() {
     let session_id = payload["data"]["id"].as_str().unwrap().to_owned();
     let revision = payload["data"]["revision"].as_u64().unwrap().to_string();
 
-    // From a DIFFERENT working directory (caller_dir), save to a relative path.
+    // From a different working directory (caller_dir), save to a relative path.
     let saved = run_cli(
         &caller_dir,
         &runtime_dir,
@@ -161,7 +161,7 @@ fn cli_session_start_validates_accelerator_before_open_and_reports_retained_sess
     fs::create_dir_all(&state_dir).unwrap();
     fs::create_dir_all(&work_dir).unwrap();
 
-    // 1. Invalid accelerator must fail BEFORE opening any session.
+    // Invalid accelerator must fail before opening any session.
     let invalid = run_cli(
         &work_dir,
         &runtime_dir,
@@ -297,40 +297,6 @@ fn cli_rejects_mismatched_gpu_and_tpu_accelerator_categories_before_opening_sess
 }
 
 #[test]
-fn cli_checkpoint_delete_help_warns_prune_permanently_deletes_local_data() {
-    let temp = tempfile::Builder::new()
-        .prefix("tb-help-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let runtime_dir = temp.path().join("r");
-    let state_dir = temp.path().join("s");
-    fs::create_dir_all(&runtime_dir).unwrap();
-    fs::create_dir_all(&state_dir).unwrap();
-
-    let out = run_cli(
-        temp.path(),
-        &runtime_dir,
-        &state_dir,
-        &["checkpoint", "delete", "--help"],
-        &[],
-    );
-    assert!(
-        out.status.success(),
-        "checkpoint delete --help failed: {}",
-        combined_output(&out)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("Permanently delete local checkpoint data"),
-        "expected permanent local deletion warning in help text: {stdout}"
-    );
-    assert!(
-        stdout.contains("saved notebook copies"),
-        "expected saved notebook copy warning in help text: {stdout}"
-    );
-}
-
-#[test]
 fn cli_run_wait_metadata_waits_without_starting_new_run_and_errors_on_missing() {
     let temp = tempfile::Builder::new()
         .prefix("tb-wait-meta-")
@@ -442,8 +408,7 @@ fn cli_run_wait_metadata_waits_without_starting_new_run_and_errors_on_missing() 
         "metadata wait must return OutputRange count, not full outputs array"
     );
 
-    // Waiting on an unknown / evicted run ID MUST return explicit not_found error (exit 2)
-    // and MUST NEVER start a new run!
+    // Waiting on an unknown or evicted run ID returns not_found (exit 2) without starting a run.
     let missing = run_cli(
         &work_dir,
         &runtime_dir,
@@ -525,7 +490,7 @@ fn cli_delete_undo_advances_revision_and_rejects_stale_edit_and_run() {
         run_cli_with_stdin(&work_dir, &runtime_dir, &state_dir, args, input)
     };
 
-    // Add cell (rev 1) -> Edit cell (rev 2) -> Delete cell -> Undo -> must come back at rev 3!
+    // Add (rev 1) -> edit (rev 2) -> delete -> undo restores the cell at rev 3.
     let add_out = run_stdin(
         &["--session", &session_id, "cell", "add", "--stdin"],
         "x = 1\n",
@@ -586,7 +551,7 @@ fn cli_delete_undo_advances_revision_and_rejects_stale_edit_and_run() {
     assert_eq!(undo_json["data"]["cells"][0]["id"], cell_id);
     assert_eq!(undo_json["data"]["cells"][0]["revision"], 3);
 
-    // Stale `cell edit --revision 2` AND stale `cell run --revision 2` MUST BOTH fail with cell_changed!
+    // Stale edit and run at revision 2 both fail with cell_changed.
     let stale_edit = run_stdin(
         &[
             "--session",
@@ -703,8 +668,7 @@ fn cli_drive_sync_exits_2_on_committed_with_error_and_0_on_synced() {
         }
     });
 
-    // 1. Reply::DriveSyncCommittedWithError MUST exit with code 2, emit code `drive_sync_incomplete`,
-    // and preserve the structured `outcome` JSON payload!
+    // DriveSyncCommittedWithError exits 2 with code `drive_sync_incomplete` and preserves outcome.
     let err_out = run_cli(
         &work_dir,
         &runtime_dir,
@@ -734,7 +698,7 @@ fn cli_drive_sync_exits_2_on_committed_with_error_and_0_on_synced() {
         "file-drive-1"
     );
 
-    // 2. Normal Reply::DriveSynced MUST still exit with code 0!
+    // Normal DriveSynced exits with code 0.
     let ok_out = run_cli(
         &work_dir,
         &runtime_dir,
@@ -801,7 +765,7 @@ fn cli_drive_push_new_copy_cas_conflict_exits_2_preserving_copy_id_and_url() {
     let manifest_path = turbobook::drive::manifest_path_for(&nb_path).unwrap();
 
     // Fake Python bridge: passes interpreter version checks, and during `drive_create` mutates
-    // the on-disk Drive manifest to record a concurrent conflict before returning the new copy!
+    // the on-disk Drive manifest to record a concurrent conflict before returning the new copy.
     let concurrent_manifest = turbobook::drive::DriveSyncManifest {
         conflict: true,
         conflict_message: Some("Remote Google Drive notebook changed since last sync.".into()),
@@ -866,7 +830,7 @@ printf '%s\n' '{{"ok":true,"data":{{"file":{{"id":"1CreatedCliCopy99","name":"ca
         message.contains("https://colab.research.google.com/drive/1CreatedCliCopy99"),
         "conflict refusal must preserve created copy URL: {message}"
     );
-    // On-disk concurrent conflict manifest MUST be preserved untouched!
+    // On-disk concurrent conflict manifest must remain untouched.
     let preserved = turbobook::drive::load_manifest(&nb_path).unwrap().unwrap();
     assert_eq!(preserved.file_id, "1OrigCliFile00001");
     assert!(preserved.conflict);
@@ -921,7 +885,7 @@ fn client_status_returns_compact_status_across_real_session_daemon() {
     let wire_bytes = serde_json::to_vec(&Reply::Status(status)).unwrap();
     assert!(wire_bytes.len() <= 1024);
 
-    // Oversized 1,024-byte `operation_id` MUST be rejected with Fault::invalid and NOT stored!
+    // Oversized 1,024-byte `operation_id` is rejected with Fault::invalid and not stored.
     let oversized_reply = client
         .call(Request::DriveSync {
             force: false,

@@ -533,13 +533,13 @@ impl Branch {
         revisions: &HashMap<String, u64>,
         recovery_pending: bool,
     ) -> Result<Self> {
-        #[cfg(test)]
-        let root = config.root.join("branches");
-        #[cfg(not(test))]
-        let root = {
-            let state = storage::state_dir()?;
-            fs::create_dir_all(&state)?;
-            state.canonicalize()?.join("branches")
+        let root = match &config.state_dir {
+            Some(state) => state.join("branches"),
+            None => {
+                let state = storage::state_dir()?;
+                fs::create_dir_all(&state)?;
+                state.canonicalize()?.join("branches")
+            }
         };
         let private = config
             .path
@@ -659,10 +659,6 @@ impl Branch {
 
     pub(super) fn child(&self) -> bool {
         self.inherited > 0
-    }
-    #[cfg(test)]
-    pub(super) fn dir_for_test(&self) -> &Path {
-        &self.dir
     }
     fn project(&self) -> &Path {
         self.dir.parent().expect("branch project")
@@ -827,21 +823,6 @@ impl Branch {
     pub(super) fn has_pending_deferred_reconciliation(&self) -> bool {
         self.enabled && self.deferred.has_pending_reconciliation()
     }
-    #[cfg(test)]
-    pub(in crate::session) fn has_deferred_download_clear(&self, id: &str) -> bool {
-        self.deferred.download_clears.iter().any(|(cp, _)| cp == id)
-    }
-    #[cfg(test)]
-    pub(in crate::session) fn has_deferred_download_cleanup(&self, id: &str) -> bool {
-        self.deferred
-            .download_cleanups
-            .iter()
-            .any(|(cp, _)| cp == id)
-    }
-    #[cfg(test)]
-    pub(in crate::session) fn has_deferred_finish(&self) -> bool {
-        self.deferred.finish.is_some()
-    }
     fn is_unresolved_delete(&self, id: &str) -> bool {
         self.deferred.unresolved_deletes.contains(id)
     }
@@ -875,13 +856,6 @@ impl Branch {
             entry.runtime_name = crate::colab::normalize_runtime_name(&entry.runtime_name);
         }
         Ok(entries)
-    }
-    #[cfg(test)]
-    pub(super) fn upsert_remote_capture_cleanups(
-        &self,
-        entries: &[UnresolvedRemoteCaptureCleanup],
-    ) -> Result<()> {
-        self.upsert_remote_capture_cleanups_with_deadline(entries, None)
     }
     pub(super) fn upsert_remote_capture_cleanups_with_deadline(
         &self,
@@ -923,22 +897,6 @@ impl Branch {
             }
         }
         storage::write_json(&path, &stored)
-    }
-    #[cfg(test)]
-    pub(super) fn remove_remote_capture_cleanup(
-        &self,
-        checkpoint_id: &str,
-        runtime_name: &str,
-        manifest_sha256: &str,
-    ) -> Result<()> {
-        self.remove_remote_capture_cleanups_with_deadline(
-            &[(
-                checkpoint_id.to_owned(),
-                runtime_name.to_owned(),
-                manifest_sha256.to_owned(),
-            )],
-            None,
-        )
     }
     pub(super) fn remove_remote_capture_cleanups_with_deadline(
         &self,
@@ -1018,8 +976,8 @@ impl Branch {
         let mut handed_off_confirmed_deletes = Vec::new();
         let mut applied_notice: Option<String> = None;
 
-        // 1. Reconcile deferred confirmed remote deletions idempotently under `family.lock`
-        //    without ever stripping or overwriting another session's/op's reservation!
+        // Reconcile deferred confirmed remote deletions idempotently under `family.lock`
+        // without stripping or overwriting another session's or op's reservation.
         let confirmed_entries: Vec<(String, DeferredConfirmedDelete)> = self
             .deferred
             .confirmed_deletes
@@ -1128,9 +1086,8 @@ impl Branch {
             }
         }
 
-        // 2. Clean up deferred download directories BEFORE clearing `pending_op` so ownership
-        //    verification `(PendingOpKind::Downloading, session_id, op_id)` runs while our exact
-        //    reservation is still present. NEVER delete another session/op's checkpoint data!
+        // Clean up deferred download directories before clearing `pending_op` so ownership
+        // verification runs while our exact reservation is still present.
         let mut cleaned_downloads = Vec::new();
         for (id, op_id) in &self.deferred.download_cleanups {
             let mut staging_ok = true;

@@ -195,7 +195,6 @@ impl Notebook {
                 self.view_mode = ViewMode::Repl;
                 self.overview_output.clear();
                 if matches!(self.focus, Focus::Cells { .. }) {
-                    // Return cleanly to the bottom-up REPL composer without losing any active draft.
                     if self.draft().is_none() {
                         self.activate(None, true, None);
                     } else {

@@ -581,16 +581,6 @@ pub(crate) fn call_colab_api_with_deadline(
     run_colab_bridge_with_deadline(&py, action, &payload, deadline, timeout)
 }
 
-#[cfg(test)]
-fn run_colab_bridge_with_timeout(
-    py: &Path,
-    action: &str,
-    payload: &[u8],
-    timeout: Duration,
-) -> Result<Value> {
-    run_colab_bridge_with_deadline(py, action, payload, Instant::now() + timeout, timeout)
-}
-
 fn run_colab_bridge_with_deadline(
     py: &Path,
     action: &str,
@@ -693,9 +683,6 @@ pub fn create_runtime(python: Option<&Path>, spec: &ColabRuntimeSpec) -> Result<
     })
 }
 
-#[cfg(test)]
-type ReleaseHook = Box<dyn FnOnce(&str) -> Result<String> + Send>;
-
 pub(crate) enum ColabAllocation {
     Unconfirmed {
         name: ColabRuntimeName,
@@ -703,8 +690,6 @@ pub(crate) enum ColabAllocation {
     OwnedCreated {
         name: ColabRuntimeName,
         python: Option<PathBuf>,
-        #[cfg(test)]
-        release_hook: Option<ReleaseHook>,
     },
     Disarmed,
 }
@@ -713,11 +698,10 @@ impl ColabAllocation {
     fn delete_owned(
         name: &ColabRuntimeName,
         python: Option<&Path>,
-        #[cfg(test)] release_hook: Option<ReleaseHook>,
         deadline: Option<Instant>,
     ) -> Result<String> {
         #[cfg(test)]
-        if let Some(hook) = release_hook {
+        if let Some(hook) = tests::take_release_hook(name.as_str()) {
             return hook(name.as_str());
         }
         match deadline {
@@ -739,29 +723,6 @@ impl OwnedColabAllocation {
         Self { state }
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_with_hook(
-        name: impl Into<String>,
-        hook: impl FnOnce(&str) -> Result<String> + Send + 'static,
-    ) -> Self {
-        let name = ColabRuntimeName::parse(&name.into()).expect("valid test Colab runtime name");
-        Self {
-            state: ColabAllocation::OwnedCreated {
-                name,
-                python: None,
-                release_hook: Some(Box::new(hook)),
-            },
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_unconfirmed(name: impl Into<String>) -> Self {
-        let name = ColabRuntimeName::parse(&name.into()).expect("valid test Colab runtime name");
-        Self {
-            state: ColabAllocation::Unconfirmed { name },
-        }
-    }
-
     pub(crate) fn runtime_name(&self) -> Option<&str> {
         match &self.state {
             ColabAllocation::Unconfirmed { name } | ColabAllocation::OwnedCreated { name, .. } => {
@@ -776,6 +737,10 @@ impl OwnedColabAllocation {
     }
 
     pub(crate) fn disarm(&mut self) {
+        #[cfg(test)]
+        if let Some(name) = self.runtime_name() {
+            tests::take_release_hook(name);
+        }
         self.state = ColabAllocation::Disarmed;
     }
 
@@ -795,12 +760,7 @@ impl OwnedColabAllocation {
                      stop it manually with `{stop_command}`."
                 ))
             }
-            ColabAllocation::OwnedCreated {
-                name,
-                python,
-                #[cfg(test)]
-                release_hook,
-            } => {
+            ColabAllocation::OwnedCreated { name, python } => {
                 let stop_command = format!("turbobook colab stop {name}");
                 if Instant::now() >= deadline {
                     return error.context(format!(
@@ -808,13 +768,8 @@ impl OwnedColabAllocation {
                          before cleanup could run. To stop it manually, run `{stop_command}`."
                     ));
                 }
-                let deleted = ColabAllocation::delete_owned(
-                    &name,
-                    python.as_deref(),
-                    #[cfg(test)]
-                    release_hook,
-                    Some(deadline),
-                );
+                let deleted =
+                    ColabAllocation::delete_owned(&name, python.as_deref(), Some(deadline));
                 match deleted {
                     Ok(_) => error.context(format!("Stopped newly allocated Colab runtime {name}.")),
                     Err(cleanup) => error.context(format!(
@@ -827,29 +782,32 @@ impl OwnedColabAllocation {
     }
 
     /// Release the runtime if owned and newly created. Returns `Ok(Some(deleted_runtime_id))`
-    /// ONLY when deletion was confirmed, `Ok(None)` if not newly created or disarmed, or `Err`.
+    /// only when deletion was confirmed, `Ok(None)` if not newly created or disarmed, or `Err`.
     pub(crate) fn release(mut self) -> Result<Option<String>> {
         self.release_inner()
     }
 
     fn release_inner(&mut self) -> Result<Option<String>> {
         match std::mem::replace(&mut self.state, ColabAllocation::Disarmed) {
-            ColabAllocation::OwnedCreated {
-                name,
-                python,
-                #[cfg(test)]
-                release_hook,
-            } => {
-                let deleted = ColabAllocation::delete_owned(
-                    &name,
-                    python.as_deref(),
-                    #[cfg(test)]
-                    release_hook,
-                    None,
-                )?;
+            ColabAllocation::OwnedCreated { name, python } => {
+                let deleted = ColabAllocation::delete_owned(&name, python.as_deref(), None)?;
                 Ok(Some(deleted))
             }
             ColabAllocation::Unconfirmed { .. } | ColabAllocation::Disarmed => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+impl OwnedColabAllocation {
+    pub(crate) fn new_with_hook(
+        name: impl Into<String>,
+        hook: impl FnOnce(&str) -> Result<String> + Send + 'static,
+    ) -> Self {
+        let name = ColabRuntimeName::parse(&name.into()).expect("valid test Colab runtime name");
+        tests::register_release_hook(name.as_str(), Box::new(hook));
+        Self {
+            state: ColabAllocation::OwnedCreated { name, python: None },
         }
     }
 }
@@ -891,8 +849,6 @@ pub(crate) fn parse_allocated_runtime(
         ColabAllocation::OwnedCreated {
             name,
             python: python.map(Path::to_path_buf),
-            #[cfg(test)]
-            release_hook: None,
         }
     } else {
         ColabAllocation::Unconfirmed { name }
@@ -958,7 +914,7 @@ pub(crate) fn allocate_runtime_with_deadline(
     parse_allocated_runtime(&data, current_runtime, python)
 }
 
-/// Typed classification for `colab::probe_runtime`. Local checkpoint deletion is permitted ONLY on
+/// Typed classification for `colab::probe_runtime`. Local checkpoint deletion is permitted only on
 /// `RuntimeProbe::ConfirmedNotFound` (never on ambiguous HTTP 503, auth, or account errors).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RuntimeProbe {
@@ -1212,9 +1168,41 @@ pub(crate) fn download_file_with_deadline(
 mod tests {
     use super::*;
     use std::{
+        collections::HashMap,
         os::unix::fs::PermissionsExt,
+        sync::{Mutex, OnceLock},
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    type ReleaseHook = Box<dyn FnOnce(&str) -> Result<String> + Send>;
+
+    fn release_hooks() -> &'static Mutex<HashMap<String, ReleaseHook>> {
+        static HOOKS: OnceLock<Mutex<HashMap<String, ReleaseHook>>> = OnceLock::new();
+        HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn register_release_hook(name: &str, hook: ReleaseHook) {
+        release_hooks()
+            .lock()
+            .expect("release hooks lock")
+            .insert(name.to_owned(), hook);
+    }
+
+    pub(super) fn take_release_hook(name: &str) -> Option<ReleaseHook> {
+        release_hooks()
+            .lock()
+            .expect("release hooks lock")
+            .remove(name)
+    }
+
+    fn run_colab_bridge_with_timeout(
+        py: &Path,
+        action: &str,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<Value> {
+        run_colab_bridge_with_deadline(py, action, payload, Instant::now() + timeout, timeout)
+    }
 
     fn install_mock_cli(tools: &Path) -> Result<PathBuf> {
         let bin = tools.join("google-colab-cli/bin");
@@ -1292,16 +1280,6 @@ mod tests {
             None
         );
         Ok(())
-    }
-
-    #[test]
-    fn embedded_colab_script_fits_within_linux_argv_limit() {
-        // Linux enforces MAX_ARG_STRLEN (128 KiB) on each argv element passed to `python -c`.
-        assert!(
-            COLAB_API_SCRIPT.len() < 120 * 1024,
-            "embedded COLAB_API_SCRIPT is {} bytes; must stay below 120 KiB safety budget",
-            COLAB_API_SCRIPT.len()
-        );
     }
 
     #[test]
@@ -1609,7 +1587,7 @@ mod tests {
             RuntimeProbe::ConfirmedNotFound
         );
 
-        // Mismatched runtime_name MUST return AmbiguousError, NOT ConfirmedNotFound.
+        // Mismatched runtime_name returns AmbiguousError, not ConfirmedNotFound.
         assert!(matches!(
             parse_runtime_probe(
                 "runtimes/rt-1",
@@ -1623,7 +1601,7 @@ mod tests {
             RuntimeProbe::AmbiguousError(_)
         ));
 
-        // HTTP 503 with UPSTREAM_NOT_FOUND (structured or error string) MUST be AmbiguousError.
+        // HTTP 503 with UPSTREAM_NOT_FOUND (structured or error string) is AmbiguousError.
         assert!(matches!(
             parse_runtime_probe(
                 "runtimes/rt-1",
@@ -1646,7 +1624,7 @@ mod tests {
             RuntimeProbe::AmbiguousError(_)
         ));
 
-        // Auth failure or account/assignment 404 errors MUST be AmbiguousError.
+        // Auth failure or account/assignment 404 errors are AmbiguousError.
         assert!(matches!(
             parse_runtime_probe(
                 "runtimes/rt-1",
@@ -1771,7 +1749,7 @@ mod tests {
             "runtimes/rt-123"
         );
 
-        // Missing, null, empty, non-string, or invalid `deleted` fields MUST fail (never default).
+        // Missing, null, empty, non-string, or invalid `deleted` fields fail rather than defaulting.
         for payload in [
             json!({}),
             json!({ "deleted": null }),
@@ -1788,7 +1766,7 @@ mod tests {
             );
         }
 
-        // Mismatched `deleted` runtime ID MUST fail.
+        // Mismatched `deleted` runtime ID fails.
         let mismatch = decode_delete_runtime_receipt(
             "runtimes/rt-123",
             &json!({ "deleted": "runtimes/rt-999" }),

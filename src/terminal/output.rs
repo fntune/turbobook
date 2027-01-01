@@ -72,11 +72,6 @@ pub(super) fn normalize_cr_lines(text: &str) -> Vec<String> {
     lines
 }
 
-#[cfg(test)]
-pub(super) fn styled_lines(text: &str, base: Style, style: &mut Style) -> Vec<Line<'static>> {
-    styled_lines_colored(text, base, style, true)
-}
-
 pub(super) fn styled_line_colored(
     line: &str,
     base: Style,
@@ -391,10 +386,11 @@ mod tests {
     fn colors_span_lines_and_other_control_sequences_remain_text() {
         let base = Style::new();
         let mut style = base;
-        let lines = styled_lines(
+        let lines = styled_lines_colored(
             "\x1b[31mfirst\nsecond\x1b[0m!\x1b]52;c;x\x07",
             base,
             &mut style,
+            true,
         );
         assert_eq!(lines[1].spans[0].style.fg, Some(Color::Indexed(1)));
         assert_eq!(lines[1].spans[1].style.fg, None);
@@ -470,7 +466,7 @@ mod tests {
     fn styled_lines_and_summary_collapse_tqdm_carriage_returns() {
         let base = Style::new();
         let mut style = base;
-        let lines = styled_lines("10%\r50%\r100% done\n", base, &mut style);
+        let lines = styled_lines_colored("10%\r50%\r100% done\n", base, &mut style, true);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].to_string(), "100% done");
 
