@@ -409,9 +409,9 @@ impl Notebook {
         project
             .live
             .iter()
-            .find_map(|(thread, live)| (live.id.as_deref() == Some(turn)).then(|| thread.clone()))
+            .find_map(|(thread, live)| (live.id == turn).then(|| thread.clone()))
             .or_else(|| {
-                project.threads.iter().find_map(|thread| {
+                project.threads().iter().find_map(|thread| {
                     thread
                         .turns
                         .iter()

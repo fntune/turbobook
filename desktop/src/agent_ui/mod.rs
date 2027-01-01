@@ -1,27 +1,36 @@
 //! Project-wide agent state shared by notebook windows.
+mod catalog;
+mod turn;
+mod unsaved;
+
+pub(crate) use catalog::{CatalogLedger, ThreadFreshness};
+pub(crate) use turn::{
+    HostedTurnState, LiveTurn, MAX_AUTO_RECONNECT_ATTEMPTS, ObserverConnection, Permission,
+    ProviderProgress, ReconnectPolicy,
+};
+#[cfg(test)]
+use unsaved::UnsavedEntry;
+pub(crate) use unsaved::{UnsavedHostedReplyVersion, UnsavedReplyLedger};
+
 use crate::{
     agent_runtime::{
-        AgentRuntime, AgentThread, Attachment, ConversationFork, NotebookLink, ProviderPhase,
-        RunningTurn, ThreadStore, TurnContext, TurnEvent, TurnStatus, user_error,
+        AgentRuntime, AgentThread, Attachment, CliAgent, ConversationFork, HistoryWarning,
+        RecoveredReply, RunningTurn, ThreadStore, TurnContext, TurnEvent, TurnStatus, user_error,
     },
     preferences::AdapterConfig,
 };
 use anyhow::{Context as _, Result, bail};
+use catalog::ListRefreshToken;
 use gpui_kit::{AppContext as _, Context, Entity, EventEmitter, Global, WeakEntity, WindowId};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, SystemTime},
+    sync::Arc,
+    time::Duration,
 };
+use turbobook::hosting::SshConnection;
+use unsaved::saved_confirms_unsaved;
 
-static NEXT_LIVE_STREAM: AtomicU64 = AtomicU64::new(1);
-static NEXT_OBSERVER_GENERATION: AtomicU64 = AtomicU64::new(1);
-const MAX_AUTO_RECONNECT_ATTEMPTS: u32 = 3;
-const MAX_DELETED_THREAD_IDS: usize = 256;
 const AUTO_RECONNECT_RETRY_DELAY: Duration = Duration::from_millis(500);
 const REFRESH_REMOTE_ERROR: &str = "Could not refresh the SSH agent's threads.";
 const PERSIST_BEFORE_FOLLOWUP_ERROR: &str = "Could not save the previous reply before sending your message. Retry saving or copy the reply first.";
@@ -36,70 +45,82 @@ struct StartOutcome {
     result: std::result::Result<RunningTurn, StartError>,
 }
 
-fn has_additional_or_newer_turns(candidate: &AgentThread, existing: &AgentThread) -> bool {
-    if candidate.turns.len() > existing.turns.len() {
-        return true;
-    }
-    if candidate
-        .turns
-        .iter()
-        .any(|turn| !existing.turns.iter().any(|e| e.id == turn.id))
-    {
-        return true;
-    }
-    candidate.turns.len() == existing.turns.len()
-        && existing
-            .turns
-            .last()
-            .is_some_and(|e| e.status == TurnStatus::Running)
-        && candidate
-            .turns
-            .last()
-            .is_some_and(|c| c.status != TurnStatus::Running)
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum RefreshState {
+    #[default]
+    Idle,
+    InFlight {
+        followup_requested: bool,
+    },
 }
 
-fn is_newer_thread_record(candidate: &AgentThread, existing: &AgentThread) -> bool {
-    if candidate.updated != existing.updated {
-        return candidate.updated > existing.updated;
-    }
-    if candidate.turns.len() != existing.turns.len() {
-        return candidate.turns.len() > existing.turns.len();
-    }
-    if existing.title_custom && !candidate.title_custom {
-        return false;
-    }
-    match (candidate.turns.last(), existing.turns.last()) {
-        (Some(cand_last), Some(exist_last)) => {
-            let cand_terminal = cand_last.status != TurnStatus::Running;
-            let exist_terminal = exist_last.status != TurnStatus::Running;
-            if cand_terminal != exist_terminal {
-                return cand_terminal;
+enum WatchOrigin {
+    Inline {
+        op_id: u64,
+        start_generation: u64,
+    },
+    Reply {
+        op_id: u64,
+        start_generation: u64,
+        submitted_prompt: String,
+        submitted_attachments: Vec<(String, Option<String>)>,
+        previous_unsaved_live: Option<Box<LiveTurn>>,
+    },
+    FreshRetry {
+        op_id: u64,
+        start_generation: u64,
+    },
+    Rejoin,
+}
+
+impl WatchOrigin {
+    fn take_op_id(&mut self) -> Option<u64> {
+        match self {
+            Self::Inline { op_id, .. }
+            | Self::Reply { op_id, .. }
+            | Self::FreshRetry { op_id, .. } => {
+                let id = *op_id;
+                *op_id = 0;
+                (id != 0).then_some(id)
             }
-            if cand_last.response.len() != exist_last.response.len() {
-                return cand_last.response.len() > exist_last.response.len();
-            }
-            false
+            Self::Rejoin => None,
         }
-        _ => false,
+    }
+
+    fn start_generation(&self) -> Option<u64> {
+        match self {
+            Self::Inline {
+                start_generation, ..
+            }
+            | Self::Reply {
+                start_generation, ..
+            }
+            | Self::FreshRetry {
+                start_generation, ..
+            } => Some(*start_generation),
+            Self::Rejoin => None,
+        }
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ListRefreshToken {
-    refresh_generation: u64,
-    catalog_mutation_generation: u64,
-    observer_generations: HashMap<ThreadId, u64>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CloseVerification {
+    AllSaved,
+    RetryNeeded,
+    PromptUser,
 }
-
-use turbobook::hosting::SshConnection;
 
 fn program_name(executable: &str) -> &'static str {
+    if let Some(cli) = CliAgent::ALL
+        .iter()
+        .find(|agent| agent.program() == executable)
+    {
+        return cli.label();
+    }
     match executable {
-        "agy" => "Antigravity",
-        "claude" | "claude-code-acp" => "Claude Code",
+        "claude-code-acp" => CliAgent::Claude.label(),
+        "codex-acp" => CliAgent::Codex.label(),
         "fx" => "fx",
-        "grok" => "Grok Build",
-        "codex" | "codex-acp" => "Codex",
         "gemini" | "gemini-cli" => "Gemini CLI",
         "opencode" => "OpenCode",
         "cursor-agent" => "Cursor Agent",
@@ -109,15 +130,22 @@ fn program_name(executable: &str) -> &'static str {
 }
 
 pub(crate) fn actor_name(id: &str) -> &'static str {
-    let Some(actor) = id.strip_prefix("agent:") else {
-        return "CLI";
-    };
-    actor
-        .split_once('@')
-        .map_or("Agent", |(_, executable)| program_name(executable))
+    match id {
+        "vscode" => "VS Code",
+        "zed" => "Zed",
+        _ => match id.strip_prefix("agent:") {
+            Some(actor) => actor
+                .split_once('@')
+                .map_or("Agent", |(_, executable)| program_name(executable)),
+            None => "CLI",
+        },
+    }
 }
 
 pub(crate) fn configured_agent_name(config: &AdapterConfig) -> &'static str {
+    if let Some(cli) = config.cli {
+        return cli.label();
+    }
     config
         .executable
         .file_name()
@@ -164,80 +192,6 @@ pub(crate) enum ProjectEvent {
 
 impl EventEmitter<ProjectEvent> for Project {}
 
-#[derive(Clone)]
-pub(crate) struct Permission {
-    pub id: String,
-    pub title: String,
-    pub choices: Vec<(String, String)>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ConnectionState {
-    Connected,
-    Disconnected(String),
-    Reconnecting,
-}
-
-pub(crate) struct LiveTurn {
-    pub id: Option<String>,
-    pub stream: u64,
-    pub observer_generation: u64,
-    pub context: TurnContext,
-    // Appends leave this revision intact until another part of the turn changes.
-    pub revision: u64,
-    pub prompt: String,
-    pub text: String,
-    pub activity: Vec<String>,
-    pub provider_phase: Option<ProviderPhase>,
-    pub provider_started: Option<SystemTime>,
-    pub links: Vec<NotebookLink>,
-    pub permissions: Vec<Permission>,
-    pub status: TurnStatus,
-    pub unsaved: bool,
-    pub connection_state: ConnectionState,
-    pub manual_reconnect: bool,
-    handle: Option<RunningTurn>,
-    pub cancel_requested: bool,
-}
-
-impl LiveTurn {
-    fn new(id: String, prompt: String, context: TurnContext) -> Self {
-        Self {
-            id: Some(id),
-            stream: NEXT_LIVE_STREAM.fetch_add(1, Ordering::Relaxed),
-            observer_generation: NEXT_OBSERVER_GENERATION.fetch_add(1, Ordering::Relaxed),
-            context,
-            revision: 0,
-            prompt,
-            text: String::new(),
-            activity: vec![],
-            provider_phase: None,
-            provider_started: None,
-            links: vec![],
-            permissions: vec![],
-            status: TurnStatus::Running,
-            unsaved: false,
-            connection_state: ConnectionState::Connected,
-            manual_reconnect: false,
-            handle: None,
-            cancel_requested: false,
-        }
-    }
-
-    pub(crate) fn is_disconnected(&self) -> bool {
-        !matches!(self.connection_state, ConnectionState::Connected)
-    }
-
-    pub(crate) fn live_revision(&self) -> (u64, u64) {
-        (self.stream, self.revision)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fixture(id: &str, prompt: &str) -> Self {
-        Self::new(id.to_owned(), prompt.to_owned(), TurnContext::default())
-    }
-}
-
 #[derive(Default)]
 struct Projects(HashMap<(PathBuf, Option<SshConnection>), WeakEntity<Project>>);
 impl Global for Projects {}
@@ -248,47 +202,25 @@ pub(crate) struct DraftSource {
     pub cells: usize,
 }
 
-#[derive(Clone, Debug)]
-struct UnsavedReply {
-    text: String,
-    activity: Vec<String>,
-    links: Vec<NotebookLink>,
-    status: TurnStatus,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct UnsavedHostedReplyVersion {
-    pub thread_id: String,
-    pub turn_id: Option<String>,
-    pub text: String,
-    pub status: TurnStatus,
-}
-
-impl UnsavedHostedReplyVersion {
-    pub(crate) fn distinct_count(versions: &[Self]) -> usize {
-        let mut seen = HashSet::new();
-        for version in versions {
-            seen.insert((
-                version.thread_id.as_str(),
-                version.turn_id.as_deref().unwrap_or(""),
-            ));
+fn persist_recovered_batch(
+    store: &ThreadStore,
+    records: Vec<RecoveredReply>,
+    context_label: &str,
+) -> (Vec<AgentThread>, bool) {
+    let mut persisted = Vec::new();
+    let mut all_persisted = true;
+    for record in records {
+        match store.persist_recovered_reply(record) {
+            Ok(row) => persisted.push(row),
+            Err(error) => {
+                eprintln!(
+                    "Turbobook could not persist the hosted agent reply{context_label}: {error:#}"
+                );
+                all_persisted = false;
+            }
         }
-        seen.len()
     }
-}
-
-fn saved_confirms_unsaved(
-    saved: &crate::agent_runtime::TurnRecord,
-    expected_text: &str,
-    expected_status: &TurnStatus,
-) -> bool {
-    saved.status != TurnStatus::Running
-        && saved.response == expected_text
-        && if *expected_status == TurnStatus::Running {
-            !expected_text.is_empty() || saved.status == TurnStatus::Complete
-        } else {
-            saved.status == *expected_status
-        }
+    (persisted, all_persisted)
 }
 
 #[derive(Default)]
@@ -297,30 +229,17 @@ pub(crate) struct Project {
     remote: Option<SshConnection>,
     remote_fx: Option<PathBuf>,
     pub available_agents: Vec<AdapterConfig>,
-    refreshing_remote: bool,
-    refreshing_catalog: bool,
-    pending_followup_refresh: bool,
+    refresh: RefreshState,
     windows: HashSet<WindowId>,
     store: Option<ThreadStore>,
     runtime: Option<Arc<AgentRuntime>>,
-    pub threads: Vec<AgentThread>,
-    thread_indices: HashMap<String, usize>,
-    pub catalog_revision: u64,
+    catalog: CatalogLedger,
     pub attachments: HashMap<String, Vec<DraftSource>>,
     pub live: HashMap<ThreadId, LiveTurn>,
-    unsaved_replies: HashMap<(String, String), UnsavedReply>,
-    reconnect_attempts: HashMap<(String, String), u32>,
-    next_refresh_generation: u64,
-    applied_refresh_generation: u64,
-    catalog_mutation_generation: u64,
-    next_operation_id: u64,
-    active_operation_generations: HashMap<u64, u64>,
-    deleted_thread_ids: HashMap<String, u64>,
+    unsaved: UnsavedReplyLedger,
     pub error: Option<String>,
-    reload_error: Option<(String, u64, String)>,
     pub creating: bool,
-    pending_reads: HashSet<(String, String, u64)>,
-    pending_changes: std::collections::HashSet<ThreadId>,
+    pending_changes: HashSet<ThreadId>,
 }
 
 fn helper() -> Result<PathBuf> {
@@ -364,10 +283,24 @@ impl Project {
         })
     }
 
+    pub fn threads(&self) -> &[AgentThread] {
+        self.catalog.threads()
+    }
+
+    pub fn catalog_revision(&self) -> u64 {
+        self.catalog.revision()
+    }
+
+    pub fn thread(&self, id: &str) -> Option<&AgentThread> {
+        self.catalog.thread(id)
+    }
+
+    pub fn is_thread_deleted(&self, id: &str) -> bool {
+        self.catalog.is_deleted(id)
+    }
+
     pub fn has_running_turn(&self) -> bool {
-        self.live
-            .values()
-            .any(|turn| turn.status == TurnStatus::Running)
+        self.live.values().any(LiveTurn::is_running)
     }
 
     pub fn unprotected_store(&self) -> Option<ThreadStore> {
@@ -377,60 +310,27 @@ impl Project {
             .cloned()
     }
 
-    pub fn store_clone(&self) -> Option<ThreadStore> {
-        self.store.clone()
+    pub fn is_live_unsaved(&self, target: &ThreadId) -> bool {
+        self.live
+            .get(target)
+            .is_some_and(|live| self.unsaved.contains(&target.0, &live.id))
     }
 
     pub fn has_unsaved_hosted_replies(&self) -> bool {
-        !self.unsaved_replies.is_empty() || self.live.values().any(|turn| turn.unsaved)
+        // INTEGRATOR_WIRE: migrate workspace.rs:2750,2798 to insert_test_unsaved_hosted_reply and delete this #[cfg(test)] check
+        #[cfg(test)]
+        if self.live.values().any(|turn| turn.unsaved) {
+            return true;
+        }
+        !self.unsaved.is_empty()
     }
 
     pub fn unsaved_hosted_replies(&self) -> Vec<String> {
-        let mut seen = HashSet::new();
-        let mut replies = Vec::new();
-        for (target, turn) in &self.live {
-            if turn.unsaved {
-                let key = (target.0.clone(), turn.id.clone().unwrap_or_default());
-                if seen.insert(key) {
-                    replies.push(turn.text.clone());
-                }
-            }
-        }
-        for ((thread_id, turn_id), reply) in &self.unsaved_replies {
-            if seen.insert((thread_id.clone(), turn_id.clone())) {
-                replies.push(reply.text.clone());
-            }
-        }
-        replies
+        self.unsaved.texts()
     }
 
     pub fn unsaved_hosted_reply_versions(&self) -> Vec<UnsavedHostedReplyVersion> {
-        let mut versions = Vec::new();
-        for (target, turn) in &self.live {
-            if turn.unsaved {
-                let version = UnsavedHostedReplyVersion {
-                    thread_id: target.0.clone(),
-                    turn_id: turn.id.clone(),
-                    text: turn.text.clone(),
-                    status: turn.status.clone(),
-                };
-                if !versions.contains(&version) {
-                    versions.push(version);
-                }
-            }
-        }
-        for ((thread_id, turn_id), reply) in &self.unsaved_replies {
-            let version = UnsavedHostedReplyVersion {
-                thread_id: thread_id.clone(),
-                turn_id: Some(turn_id.clone()),
-                text: reply.text.clone(),
-                status: reply.status.clone(),
-            };
-            if !versions.contains(&version) {
-                versions.push(version);
-            }
-        }
-        versions
+        self.unsaved.versions()
     }
 
     pub fn discard_confirmed_unsaved_replies(
@@ -441,220 +341,51 @@ impl Project {
         if confirmed.is_empty() {
             return false;
         }
-        let mut changed = false;
-        let before_unsaved = self.unsaved_replies.len();
-        self.unsaved_replies.retain(|(thread_id, turn_id), reply| {
-            !confirmed.iter().any(|version| {
-                version.thread_id == *thread_id
-                    && version.turn_id.as_deref() == Some(turn_id.as_str())
-                    && version.text == reply.text
-                    && version.status == reply.status
-            })
-        });
-        if self.unsaved_replies.len() != before_unsaved {
-            changed = true;
+        let discarded = self.unsaved.discard_confirmed(confirmed);
+        if discarded.is_empty() {
+            return false;
         }
-
-        let mut remove_live = Vec::new();
-        for (target, live) in &mut self.live {
-            if !live.unsaved {
-                continue;
-            }
-            let matches_confirmed = confirmed.iter().any(|version| {
-                version.thread_id == target.0
-                    && version.turn_id == live.id
-                    && version.text == live.text
-                    && version.status == live.status
+        for (thread_id, turn_id) in discarded {
+            let target = ThreadId(thread_id);
+            let remove_live = self.live.get(&target).is_some_and(|live| {
+                live.id == turn_id && (!live.is_running() || !self.catalog.contains(&target.0))
             });
-            if !matches_confirmed {
-                continue;
-            }
-            changed = true;
-            if live.status != TurnStatus::Running || !self.thread_indices.contains_key(&target.0) {
-                remove_live.push((target.clone(), live.id.clone(), live.observer_generation));
-            } else {
-                live.unsaved = false;
+            if remove_live {
+                self.live.remove(&target);
             }
         }
-        for (target, turn_id, observer_generation) in remove_live {
-            self.live.remove(&target);
-            if let Some(turn_id) = turn_id {
-                self.pending_reads.remove(&(
-                    target.0.clone(),
-                    turn_id.clone(),
-                    observer_generation,
-                ));
-                self.reconnect_attempts.remove(&(target.0.clone(), turn_id));
-            }
-            self.clear_reload_error_if_owned(&target.0, observer_generation);
-        }
-
-        if changed {
-            self.clear_save_warning_if_saved();
-            self.catalog_revision += 1;
-            cx.emit(ProjectEvent::Catalog);
-        }
-        changed
+        self.clear_save_warning_if_saved();
+        self.catalog.bump_revision();
+        cx.emit(ProjectEvent::Catalog);
+        true
     }
 
-    pub fn unsaved_hosted_reply_records(&self) -> Vec<crate::agent_runtime::RecoveredReply> {
-        let mut by_key: HashMap<(String, String), UnsavedReply> = self.unsaved_replies.clone();
-        for (target, turn) in &self.live {
-            if turn.unsaved
-                && let Some(turn_id) = turn.id.clone()
-            {
-                by_key.insert(
-                    (target.0.clone(), turn_id),
-                    UnsavedReply {
-                        text: turn.text.clone(),
-                        activity: turn.activity.clone(),
-                        links: turn.links.clone(),
-                        status: turn.status.clone(),
-                    },
-                );
-            }
-        }
-        by_key
-            .into_iter()
-            .filter(|(_, reply)| reply.status != TurnStatus::Running)
-            .map(
-                |((thread_id, turn_id), reply)| crate::agent_runtime::RecoveredReply {
-                    thread_id,
-                    turn_id,
-                    response: reply.text,
-                    activity: reply.activity,
-                    links: reply.links,
-                    status: reply.status,
-                },
-            )
-            .collect()
+    pub fn display_error(&self) -> Option<&str> {
+        self.error
+            .as_deref()
+            .or_else(|| self.live.values().find_map(LiveTurn::reload_error))
     }
 
-    pub fn has_non_terminal_unsaved_replies(&self) -> bool {
-        self.unsaved_replies
-            .values()
-            .any(|reply| reply.status == TurnStatus::Running)
-            || self
-                .live
-                .values()
-                .any(|turn| turn.unsaved && turn.status == TurnStatus::Running)
-    }
-
-    pub fn unsaved_hosted_thread_ids(&self) -> Vec<String> {
-        let mut ids: HashSet<String> = self
-            .unsaved_replies
-            .keys()
-            .map(|(thread_id, _)| thread_id.clone())
-            .collect();
-        for (target, turn) in &self.live {
-            if turn.unsaved {
-                ids.insert(target.0.clone());
-            }
+    pub fn dismiss_error(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        for live in self.live.values_mut() {
+            live.set_reload_error(None);
         }
-        ids.into_iter().collect()
-    }
-
-    fn unsaved_reply_records_for(
-        &self,
-        thread_id: &str,
-    ) -> (Vec<crate::agent_runtime::RecoveredReply>, bool) {
-        let mut by_turn: HashMap<String, UnsavedReply> = self
-            .unsaved_replies
-            .iter()
-            .filter(|((tid, _), _)| tid == thread_id)
-            .map(|((_, turn_id), reply)| (turn_id.clone(), reply.clone()))
-            .collect();
-        if let Some(live) = self.live.get(&ThreadId(thread_id.to_owned()))
-            && live.unsaved
-            && let Some(turn_id) = live.id.clone()
-        {
-            by_turn.insert(
-                turn_id,
-                UnsavedReply {
-                    text: live.text.clone(),
-                    activity: live.activity.clone(),
-                    links: live.links.clone(),
-                    status: live.status.clone(),
-                },
-            );
-        }
-        let has_non_terminal = by_turn
-            .values()
-            .any(|reply| reply.status == TurnStatus::Running);
-        let turn_positions: HashMap<&str, usize> = self
-            .thread(thread_id)
-            .map(|thread| {
-                thread
-                    .turns
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, turn)| (turn.id.as_str(), ix))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut records: Vec<(usize, crate::agent_runtime::RecoveredReply)> = by_turn
-            .into_iter()
-            .filter(|(_, reply)| reply.status != TurnStatus::Running)
-            .map(|(turn_id, reply)| {
-                let order = turn_positions
-                    .get(turn_id.as_str())
-                    .copied()
-                    .unwrap_or(usize::MAX);
-                (
-                    order,
-                    crate::agent_runtime::RecoveredReply {
-                        thread_id: thread_id.to_owned(),
-                        turn_id,
-                        response: reply.text,
-                        activity: reply.activity,
-                        links: reply.links,
-                        status: reply.status,
-                    },
-                )
-            })
-            .collect();
-        records.sort_by(|(a_ord, a), (b_ord, b)| {
-            a_ord.cmp(b_ord).then_with(|| a.turn_id.cmp(&b.turn_id))
-        });
-        (
-            records.into_iter().map(|(_, record)| record).collect(),
-            has_non_terminal,
-        )
+        cx.emit(ProjectEvent::Catalog);
     }
 
     fn set_error(&mut self, error: String) {
         self.error = Some(error);
-        self.reload_error = None;
     }
 
     fn clear_error(&mut self) {
         self.error = None;
-        self.reload_error = None;
-    }
-
-    fn set_reload_error(&mut self, thread_id: String, observer_generation: u64, error: String) {
-        if self.error.is_none() {
-            self.error = Some(error.clone());
-            self.reload_error = Some((thread_id, observer_generation, error));
-        }
-    }
-
-    fn clear_reload_error_if_owned(&mut self, thread_id: &str, observer_generation: u64) {
-        if let Some((owner_thread, owner_gen, owner_message)) = &self.reload_error
-            && owner_thread == thread_id
-            && *owner_gen == observer_generation
-        {
-            if self.error.as_deref() == Some(owner_message.as_str()) {
-                self.error = None;
-            }
-            self.reload_error = None;
-        }
     }
 
     fn clear_save_warning_if_saved(&mut self) {
         if !self.has_unsaved_hosted_replies()
             && self.error.as_deref().is_some_and(|message| {
-                message == crate::agent_runtime::HistoryWarning::SaveReply.message()
+                message == HistoryWarning::SaveReply.message()
                     || message == PERSIST_BEFORE_FOLLOWUP_ERROR
             })
         {
@@ -662,111 +393,84 @@ impl Project {
         }
     }
 
-    fn retain_unsaved(&mut self, target: &ThreadId) {
-        if let Some(live) = self.live.get(target)
-            && live.unsaved
-            && let Some(turn_id) = live.id.clone()
-        {
-            self.unsaved_replies.insert(
-                (target.0.clone(), turn_id),
-                UnsavedReply {
-                    text: live.text.clone(),
-                    activity: live.activity.clone(),
-                    links: live.links.clone(),
-                    status: live.status.clone(),
-                },
-            );
+    /// Persist any unsaved terminal hosted replies and verify thread history read-only
+    /// (never running cancelling crash recovery) before closing or switching projects.
+    pub(crate) fn persist_and_verify_unsaved_replies(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Task<CloseVerification> {
+        if !self.has_unsaved_hosted_replies() {
+            return gpui_kit::Task::ready(CloseVerification::AllSaved);
         }
-    }
-
-    pub fn begin_list_refresh(&mut self) -> ListRefreshToken {
-        self.next_refresh_generation += 1;
-        let observer_generations = self
-            .live
+        let Some(store) = self.store.clone() else {
+            return gpui_kit::Task::ready(CloseVerification::PromptUser);
+        };
+        let records = self.unsaved.terminal_records();
+        let attempted_keys: HashSet<(String, String)> = records
             .iter()
-            .map(|(target, live)| (target.clone(), live.observer_generation))
+            .map(|record| (record.thread_id.clone(), record.turn_id.clone()))
             .collect();
-        ListRefreshToken {
-            refresh_generation: self.next_refresh_generation,
-            catalog_mutation_generation: self.catalog_mutation_generation,
-            observer_generations,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn reconcile_saved_threads(&mut self, threads: Vec<AgentThread>, cx: &mut Context<Self>) {
-        self.next_refresh_generation += 1;
-        self.applied_refresh_generation = self.next_refresh_generation;
-        self.reconcile_saved_threads_inner(threads, None, cx);
-    }
-
-    pub(crate) fn begin_tracked_operation(&mut self) -> (u64, u64) {
-        self.next_operation_id += 1;
-        let op_id = self.next_operation_id;
-        let start_generation = self.catalog_mutation_generation;
-        self.active_operation_generations
-            .insert(op_id, start_generation);
-        (op_id, start_generation)
-    }
-
-    pub(crate) fn finish_tracked_operation(&mut self, op_id: u64) {
-        if self.active_operation_generations.remove(&op_id).is_some() {
-            self.prune_deleted_thread_ids();
-        }
-    }
-
-    fn prune_deleted_thread_ids(&mut self) {
-        if self.deleted_thread_ids.len() <= MAX_DELETED_THREAD_IDS {
-            return;
-        }
-        let min_active_start_generation = self.active_operation_generations.values().copied().min();
-        let excess = self.deleted_thread_ids.len() - MAX_DELETED_THREAD_IDS;
-        let mut evictable: Vec<(u64, String)> = self
-            .deleted_thread_ids
-            .iter()
-            .filter(|(_, generation)| {
-                min_active_start_generation.is_none_or(|min_start| **generation < min_start)
-            })
-            .map(|(id, &generation)| (generation, id.clone()))
-            .collect();
-        evictable.sort_unstable_by_key(|(generation, _)| *generation);
-        for (_, oldest_id) in evictable.into_iter().take(excess) {
-            self.deleted_thread_ids.remove(&oldest_id);
-        }
-    }
-
-    fn record_deleted_thread(&mut self, id: String, deletion_generation: u64) {
-        self.deleted_thread_ids.insert(id, deletion_generation);
-        self.prune_deleted_thread_ids();
-    }
-
-    fn was_deleted_since(&self, id: &str, since_generation: u64) -> bool {
-        self.deleted_thread_ids
-            .get(id)
-            .is_some_and(|&del_gen| del_gen > since_generation)
-    }
-
-    pub fn is_thread_deleted(&self, id: &str) -> bool {
-        self.deleted_thread_ids.contains_key(id)
-    }
-
-    fn has_pending_read(&self, thread_id: &str, turn_id: &str, observer_generation: u64) -> bool {
-        self.pending_reads.iter().any(|(tid, turn, obs_gen)| {
-            tid == thread_id && turn == turn_id && *obs_gen == observer_generation
+        let has_non_terminal = self.unsaved.has_non_terminal();
+        let unsaved_thread_ids = self.unsaved.thread_ids();
+        let token = self.catalog.begin_list_refresh(&self.live);
+        let (op_id, _) = self.catalog.begin_tracked_operation();
+        let job = cx.background_spawn(async move {
+            // Submit retained unsaved replies through the dedicated recovery write
+            // operation BEFORE listing threads, and ALWAYS use read-only listing
+            // (never cancelling crash recovery) so a reply arriving concurrently
+            // while another is being persisted can never be cancelled.
+            let (mut persisted, all_persisted) = persist_recovered_batch(&store, records, "");
+            if all_persisted && !has_non_terminal {
+                match store.list_readonly() {
+                    Ok(threads) => return Ok((Some(threads), persisted)),
+                    Err(error) => return Err((error, persisted)),
+                }
+            }
+            for thread_id in unsaved_thread_ids {
+                if persisted.iter().any(|row| row.id == thread_id) {
+                    continue;
+                }
+                if let Ok(row) = store.read_latest(&thread_id) {
+                    persisted.push(row);
+                }
+            }
+            Ok((None, persisted))
+        });
+        cx.spawn(async move |weak, cx| {
+            let refreshed = job.await;
+            let outcome = weak.update(cx, |project, cx| {
+                match refreshed {
+                    Ok((Some(threads), persisted)) => {
+                        project.reconcile_refresh_with_token(persisted, threads, &token, cx);
+                    }
+                    Ok((None, recovered)) => {
+                        if !recovered.is_empty() {
+                            project.reconcile_recovered_threads_with_token(recovered, &token, cx);
+                        }
+                    }
+                    Err((error, recovered)) => {
+                        if !recovered.is_empty() {
+                            project.reconcile_recovered_threads_with_token(recovered, &token, cx);
+                        }
+                        eprintln!("Turbobook could not verify the hosted agent reply: {error:#}");
+                    }
+                }
+                project.catalog.finish_tracked_operation(op_id);
+                if !project.has_unsaved_hosted_replies() {
+                    CloseVerification::AllSaved
+                } else if project.unsaved.terminal_records().iter().any(|record| {
+                    !attempted_keys.contains(&(record.thread_id.clone(), record.turn_id.clone()))
+                }) {
+                    CloseVerification::RetryNeeded
+                } else {
+                    CloseVerification::PromptUser
+                }
+            });
+            outcome.unwrap_or(CloseVerification::AllSaved)
         })
     }
 
-    fn has_pending_read_for_thread(&self, thread_id: &str) -> bool {
-        self.pending_reads
-            .iter()
-            .any(|(tid, _, _)| tid == thread_id)
-    }
-
-    fn clear_pending_reads_for_thread(&mut self, thread_id: &str) {
-        self.pending_reads.retain(|(tid, _, _)| tid != thread_id);
-    }
-
-    pub fn reconcile_saved_threads_with_token(
+    fn reconcile_saved_threads_with_token(
         &mut self,
         threads: Vec<AgentThread>,
         token: &ListRefreshToken,
@@ -782,84 +486,45 @@ impl Project {
         confirmed_unsaved: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if token.refresh_generation < self.applied_refresh_generation {
+        if self.catalog.is_token_stale_refresh(token) {
             if confirmed_unsaved {
                 self.refresh_catalog_readonly(cx);
             }
             return false;
         }
-        if token.catalog_mutation_generation != self.catalog_mutation_generation {
+        if self.catalog.is_token_stale_mutation(token) {
             self.refresh_catalog_readonly(cx);
             return false;
         }
-        self.applied_refresh_generation = token.refresh_generation;
+        self.catalog
+            .accept_refresh_generation(token.refresh_generation);
         self.reconcile_saved_threads_inner(threads, Some(token), cx);
         true
     }
 
     fn reconcile_saved_threads_inner(
         &mut self,
-        mut threads: Vec<AgentThread>,
+        threads: Vec<AgentThread>,
         token: Option<&ListRefreshToken>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tok) = token {
-            let incoming_ids: HashSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
-            let missing_active: Vec<AgentThread> = self
-                .threads
-                .iter()
-                .filter(|existing| {
-                    !incoming_ids.contains(existing.id.as_str())
-                        && self
-                            .live
-                            .get(&ThreadId(existing.id.clone()))
-                            .is_some_and(|live| {
-                                tok.observer_generations.get(&ThreadId(existing.id.clone()))
-                                    != Some(&live.observer_generation)
-                            })
-                })
-                .cloned()
-                .collect();
-            if !missing_active.is_empty() {
-                threads.extend(missing_active);
-                threads.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+        let removed_ids = self.catalog.apply_full_list(threads, token, &self.live);
+        for id in removed_ids {
+            let target = ThreadId(id);
+            if let Some(live) = self.live.remove(&target) {
+                self.unsaved.sync_from_live_if_tracked(&target.0, &live);
             }
         }
-        let final_ids: HashSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
-        let removed_ids: Vec<String> = self
-            .threads
+        let previously_unsaved: HashSet<(String, String)> = self
+            .live
             .iter()
-            .filter(|existing| !final_ids.contains(existing.id.as_str()))
-            .map(|existing| existing.id.clone())
+            .filter(|(target, live)| self.unsaved.contains(&target.0, &live.id))
+            .map(|(target, live)| (target.0.clone(), live.id.clone()))
             .collect();
-        if !removed_ids.is_empty() {
-            self.catalog_mutation_generation += 1;
-            let deletion_generation = self.catalog_mutation_generation;
-            for id in removed_ids {
-                let target = ThreadId(id.clone());
-                self.retain_unsaved(&target);
-                self.live.remove(&target);
-                self.clear_pending_reads_for_thread(&id);
-                self.reconnect_attempts
-                    .retain(|(thread_id, _), _| thread_id != &id);
-                self.record_deleted_thread(id, deletion_generation);
-            }
-        }
-        self.threads = threads;
-        self.index_threads();
-        let threads = &self.threads;
-        let indices = &self.thread_indices;
-        let pending_reads = &self.pending_reads;
-        self.unsaved_replies
-            .retain(|(thread_id, turn_id), unsaved| {
-                let Some(thread) = indices.get(thread_id).map(|&ix| &threads[ix]) else {
-                    return true;
-                };
-                let matching_saved = thread.turns.iter().rev().find(|turn| turn.id == *turn_id);
-                !matching_saved.is_some_and(|saved| {
-                    saved_confirms_unsaved(saved, &unsaved.text, &unsaved.status)
-                })
-            });
+        self.unsaved
+            .confirm_from_catalog(self.catalog.threads(), self.catalog.indices());
+        let catalog = &self.catalog;
+        let unsaved = &self.unsaved;
         self.live.retain(|target, live| {
             // Never remove an observer created or replaced after this full-list request started.
             if token.is_some_and(|tok| {
@@ -867,126 +532,56 @@ impl Project {
             }) {
                 return true;
             }
-            if live.unsaved {
-                let Some(thread) = indices.get(&target.0).map(|&ix| &threads[ix]) else {
-                    return true;
-                };
-                let matching_saved = live
-                    .id
-                    .as_deref()
-                    .and_then(|id| thread.turns.iter().rev().find(|turn| turn.id == id));
-                return !matching_saved
-                    .is_some_and(|saved| saved_confirms_unsaved(saved, &live.text, &live.status));
+            let key = (target.0.clone(), live.id.clone());
+            if unsaved.contains(&target.0, &live.id) {
+                return true;
+            }
+            if previously_unsaved.contains(&key) {
+                // Saved catalog just confirmed this previously unsaved turn durable.
+                return false;
             }
             if live.is_disconnected() {
-                let has_pending_read = live.id.as_deref().is_some_and(|turn_id| {
-                    pending_reads.iter().any(|(tid, pending_turn, obs_gen)| {
-                        tid == &target.0
-                            && pending_turn == turn_id
-                            && *obs_gen == live.observer_generation
-                    })
-                });
-                let Some(thread) = indices.get(&target.0).map(|&ix| &threads[ix]) else {
+                let Some(thread) = catalog.thread(&target.0) else {
                     return false;
                 };
-                let matching_saved = live
-                    .id
-                    .as_deref()
-                    .and_then(|id| thread.turns.iter().rev().find(|turn| turn.id == id));
+                let matching_saved = thread.turns.iter().rev().find(|turn| turn.id == live.id);
                 if matching_saved.is_some_and(|saved| saved.status != TurnStatus::Running) {
                     return false;
                 }
-                if has_pending_read {
+                if live.reload_in_flight() {
                     return true;
                 }
                 return matching_saved.is_some_and(|saved| saved.status == TurnStatus::Running);
             }
-            if live.status == TurnStatus::Running {
+            if live.is_running() {
                 return true;
             }
-            let Some(thread) = indices.get(&target.0).map(|&ix| &threads[ix]) else {
+            let Some(thread) = catalog.thread(&target.0) else {
                 return false;
             };
-            let matching_saved = live
-                .id
-                .as_deref()
-                .and_then(|id| thread.turns.iter().rev().find(|turn| turn.id == id));
+            let matching_saved = thread.turns.iter().rev().find(|turn| turn.id == live.id);
             !matching_saved.is_some_and(|saved| saved.status != TurnStatus::Running)
         });
-        let live_map = &self.live;
-        self.pending_reads.retain(|(thread_id, turn_id, obs_gen)| {
-            live_map
-                .get(&ThreadId(thread_id.clone()))
-                .is_some_and(|live| {
-                    live.id.as_deref() == Some(turn_id.as_str())
-                        && live.observer_generation == *obs_gen
-                })
-        });
-        let live_map = &self.live;
-        self.reconnect_attempts.retain(|(thread_id, turn_id), _| {
-            if live_map
-                .get(&ThreadId(thread_id.clone()))
-                .is_some_and(|live| live.id.as_deref() == Some(turn_id.as_str()))
-            {
-                return true;
-            }
-            indices.get(thread_id).is_some_and(|&ix| {
-                threads[ix]
-                    .turns
-                    .iter()
-                    .rev()
-                    .find(|turn| turn.id == *turn_id)
-                    .is_some_and(|saved| saved.status == TurnStatus::Running)
-            })
-        });
         self.clear_save_warning_if_saved();
-        if let Some((owner_thread, owner_gen, _)) = self.reload_error.clone()
-            && !self
-                .live
-                .get(&ThreadId(owner_thread.clone()))
-                .is_some_and(|live| live.observer_generation == owner_gen)
-        {
-            self.clear_reload_error_if_owned(&owner_thread, owner_gen);
-        }
         self.rejoin_host_turns(cx);
-        self.catalog_revision += 1;
+        self.catalog.bump_revision();
         cx.emit(ProjectEvent::Catalog);
     }
 
     fn confirm_recovered_replies(&mut self, recovered: &[AgentThread]) -> bool {
         let mut changed = false;
         for row in recovered {
-            let thread_id = &row.id;
-            let before_unsaved = self.unsaved_replies.len();
-            self.unsaved_replies.retain(|(tid, uid), unsaved| {
-                if tid != thread_id {
-                    return true;
+            let confirmed = self.unsaved.confirm_from_thread(row);
+            if !confirmed.is_empty() {
+                changed = true;
+                let target = ThreadId(row.id.clone());
+                if self
+                    .live
+                    .get(&target)
+                    .is_some_and(|live| confirmed.iter().any(|(_, turn_id)| turn_id == &live.id))
+                {
+                    self.live.remove(&target);
                 }
-                !row.turns
-                    .iter()
-                    .rev()
-                    .find(|turn| turn.id == *uid)
-                    .is_some_and(|saved| {
-                        saved_confirms_unsaved(saved, &unsaved.text, &unsaved.status)
-                    })
-            });
-            if self.unsaved_replies.len() != before_unsaved {
-                changed = true;
-            }
-            let target = ThreadId(thread_id.clone());
-            let remove_live = self.live.get(&target).is_some_and(|live| {
-                live.unsaved
-                    && live
-                        .id
-                        .as_deref()
-                        .and_then(|id| row.turns.iter().rev().find(|turn| turn.id == id))
-                        .is_some_and(|saved| {
-                            saved_confirms_unsaved(saved, &live.text, &live.status)
-                        })
-            });
-            if remove_live {
-                self.live.remove(&target);
-                changed = true;
             }
         }
         let had_error = self.error.is_some();
@@ -1006,65 +601,68 @@ impl Project {
         cx: &mut Context<Self>,
     ) {
         if let Some(generation) = deleted_since {
-            recovered.retain(|row| !self.was_deleted_since(&row.id, generation));
+            recovered.retain(|row| !self.catalog.was_deleted_since(&row.id, generation));
         }
         if !recovered.is_empty() {
             self.confirm_recovered_replies(&recovered);
             if replace_rows {
                 for row in recovered {
                     if only_if_newer {
-                        self.upsert_created_thread(row);
+                        self.catalog.upsert_if_newer(row);
                     } else {
-                        self.replace_thread(row);
+                        self.catalog.replace_thread(row);
                     }
                 }
             }
         }
-        self.catalog_revision += 1;
+        self.catalog.bump_revision();
         cx.emit(ProjectEvent::Catalog);
     }
 
-    pub fn reconcile_recovered_threads_with_token(
+    fn reconcile_recovered_threads_with_token(
         &mut self,
         mut recovered: Vec<AgentThread>,
         token: &ListRefreshToken,
         cx: &mut Context<Self>,
     ) -> bool {
-        recovered.retain(|row| !self.was_deleted_since(&row.id, token.catalog_mutation_generation));
+        recovered.retain(|row| {
+            !self
+                .catalog
+                .was_deleted_since(&row.id, token.catalog_mutation_generation)
+        });
         let confirmed = if recovered.is_empty() {
             false
         } else {
             self.confirm_recovered_replies(&recovered)
         };
-        if token.refresh_generation < self.applied_refresh_generation {
+        if self.catalog.is_token_stale_refresh(token) {
             if confirmed {
                 self.refresh_catalog_readonly(cx);
-                self.catalog_revision += 1;
+                self.catalog.bump_revision();
                 cx.emit(ProjectEvent::Catalog);
             }
             return false;
         }
-        if token.catalog_mutation_generation != self.catalog_mutation_generation {
+        if self.catalog.is_token_stale_mutation(token) {
             self.refresh_catalog_readonly(cx);
             if confirmed {
-                self.catalog_revision += 1;
+                self.catalog.bump_revision();
                 cx.emit(ProjectEvent::Catalog);
             }
             return false;
         }
         for row in recovered {
-            self.replace_thread(row);
+            self.catalog.replace_thread(row);
         }
-        self.applied_refresh_generation = self
-            .applied_refresh_generation
-            .max(token.refresh_generation);
-        self.catalog_mutation_generation += 1;
-        self.catalog_revision += 1;
+        self.catalog
+            .accept_refresh_generation(token.refresh_generation);
+        self.catalog.bump_mutation_generation();
+        self.catalog.bump_revision();
         cx.emit(ProjectEvent::Catalog);
         true
     }
 
-    pub fn reconcile_refresh_with_token(
+    fn reconcile_refresh_with_token(
         &mut self,
         mut recovered: Vec<AgentThread>,
         threads: Vec<AgentThread>,
@@ -1077,7 +675,9 @@ impl Project {
             let returned_ids: HashSet<&str> = threads.iter().map(|row| row.id.as_str()).collect();
             recovered.retain(|row| {
                 returned_ids.contains(row.id.as_str())
-                    && !self.was_deleted_since(&row.id, token.catalog_mutation_generation)
+                    && !self
+                        .catalog
+                        .was_deleted_since(&row.id, token.catalog_mutation_generation)
             });
             if recovered.is_empty() {
                 false
@@ -1087,7 +687,7 @@ impl Project {
         };
         let applied = self.reconcile_saved_threads_with_token_inner(threads, token, confirmed, cx);
         if !applied && confirmed {
-            self.catalog_revision += 1;
+            self.catalog.bump_revision();
             cx.emit(ProjectEvent::Catalog);
         }
         applied
@@ -1095,36 +695,46 @@ impl Project {
 
     fn refresh_catalog_readonly(&mut self, cx: &mut Context<Self>) {
         if self.is_remote() {
-            if self.refreshing_remote {
+            if matches!(self.refresh, RefreshState::InFlight { .. }) {
                 if self.store.is_some() {
-                    self.pending_followup_refresh = true;
+                    self.refresh = RefreshState::InFlight {
+                        followup_requested: true,
+                    };
                 }
                 return;
             }
             self.refresh_remote(cx);
             return;
         }
-        if self.refreshing_catalog {
+        if matches!(self.refresh, RefreshState::InFlight { .. }) {
             if self.store.is_some() {
-                self.pending_followup_refresh = true;
+                self.refresh = RefreshState::InFlight {
+                    followup_requested: true,
+                };
             }
             return;
         }
         let Some(store) = self.store.clone() else {
             return;
         };
-        self.refreshing_catalog = true;
-        let token = self.begin_list_refresh();
+        self.refresh = RefreshState::InFlight {
+            followup_requested: false,
+        };
+        let token = self.catalog.begin_list_refresh(&self.live);
         let job = cx.background_spawn(async move { store.list_readonly() });
         cx.spawn(async move |weak, cx| {
             let result = job.await;
             let _ = weak.update(cx, |this, cx| {
-                this.refreshing_catalog = false;
-                let followup = std::mem::take(&mut this.pending_followup_refresh);
+                let followup = matches!(
+                    std::mem::take(&mut this.refresh),
+                    RefreshState::InFlight {
+                        followup_requested: true,
+                    }
+                );
                 if let Ok(threads) = result {
                     this.reconcile_saved_threads_with_token(threads, &token, cx);
                 }
-                if followup && !this.refreshing_catalog {
+                if followup && matches!(this.refresh, RefreshState::Idle) {
                     this.refresh_catalog_readonly(cx);
                 }
             });
@@ -1204,12 +814,7 @@ impl Project {
                 } else {
                     let executable = helper()?;
                     let store = ThreadStore::open_hosted(&root_copy, &executable)?;
-                    (
-                        store,
-                        executable,
-                        None,
-                        turbobook::agent_runtime::CliAgent::installed(),
-                    )
+                    (store, executable, None, CliAgent::installed())
                 };
                 let threads = store.list()?;
                 let runtime = Arc::new(AgentRuntime::new(store.clone(), executable));
@@ -1221,10 +826,9 @@ impl Project {
                     match result {
                         Ok((store, threads, runtime, fx, agents)) => {
                             p.store = Some(store);
-                            p.threads = threads;
+                            p.catalog.set_initial_threads(threads);
                             p.remote_fx = fx;
                             p.available_agents = agents;
-                            p.index_threads();
                             p.runtime = Some(runtime);
                             p.rejoin_host_turns(cx);
                         }
@@ -1233,7 +837,7 @@ impl Project {
                             "Could not open the project’s thread history.",
                         )),
                     }
-                    p.catalog_revision += 1;
+                    p.catalog.bump_revision();
                     cx.emit(ProjectEvent::Ready);
                 });
             })
@@ -1260,26 +864,18 @@ impl Project {
         let Some(store) = self
             .store
             .clone()
-            .filter(|_| self.is_remote() && !self.refreshing_remote)
+            .filter(|_| self.is_remote() && matches!(self.refresh, RefreshState::Idle))
         else {
             return;
         };
-        self.refreshing_remote = true;
-        let token = self.begin_list_refresh();
-        let (op_id, _) = self.begin_tracked_operation();
-        let records = self.unsaved_hosted_reply_records();
+        self.refresh = RefreshState::InFlight {
+            followup_requested: false,
+        };
+        let token = self.catalog.begin_list_refresh(&self.live);
+        let (op_id, _) = self.catalog.begin_tracked_operation();
+        let records = self.unsaved.terminal_records();
         let job = cx.background_spawn(async move {
-            let mut persisted = Vec::new();
-            for record in records {
-                match store.persist_recovered_reply(record) {
-                    Ok(row) => persisted.push(row),
-                    Err(error) => {
-                        eprintln!(
-                            "Turbobook could not persist the hosted agent reply during SSH refresh: {error:#}"
-                        );
-                    }
-                }
-            }
+            let (persisted, _) = persist_recovered_batch(&store, records, " during SSH refresh");
             // Never run cancelling crash recovery during SSH refresh; completed
             // unsaved replies (including Explore proposals) may still be retained
             // in memory or arrive while the refresh is in flight.
@@ -1289,8 +885,12 @@ impl Project {
         cx.spawn(async move |weak, cx| {
             let (persisted, result) = job.await;
             let _ = weak.update(cx, |this, cx| {
-                this.refreshing_remote = false;
-                let followup = std::mem::take(&mut this.pending_followup_refresh);
+                let followup = matches!(
+                    std::mem::take(&mut this.refresh),
+                    RefreshState::InFlight {
+                        followup_requested: true,
+                    }
+                );
                 match result {
                     Ok(threads) => {
                         if this.error.as_deref() == Some(REFRESH_REMOTE_ERROR) {
@@ -1306,8 +906,8 @@ impl Project {
                         cx.emit(ProjectEvent::Catalog);
                     }
                 }
-                this.finish_tracked_operation(op_id);
-                if followup && !this.refreshing_remote {
+                this.catalog.finish_tracked_operation(op_id);
+                if followup && matches!(this.refresh, RefreshState::Idle) {
                     this.refresh_remote(cx);
                 }
             });
@@ -1320,7 +920,8 @@ impl Project {
             return;
         }
         let running: Vec<_> = self
-            .threads
+            .catalog
+            .threads()
             .iter()
             .filter_map(|thread| {
                 let last = thread
@@ -1329,26 +930,20 @@ impl Project {
                     .filter(|last| last.status == TurnStatus::Running)?;
                 let turn = uuid::Uuid::parse_str(&last.id).ok()?;
                 let target = ThreadId(thread.id.clone());
-                let key = (thread.id.clone(), last.id.clone());
-                let exhausted = self.reconnect_attempts.get(&key).copied().unwrap_or(0)
-                    >= MAX_AUTO_RECONNECT_ATTEMPTS;
-                let has_pending_read = self.live.get(&target).is_some_and(|live| {
-                    live.id.as_deref() == Some(last.id.as_str())
-                        && self.has_pending_read(&thread.id, &last.id, live.observer_generation)
+                if self.unsaved.contains(&thread.id, &last.id) || self.is_live_unsaved(&target) {
+                    return None;
+                }
+                let blocked_by_live = self.live.get(&target).is_some_and(|live| {
+                    (live.id == last.id && live.reload_in_flight())
+                        || (live.is_running()
+                            && (live.needs_manual_reconnect()
+                                || !live.is_disconnected()
+                                || live.is_reconnecting()
+                                || (live.id == last.id
+                                    && live.reconnect_attempts() >= MAX_AUTO_RECONNECT_ATTEMPTS)))
                 });
-                (!exhausted
-                    && !self.unsaved_replies.contains_key(&key)
-                    && !has_pending_read
-                    && !self.live.get(&target).is_some_and(|live| {
-                        (live.status == TurnStatus::Running
-                            && (live.manual_reconnect
-                                || matches!(
-                                    live.connection_state,
-                                    ConnectionState::Connected | ConnectionState::Reconnecting
-                                )))
-                            || live.unsaved
-                    }))
-                .then(|| (target, turn, last.prompt.clone(), last.context.clone()))
+                (!blocked_by_live)
+                    .then(|| (target, turn, last.prompt.clone(), last.context.clone()))
             })
             .collect();
         for (target, turn, prompt, context) in running {
@@ -1368,30 +963,24 @@ impl Project {
         let Some(runtime) = self.runtime.clone() else {
             return;
         };
-        self.retain_unsaved(target);
+        if let Some(prev) = self.live.get(target) {
+            self.unsaved.sync_from_live_if_tracked(&target.0, prev);
+        }
         let turn_str = turn.to_string();
-        if automatic {
-            *self
-                .reconnect_attempts
-                .entry((target.0.clone(), turn_str.clone()))
-                .or_insert(0) += 1;
-        }
-        let prev_obs_gen = self.live.get(target).map(|live| live.observer_generation);
-        let prev_cancel = self
-            .live
-            .get(target)
-            .filter(|live| live.id.as_deref() == Some(turn_str.as_str()))
-            .is_some_and(|live| live.cancel_requested);
-        if let Some(prev_obs_gen) = prev_obs_gen {
-            self.clear_reload_error_if_owned(&target.0, prev_obs_gen);
-        }
-        let mut live = LiveTurn::new(turn_str, prompt, context);
-        live.connection_state = ConnectionState::Reconnecting;
-        live.manual_reconnect = false;
-        live.cancel_requested = prev_cancel;
+        let prev_same_turn = self.live.get(target).filter(|live| live.id == turn_str);
+        let attempts = if automatic {
+            prev_same_turn
+                .map_or(0, LiveTurn::reconnect_attempts)
+                .saturating_add(1)
+        } else {
+            // A manual Reconnect performs one explicit attempt without restarting auto-retry.
+            MAX_AUTO_RECONNECT_ATTEMPTS
+        };
+        let prev_cancel = prev_same_turn.is_some_and(LiveTurn::cancel_requested);
+        let live = LiveTurn::new_reconnecting(turn_str, prompt, context, attempts, prev_cancel);
         let observer_generation = live.observer_generation;
-        // Supersede any delayed history reconciliation from an earlier observer instance.
-        self.clear_pending_reads_for_thread(&target.0);
+        // Replacing `self.live` supersedes any delayed history reload or reload error from
+        // the earlier observer instance automatically.
         self.live.insert(target.clone(), live);
         let job = cx.background_spawn(async move {
             StartOutcome {
@@ -1399,156 +988,31 @@ impl Project {
                 result: runtime.rejoin(turn).map_err(StartError::StartTurn),
             }
         });
-        let start_generation = self.catalog_mutation_generation;
         self.watch_turn(
             target.clone(),
             turn,
             observer_generation,
-            None,
-            start_generation,
-            false,
-            false,
-            true,
-            String::new(),
-            Vec::new(),
-            None,
+            WatchOrigin::Rejoin,
             job,
             cx,
         );
     }
 
     pub fn reconnect(&mut self, target: &ThreadId, cx: &mut Context<Self>) {
-        let Some((turn_uuid, turn_str, prev_obs_gen, prompt, context)) =
-            self.live.get(target).and_then(|live| {
-                if live.status != TurnStatus::Running || !live.is_disconnected() || live.unsaved {
-                    return None;
-                }
-                let turn_str = live.id.clone()?;
-                let turn_uuid = uuid::Uuid::parse_str(&turn_str).ok()?;
-                Some((
-                    turn_uuid,
-                    turn_str,
-                    live.observer_generation,
-                    live.prompt.clone(),
-                    live.context.clone(),
-                ))
-            })
-        else {
+        if self.is_live_unsaved(target) {
+            return;
+        }
+        let Some((turn_uuid, prompt, context)) = self.live.get(target).and_then(|live| {
+            if !live.is_running() || !live.is_disconnected() {
+                return None;
+            }
+            let turn_uuid = uuid::Uuid::parse_str(&live.id).ok()?;
+            Some((turn_uuid, live.prompt.clone(), live.context.clone()))
+        }) else {
             return;
         };
-        self.clear_reload_error_if_owned(&target.0, prev_obs_gen);
-        // A manual Reconnect performs one explicit attempt without restarting an automatic retry loop.
-        self.reconnect_attempts
-            .insert((target.0.clone(), turn_str), MAX_AUTO_RECONNECT_ATTEMPTS);
         self.reattach_observer(target, turn_uuid, prompt, context, false, cx);
         self.turn_changed(target, true, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_threads(root: PathBuf, threads: Vec<AgentThread>) -> Self {
-        let mut project = Self {
-            root,
-            threads,
-            ..Self::default()
-        };
-        project.index_threads();
-        project
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_store(root: PathBuf, store: ThreadStore) -> Self {
-        let mut project = Self::with_threads(root, store.list().expect("test thread history"));
-        project.store = Some(store);
-        project
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_store(&mut self, store: ThreadStore) {
-        self.store = Some(store);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_runtime(&mut self, runtime: Arc<AgentRuntime>) {
-        self.runtime = Some(runtime);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_remote(&mut self, remote: SshConnection) {
-        self.remote = Some(remote);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_test_rename(&mut self, id: &str, title: &str, cx: &mut Context<Self>) {
-        if let Some(&ix) = self.thread_indices.get(id) {
-            self.threads[ix].title = title.to_owned();
-            self.threads[ix].title_custom = true;
-            self.catalog_mutation_generation += 1;
-            self.catalog_revision += 1;
-            cx.emit(ProjectEvent::Catalog);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_test_delete(&mut self, id: &str, cx: &mut Context<Self>) {
-        let target = ThreadId(id.to_owned());
-        if let Some(&ix) = self.thread_indices.get(id) {
-            self.threads.remove(ix);
-            self.index_threads();
-        }
-        self.live.remove(&target);
-        self.clear_pending_reads_for_thread(&target.0);
-        self.unsaved_replies.retain(|(tid, _), _| tid != id);
-        self.clear_save_warning_if_saved();
-        self.catalog_mutation_generation += 1;
-        let deletion_generation = self.catalog_mutation_generation;
-        self.record_deleted_thread(id.to_owned(), deletion_generation);
-        self.catalog_revision += 1;
-        cx.emit(ProjectEvent::Catalog);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn watch_rejoined_test_turn(
-        &mut self,
-        target: &ThreadId,
-        turn: uuid::Uuid,
-        prompt: String,
-        context: TurnContext,
-        running: RunningTurn,
-        cx: &mut Context<Self>,
-    ) {
-        let live = LiveTurn::new(turn.to_string(), prompt, context);
-        let observer_generation = live.observer_generation;
-        let start_generation = self.catalog_mutation_generation;
-        self.live.insert(target.clone(), live);
-        self.watch_turn(
-            target.clone(),
-            turn,
-            observer_generation,
-            None,
-            start_generation,
-            false,
-            false,
-            true,
-            String::new(),
-            Vec::new(),
-            None,
-            gpui_kit::Task::ready(StartOutcome {
-                persisted: Vec::new(),
-                result: Ok(running),
-            }),
-            cx,
-        );
-    }
-
-    fn index_threads(&mut self) {
-        self.thread_indices.clear();
-        for (index, thread) in self.threads.iter().enumerate() {
-            self.thread_indices.insert(thread.id.clone(), index);
-        }
-    }
-
-    pub fn thread(&self, id: &str) -> Option<&AgentThread> {
-        self.thread_indices.get(id).map(|ix| &self.threads[*ix])
     }
 
     pub fn turn_changed(
@@ -1561,7 +1025,7 @@ impl Project {
             turn.revision += 1;
         }
         if summary_changed {
-            self.catalog_revision += 1;
+            self.catalog.bump_revision();
         }
         cx.emit(ProjectEvent::Turn {
             target: target.clone(),
@@ -1572,8 +1036,7 @@ impl Project {
     pub fn busy(&self, target: &ThreadId) -> bool {
         self.live
             .get(target)
-            .is_some_and(|t| t.status == TurnStatus::Running)
-            || self.has_pending_read_for_thread(&target.0)
+            .is_some_and(|t| t.is_running() || t.reload_in_flight())
             || self.pending_changes.contains(target)
     }
 
@@ -1604,7 +1067,7 @@ impl Project {
             return;
         }
         self.creating = true;
-        let (op_id, start_generation) = self.begin_tracked_operation();
+        let (op_id, start_generation) = self.catalog.begin_tracked_operation();
         let job = cx.background_spawn(async move { create(store) });
         cx.spawn(async move |weak, cx| {
             let result = job.await;
@@ -1613,21 +1076,21 @@ impl Project {
                 match result {
                     Ok(row) => {
                         let id = row.id.clone();
-                        let deleted = p.was_deleted_since(&id, start_generation);
-                        p.finish_tracked_operation(op_id);
+                        let deleted = p.catalog.was_deleted_since(&id, start_generation);
+                        p.catalog.finish_tracked_operation(op_id);
                         if deleted {
-                            p.catalog_revision += 1;
+                            p.catalog.bump_revision();
                             cx.emit(ProjectEvent::Catalog);
                             return;
                         }
-                        p.deleted_thread_ids.remove(&id);
-                        p.upsert_created_thread(row);
-                        p.catalog_mutation_generation += 1;
-                        p.catalog_revision += 1;
+                        p.catalog.clear_deleted_tombstone(&id);
+                        p.catalog.upsert_if_newer(row);
+                        p.catalog.bump_mutation_generation();
+                        p.catalog.bump_revision();
                         cx.emit(ProjectEvent::Created { id, window });
                     }
                     Err(e) => {
-                        p.finish_tracked_operation(op_id);
+                        p.catalog.finish_tracked_operation(op_id);
                         p.set_error(user_error(&e, "Could not create the thread."));
                         cx.emit(ProjectEvent::Catalog);
                     }
@@ -1656,10 +1119,11 @@ impl Project {
         self.pending_changes.insert(target.clone());
         let id = target.0.clone();
         let deleting = matches!(change, ThreadChange::Delete);
-        let rename_op = (!deleting).then(|| self.begin_tracked_operation());
+        let rename_op = (!deleting).then(|| self.catalog.begin_tracked_operation());
         let runtime = self.runtime.clone();
         let recovered_for_thread: Vec<_> = if !deleting {
-            self.unsaved_hosted_reply_records()
+            self.unsaved
+                .terminal_records()
                 .into_iter()
                 .filter(|record| record.thread_id == id)
                 .collect()
@@ -1669,13 +1133,7 @@ impl Project {
         let job = cx.background_spawn(async move {
             match change {
                 ThreadChange::Rename(title) => {
-                    for record in recovered_for_thread {
-                        if let Err(error) = store.persist_recovered_reply(record) {
-                            eprintln!(
-                                "Turbobook could not persist the hosted agent reply before rename: {error:#}"
-                            );
-                        }
-                    }
+                    let _ = persist_recovered_batch(&store, recovered_for_thread, " before rename");
                     store.rename(&id, &title)
                 }
                 ThreadChange::Delete => match runtime {
@@ -1690,22 +1148,15 @@ impl Project {
                 p.pending_changes.remove(&target);
                 match result {
                     Ok(row) if deleting => {
-                        if let Some(index) = p.thread_indices.get(&target.0) {
-                            p.threads.remove(*index);
-                        }
+                        p.catalog.remove_thread(&target.0);
                         p.attachments.remove(&target.0);
                         p.live.remove(&target);
-                        p.clear_pending_reads_for_thread(&target.0);
-                        p.unsaved_replies
-                            .retain(|(thread_id, _), _| thread_id != &target.0);
-                        p.reconnect_attempts
-                            .retain(|(thread_id, _), _| thread_id != &target.0);
+                        p.unsaved.remove_thread(&target.0);
                         p.clear_save_warning_if_saved();
-                        p.index_threads();
-                        p.catalog_mutation_generation += 1;
-                        let deletion_generation = p.catalog_mutation_generation;
-                        p.record_deleted_thread(target.0.clone(), deletion_generation);
-                        p.catalog_revision += 1;
+                        let deletion_generation = p.catalog.bump_mutation_generation();
+                        p.catalog
+                            .record_deleted(target.0.clone(), deletion_generation);
+                        p.catalog.bump_revision();
                         cx.emit(ProjectEvent::Deleted {
                             target,
                             origin: row.origin().cloned(),
@@ -1713,15 +1164,15 @@ impl Project {
                     }
                     Ok(row) => {
                         if let Some((op_id, start_generation)) = rename_op {
-                            let deleted = p.was_deleted_since(&target.0, start_generation)
-                                || p.was_deleted_since(&row.id, start_generation);
-                            p.finish_tracked_operation(op_id);
+                            let deleted = p.catalog.was_deleted_since(&target.0, start_generation)
+                                || p.catalog.was_deleted_since(&row.id, start_generation);
+                            p.catalog.finish_tracked_operation(op_id);
                             if deleted {
-                                p.catalog_revision += 1;
+                                p.catalog.bump_revision();
                                 cx.emit(ProjectEvent::Catalog);
                                 return;
                             }
-                            p.catalog_mutation_generation += 1;
+                            p.catalog.bump_mutation_generation();
                             p.reconcile_persisted_threads(
                                 vec![row],
                                 true,
@@ -1730,13 +1181,13 @@ impl Project {
                                 cx,
                             );
                         } else {
-                            p.catalog_mutation_generation += 1;
+                            p.catalog.bump_mutation_generation();
                             p.reconcile_persisted_threads(vec![row], true, false, None, cx);
                         }
                     }
                     Err(error) => {
                         if let Some((op_id, _)) = rename_op {
-                            p.finish_tracked_operation(op_id);
+                            p.catalog.finish_tracked_operation(op_id);
                         }
                         p.set_error(user_error(
                             &error,
@@ -1753,26 +1204,6 @@ impl Project {
         })
         .detach();
         cx.emit(ProjectEvent::Catalog);
-    }
-
-    fn replace_thread(&mut self, row: AgentThread) {
-        if let Some(index) = self.thread_indices.get(&row.id) {
-            self.threads.remove(*index);
-        }
-        let index = self.threads.partition_point(|other| {
-            other.updated > row.updated || (other.updated == row.updated && other.id < row.id)
-        });
-        self.threads.insert(index, row);
-        self.index_threads();
-    }
-
-    fn upsert_created_thread(&mut self, row: AgentThread) {
-        if let Some(&index) = self.thread_indices.get(&row.id)
-            && !is_newer_thread_record(&row, &self.threads[index])
-        {
-            return;
-        }
-        self.replace_thread(row);
     }
 
     pub fn start(
@@ -1806,9 +1237,12 @@ impl Project {
             Vec::new()
         };
         let submission = turn_id.to_string();
-        self.retain_unsaved(&target);
+        if let Some(live) = self.live.get(&target) {
+            self.unsaved.sync_from_live_if_tracked(&target.0, live);
+        }
         let (recovered_for_thread, has_non_terminal_unsaved) = if thread.is_some() {
-            self.unsaved_reply_records_for(&id)
+            self.unsaved
+                .records_for_thread(&id, self.catalog.thread(&id))
         } else {
             (Vec::new(), false)
         };
@@ -1817,12 +1251,11 @@ impl Project {
                 "Could not confirm the previous reply in thread history yet. Retry saving before sending another message."
             );
         }
-        let previous_unsaved_live =
-            if thread.is_some() && self.live.get(&target).is_some_and(|live| live.unsaved) {
-                self.live.remove(&target)
-            } else {
-                None
-            };
+        let previous_unsaved_live = if thread.is_some() && self.is_live_unsaved(&target) {
+            self.live.remove(&target).map(Box::new)
+        } else {
+            None
+        };
         let store_for_recovery = if !recovered_for_thread.is_empty() {
             Some(
                 self.store
@@ -1834,8 +1267,7 @@ impl Project {
         };
         let live = LiveTurn::new(submission.clone(), prompt.clone(), context.clone());
         let observer_generation = live.observer_generation;
-        let (op_id, start_generation) = self.begin_tracked_operation();
-        self.clear_pending_reads_for_thread(&target.0);
+        let (op_id, start_generation) = self.catalog.begin_tracked_operation();
         self.live.insert(target.clone(), live);
         let job = cx.background_spawn(async move {
             let mut persisted = Vec::new();
@@ -1857,40 +1289,37 @@ impl Project {
                 .map_err(StartError::StartTurn);
             StartOutcome { persisted, result }
         });
+        let origin = if inline {
+            WatchOrigin::Inline {
+                op_id,
+                start_generation,
+            }
+        } else if fresh {
+            WatchOrigin::FreshRetry {
+                op_id,
+                start_generation,
+            }
+        } else {
+            WatchOrigin::Reply {
+                op_id,
+                start_generation,
+                submitted_prompt,
+                submitted_attachments,
+                previous_unsaved_live,
+            }
+        };
         self.clear_error();
         self.turn_changed(&target, true, cx);
-        self.watch_turn(
-            target,
-            turn_id,
-            observer_generation,
-            Some(op_id),
-            start_generation,
-            inline,
-            fresh,
-            false,
-            submitted_prompt,
-            submitted_attachments,
-            previous_unsaved_live,
-            job,
-            cx,
-        );
+        self.watch_turn(target, turn_id, observer_generation, origin, job, cx);
         Ok(submission)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn watch_turn(
         &self,
         target: ThreadId,
         turn_id: uuid::Uuid,
         observer_generation: u64,
-        op_id: Option<u64>,
-        start_generation: u64,
-        inline: bool,
-        fresh: bool,
-        rejoin: bool,
-        submitted_prompt: String,
-        submitted_attachments: Vec<(String, Option<String>)>,
-        previous_unsaved_live: Option<LiveTurn>,
+        mut origin: WatchOrigin,
         job: gpui_kit::Task<StartOutcome>,
         cx: &mut Context<Self>,
     ) {
@@ -1898,135 +1327,168 @@ impl Project {
         let submission = turn_id.to_string();
         cx.spawn(async move |weak, cx| {
             let _owner = owner;
-            let mut op_id = op_id;
             let outcome = job.await;
             let persisted = outcome.persisted;
             let mut running = match outcome.result {
                 Ok(handle) => {
                     if !persisted.is_empty() {
+                        let start_gen = origin.start_generation();
                         let _ = weak.update(cx, |p, cx| {
-                            p.catalog_mutation_generation += 1;
-                            p.reconcile_persisted_threads(
-                                persisted,
-                                true,
-                                true,
-                                Some(start_generation),
-                                cx,
-                            );
+                            p.catalog.bump_mutation_generation();
+                            p.reconcile_persisted_threads(persisted, true, true, start_gen, cx);
                         });
                     }
                     handle
                 }
                 Err(error) => {
                     let _ = weak.update(cx, |p, cx| {
+                        let start_gen = origin.start_generation();
                         if !persisted.is_empty() {
-                            p.catalog_mutation_generation += 1;
-                            p.reconcile_persisted_threads(
-                                persisted,
-                                true,
-                                true,
-                                Some(start_generation),
-                                cx,
-                            );
+                            p.catalog.bump_mutation_generation();
+                            p.reconcile_persisted_threads(persisted, true, true, start_gen, cx);
                         }
-                        if let Some(op_id) = op_id.take() {
-                            p.finish_tracked_operation(op_id);
+                        if let Some(op_id) = origin.take_op_id() {
+                            p.catalog.finish_tracked_operation(op_id);
                         }
                         let matches_current = p.live.get(&target).is_some_and(|t| {
-                            t.id.as_deref() == Some(submission.as_str())
-                                && t.observer_generation == observer_generation
+                            t.id == submission && t.observer_generation == observer_generation
                         });
-                        let restore_unsaved_live = |p: &mut Self, previous: Option<LiveTurn>| {
-                            if let Some(prev) = previous
-                                && prev.id.as_deref().is_some_and(|prev_id| {
-                                    p.unsaved_replies
-                                        .contains_key(&(target.0.clone(), prev_id.to_owned()))
-                                })
-                            {
-                                p.live.insert(target.clone(), prev);
-                            } else {
-                                p.live.remove(&target);
-                            }
-                        };
+                        let restore_unsaved_live =
+                            |p: &mut Self, previous: Option<Box<LiveTurn>>| {
+                                if let Some(prev) = previous
+                                    && p.unsaved.contains(&target.0, &prev.id)
+                                {
+                                    p.live.insert(target.clone(), *prev);
+                                } else {
+                                    p.live.remove(&target);
+                                }
+                            };
                         match error {
                             StartError::PersistPreviousReply(e) => {
                                 let message = user_error(&e, PERSIST_BEFORE_FOLLOWUP_ERROR);
-                                if matches_current {
-                                    restore_unsaved_live(p, previous_unsaved_live);
-                                }
                                 p.set_error(message.clone());
-                                if !fresh {
-                                    cx.emit(ProjectEvent::ReplySubmitted {
-                                        target: target.clone(),
-                                        submission: submission.clone(),
-                                        prompt: submitted_prompt,
-                                        error: Some(message),
-                                    });
+                                match origin {
+                                    WatchOrigin::Reply {
+                                        submitted_prompt,
+                                        previous_unsaved_live,
+                                        ..
+                                    } => {
+                                        if matches_current {
+                                            restore_unsaved_live(p, previous_unsaved_live);
+                                        }
+                                        cx.emit(ProjectEvent::ReplySubmitted {
+                                            target: target.clone(),
+                                            submission: submission.clone(),
+                                            prompt: submitted_prompt,
+                                            error: Some(message),
+                                        });
+                                    }
+                                    WatchOrigin::FreshRetry { .. } => {
+                                        if matches_current {
+                                            p.live.remove(&target);
+                                        }
+                                    }
+                                    WatchOrigin::Inline { .. } | WatchOrigin::Rejoin => {
+                                        if matches_current {
+                                            p.live.remove(&target);
+                                        }
+                                    }
                                 }
                                 p.turn_changed(&target, true, cx);
                             }
                             StartError::StartTurn(e) => {
                                 let message =
                                     user_error(&e, "Could not send the message. Try again.");
-                                if rejoin {
-                                    let exhausted = p
-                                        .reconnect_attempts
-                                        .get(&(target.0.clone(), submission.clone()))
-                                        .copied()
-                                        .unwrap_or(0)
-                                        >= MAX_AUTO_RECONNECT_ATTEMPTS;
-                                    let can_retry =
-                                        !exhausted && p.store.is_some() && p.runtime.is_some();
-                                    if matches_current
-                                        && let Some(t) = p.live.get_mut(&target)
-                                        && t.status == TurnStatus::Running
-                                    {
-                                        // Keep active remote turn Running and controllable on rejoin error;
-                                        // reset queued cancel_requested if we never delivered a Stop command.
-                                        // Schedule bounded automatic retries while budget remains, and require
-                                        // manual Reconnect as soon as retries are exhausted or unavailable.
-                                        t.connection_state = ConnectionState::Disconnected(message);
-                                        t.cancel_requested = false;
-                                        if !can_retry {
-                                            t.manual_reconnect = true;
+                                match origin {
+                                    WatchOrigin::Rejoin => {
+                                        if matches_current
+                                            && let Some(t) = p.live.get_mut(&target)
+                                            && let HostedTurnState::Running {
+                                                connection,
+                                                cancel_requested,
+                                                ..
+                                            } = &mut t.state
+                                        {
+                                            let attempts = match connection {
+                                                ObserverConnection::Reconnecting { attempts } => {
+                                                    *attempts
+                                                }
+                                                ObserverConnection::Connected {
+                                                    reconnect_attempts,
+                                                } => *reconnect_attempts,
+                                                ObserverConnection::Disconnected {
+                                                    recovery:
+                                                        ReconnectPolicy::AutoRetry { attempts, .. },
+                                                    ..
+                                                } => *attempts,
+                                                ObserverConnection::Disconnected {
+                                                    recovery: ReconnectPolicy::ManualRequired,
+                                                    ..
+                                                } => MAX_AUTO_RECONNECT_ATTEMPTS,
+                                            };
+                                            let can_retry = attempts < MAX_AUTO_RECONNECT_ATTEMPTS
+                                                && p.store.is_some()
+                                                && p.runtime.is_some();
+                                            *cancel_requested = false;
+                                            *connection = ObserverConnection::Disconnected {
+                                                reason: message,
+                                                recovery: if can_retry {
+                                                    ReconnectPolicy::AutoRetry {
+                                                        attempts,
+                                                        reload_in_flight: false,
+                                                    }
+                                                } else {
+                                                    ReconnectPolicy::ManualRequired
+                                                },
+                                                reload_error: None,
+                                            };
+                                            p.turn_changed(&target, true, cx);
+                                            if can_retry {
+                                                p.schedule_reconnect_retry(
+                                                    target.clone(),
+                                                    submission.clone(),
+                                                    observer_generation,
+                                                    cx,
+                                                );
+                                            }
                                         }
+                                    }
+                                    WatchOrigin::Inline { .. } => {
+                                        if matches_current {
+                                            p.live.remove(&target);
+                                        }
+                                        cx.emit(ProjectEvent::InlineSubmitted {
+                                            id: submission.clone(),
+                                            error: Some(message),
+                                        });
                                         p.turn_changed(&target, true, cx);
-                                        if can_retry {
-                                            p.schedule_reconnect_retry(
-                                                target.clone(),
-                                                submission.clone(),
+                                    }
+                                    WatchOrigin::Reply {
+                                        submitted_prompt,
+                                        previous_unsaved_live,
+                                        ..
+                                    } => {
+                                        if matches_current {
+                                            restore_unsaved_live(p, previous_unsaved_live);
+                                        }
+                                        cx.emit(ProjectEvent::ReplySubmitted {
+                                            target: target.clone(),
+                                            submission: submission.clone(),
+                                            prompt: submitted_prompt,
+                                            error: Some(message),
+                                        });
+                                        p.turn_changed(&target, true, cx);
+                                    }
+                                    WatchOrigin::FreshRetry { .. } => {
+                                        if matches_current {
+                                            p.finish(
+                                                &target,
                                                 observer_generation,
+                                                TurnStatus::Failed(message),
                                                 cx,
                                             );
                                         }
                                     }
-                                } else if inline {
-                                    if matches_current {
-                                        p.live.remove(&target);
-                                    }
-                                    cx.emit(ProjectEvent::InlineSubmitted {
-                                        id: submission.clone(),
-                                        error: Some(message),
-                                    });
-                                    p.turn_changed(&target, true, cx);
-                                } else if !fresh {
-                                    if matches_current {
-                                        restore_unsaved_live(p, previous_unsaved_live);
-                                    }
-                                    cx.emit(ProjectEvent::ReplySubmitted {
-                                        target: target.clone(),
-                                        submission: submission.clone(),
-                                        prompt: submitted_prompt,
-                                        error: Some(message),
-                                    });
-                                    p.turn_changed(&target, true, cx);
-                                } else if matches_current {
-                                    p.finish(
-                                        &target,
-                                        observer_generation,
-                                        TurnStatus::Failed(message),
-                                        cx,
-                                    );
                                 }
                             }
                         }
@@ -2037,50 +1499,57 @@ impl Project {
             let events = running.events.clone();
             let mut discarded_deleted = false;
             let _ = weak.update(cx, |p, cx| {
+                let start_generation = origin.start_generation();
+                let is_rejoin = matches!(origin, WatchOrigin::Rejoin);
                 if let Some(row) = running.created_thread.take() {
                     let id = row.id.clone();
-                    let deleted = p.was_deleted_since(&id, start_generation);
-                    if let Some(op_id) = op_id.take() {
-                        p.finish_tracked_operation(op_id);
+                    let deleted = start_generation
+                        .is_some_and(|start| p.catalog.was_deleted_since(&id, start));
+                    if let Some(op_id) = origin.take_op_id() {
+                        p.catalog.finish_tracked_operation(op_id);
                     }
                     if deleted {
                         if p.live.get(&target).is_some_and(|t| {
-                            t.id.as_deref() == Some(submission.as_str())
-                                && t.observer_generation == observer_generation
+                            t.id == submission && t.observer_generation == observer_generation
                         }) {
                             p.live.remove(&target);
                         }
                         discarded_deleted = true;
-                        p.catalog_revision += 1;
+                        p.catalog.bump_revision();
                         cx.emit(ProjectEvent::Catalog);
                         return;
                     }
-                    p.deleted_thread_ids.remove(&id);
-                    p.upsert_created_thread(row);
-                    p.catalog_mutation_generation += 1;
+                    p.catalog.clear_deleted_tombstone(&id);
+                    p.catalog.upsert_if_newer(row);
+                    p.catalog.bump_mutation_generation();
                     cx.emit(ProjectEvent::InlineSubmitted { id, error: None });
                     p.turn_changed(&target, true, cx);
                 } else {
-                    let deleted = !rejoin && p.was_deleted_since(&target.0, start_generation);
-                    if let Some(op_id) = op_id.take() {
-                        p.finish_tracked_operation(op_id);
+                    let deleted = start_generation
+                        .is_some_and(|start| p.catalog.was_deleted_since(&target.0, start));
+                    if let Some(op_id) = origin.take_op_id() {
+                        p.catalog.finish_tracked_operation(op_id);
                     }
                     if deleted {
                         if p.live.get(&target).is_some_and(|t| {
-                            t.id.as_deref() == Some(submission.as_str())
-                                && t.observer_generation == observer_generation
+                            t.id == submission && t.observer_generation == observer_generation
                         }) {
                             p.live.remove(&target);
                         }
                         discarded_deleted = true;
-                        p.catalog_revision += 1;
+                        p.catalog.bump_revision();
                         cx.emit(ProjectEvent::Catalog);
                         return;
                     }
-                    if !rejoin {
-                        p.catalog_mutation_generation += 1;
+                    if !is_rejoin {
+                        p.catalog.bump_mutation_generation();
                     }
-                    if !inline && !fresh && !rejoin {
+                    if let WatchOrigin::Reply {
+                        submitted_prompt,
+                        submitted_attachments,
+                        ..
+                    } = origin
+                    {
                         if !submitted_attachments.is_empty() {
                             let mut changed = false;
                             let mut empty = false;
@@ -2111,17 +1580,35 @@ impl Project {
                 }
                 let mut pending_cancel = None;
                 let mut notify_rejoin = false;
-                if let Some(t) = p.live.get_mut(&target).filter(|t| {
-                    t.id.as_deref() == Some(submission.as_str())
-                        && t.observer_generation == observer_generation
-                }) {
-                    t.connection_state = ConnectionState::Connected;
-                    t.manual_reconnect = false;
-                    if t.cancel_requested {
+                if let Some(t) = p
+                    .live
+                    .get_mut(&target)
+                    .filter(|t| t.id == submission && t.observer_generation == observer_generation)
+                    && let HostedTurnState::Running {
+                        connection,
+                        cancel_requested,
+                        handle,
+                        ..
+                    } = &mut t.state
+                {
+                    let reconnect_attempts = match connection {
+                        ObserverConnection::Connected { reconnect_attempts } => *reconnect_attempts,
+                        ObserverConnection::Reconnecting { attempts } => *attempts,
+                        ObserverConnection::Disconnected {
+                            recovery: ReconnectPolicy::AutoRetry { attempts, .. },
+                            ..
+                        } => *attempts,
+                        ObserverConnection::Disconnected {
+                            recovery: ReconnectPolicy::ManualRequired,
+                            ..
+                        } => MAX_AUTO_RECONNECT_ATTEMPTS,
+                    };
+                    *connection = ObserverConnection::Connected { reconnect_attempts };
+                    if *cancel_requested {
                         pending_cancel = Some(running.cancel_with_outcome());
                     }
-                    t.handle = Some(running);
-                    notify_rejoin = rejoin;
+                    *handle = Some(Box::new(running));
+                    notify_rejoin = is_rejoin;
                 }
                 match pending_cancel {
                     Some(Ok(rx)) => {
@@ -2133,8 +1620,12 @@ impl Project {
                         p.watch_cancel_outcome(target.clone(), submission.clone(), task, cx);
                     }
                     Some(Err(e)) => {
-                        if let Some(t) = p.live.get_mut(&target) {
-                            t.cancel_requested = false;
+                        if let Some(t) = p.live.get_mut(&target)
+                            && let HostedTurnState::Running {
+                                cancel_requested, ..
+                            } = &mut t.state
+                        {
+                            *cancel_requested = false;
                         }
                         p.set_error(user_error(&e, "Could not cancel the request."));
                         p.turn_changed(&target, false, cx);
@@ -2155,33 +1646,38 @@ impl Project {
                     .collect::<Vec<_>>();
                 if weak
                     .update(cx, |p, cx| {
+                        let is_tracked_unsaved = p.unsaved.contains(&target.0, &submission);
                         let Some(t) = p.live.get_mut(&target).filter(|t| {
-                            t.id.as_deref() == Some(submission.as_str())
-                                && t.observer_generation == observer_generation
+                            t.id == submission && t.observer_generation == observer_generation
                         }) else {
                             return true;
                         };
-                        let pending = t.permissions.len();
+                        let pending = t.permissions().len();
                         let previous_len = t.text.len();
                         let mut text_only = true;
+                        let mut became_unsaved = is_tracked_unsaved;
                         let mut sync_unsaved = false;
                         for event in batch {
                             text_only &= matches!(event, TurnEvent::Text(_));
                             match event {
                                 TurnEvent::Text(text) => {
                                     t.text.push_str(&text);
-                                    if t.unsaved {
+                                    if became_unsaved {
                                         sync_unsaved = true;
                                     }
                                 }
                                 TurnEvent::Provider { phase, started } => {
-                                    t.provider_started = Some(started);
-                                    t.provider_phase = Some(phase);
+                                    t.provider = Some(ProviderProgress {
+                                        started,
+                                        phase: Some(phase),
+                                    });
                                 }
                                 TurnEvent::Activity(text) => {
-                                    t.provider_phase = None;
+                                    if let Some(progress) = &mut t.provider {
+                                        progress.phase = None;
+                                    }
                                     t.activity.push(text);
-                                    if t.unsaved {
+                                    if became_unsaved {
                                         sync_unsaved = true;
                                     }
                                 }
@@ -2189,39 +1685,49 @@ impl Project {
                                     request_id,
                                     title,
                                     options,
-                                } => t.permissions.push(Permission {
-                                    id: request_id,
-                                    title,
-                                    choices: options,
-                                }),
+                                } => {
+                                    if let HostedTurnState::Running { permissions, .. } =
+                                        &mut t.state
+                                    {
+                                        permissions.push(Permission {
+                                            id: request_id,
+                                            title,
+                                            choices: options,
+                                        });
+                                    }
+                                }
                                 TurnEvent::PermissionClosed(request) => {
-                                    t.permissions.retain(|permission| permission.id != request);
+                                    if let HostedTurnState::Running { permissions, .. } =
+                                        &mut t.state
+                                    {
+                                        permissions.retain(|permission| permission.id != request);
+                                    }
                                 }
                                 TurnEvent::ControlFailed(error) => {
-                                    t.cancel_requested = false;
+                                    if let HostedTurnState::Running {
+                                        cancel_requested, ..
+                                    } = &mut t.state
+                                    {
+                                        *cancel_requested = false;
+                                    }
                                     p.error = Some(error);
-                                    p.reload_error = None;
                                 }
                                 TurnEvent::Link(link) => {
                                     t.links.push(link);
-                                    if t.unsaved {
+                                    if became_unsaved {
                                         sync_unsaved = true;
                                     }
                                 }
                                 TurnEvent::HistoryWarning(warning) => {
-                                    if matches!(
-                                        warning,
-                                        crate::agent_runtime::HistoryWarning::SaveReply
-                                    ) {
-                                        t.unsaved = true;
+                                    if matches!(warning, HistoryWarning::SaveReply) {
+                                        became_unsaved = true;
                                         sync_unsaved = true;
                                     }
                                     p.error = Some(warning.message().into());
-                                    p.reload_error = None;
                                 }
                                 TurnEvent::Disconnected(reason) => {
                                     if sync_unsaved {
-                                        p.retain_unsaved(&target);
+                                        p.unsaved.record_from_live(&target.0, t);
                                     }
                                     p.observer_disconnected(
                                         &target,
@@ -2233,15 +1739,15 @@ impl Project {
                                     return true;
                                 }
                                 TurnEvent::Finished(status) => {
+                                    if sync_unsaved {
+                                        p.unsaved.record_from_live(&target.0, t);
+                                    }
                                     p.finish(&target, observer_generation, status, cx);
                                     return true;
                                 }
                                 TurnEvent::FinishedUnsaved { status, warning } => {
-                                    if matches!(
-                                        warning,
-                                        crate::agent_runtime::HistoryWarning::SaveReply
-                                    ) {
-                                        t.unsaved = true;
+                                    if matches!(warning, HistoryWarning::SaveReply) {
+                                        p.unsaved.record_from_live(&target.0, t);
                                     }
                                     p.set_error(warning.message().into());
                                     p.finish(&target, observer_generation, status, cx);
@@ -2250,9 +1756,9 @@ impl Project {
                             }
                         }
                         let new_len = t.text.len();
-                        let new_pending = t.permissions.len();
+                        let new_pending = t.permissions().len();
                         if sync_unsaved {
-                            p.retain_unsaved(&target);
+                            p.unsaved.record_from_live(&target.0, t);
                         }
                         if text_only {
                             if new_len != previous_len {
@@ -2291,17 +1797,28 @@ impl Project {
         cx: &mut Context<Self>,
     ) {
         let Some(t) = self.live.get_mut(target).filter(|t| {
-            t.id.as_deref() == Some(turn_id)
-                && t.observer_generation == observer_generation
-                && t.status == TurnStatus::Running
+            t.id == turn_id && t.observer_generation == observer_generation && t.is_running()
         }) else {
             return;
         };
-        // Record disconnection separately from TurnStatus so an active remote turn
-        // is NEVER falsely turned into Failed and Stop controls remain usable.
-        t.connection_state = ConnectionState::Disconnected(reason);
-        t.permissions.clear();
-        self.retain_unsaved(target);
+        let attempts = t.reconnect_attempts();
+        if let HostedTurnState::Running {
+            connection,
+            permissions,
+            ..
+        } = &mut t.state
+        {
+            *connection = ObserverConnection::Disconnected {
+                reason,
+                recovery: ReconnectPolicy::AutoRetry {
+                    attempts,
+                    reload_in_flight: false,
+                },
+                reload_error: None,
+            };
+            permissions.clear();
+        }
+        self.unsaved.sync_from_live_if_tracked(&target.0, t);
         self.reload_thread(
             target.0.clone(),
             turn_id.to_owned(),
@@ -2325,20 +1842,14 @@ impl Project {
         else {
             return;
         };
-        t.status = status;
-        t.connection_state = ConnectionState::Connected;
-        t.manual_reconnect = false;
-        t.handle = None;
-        t.permissions.clear();
+        t.state = HostedTurnState::Finished {
+            status,
+            reload_in_flight: false,
+            reload_error: None,
+        };
         let turn_id = t.id.clone();
-        if let Some(id) = &turn_id {
-            self.reconnect_attempts
-                .remove(&(target.0.clone(), id.clone()));
-        }
-        self.retain_unsaved(target);
-        if let Some(id) = turn_id {
-            self.reload_thread(target.0.clone(), id, observer_generation, cx);
-        }
+        self.unsaved.sync_from_live_if_tracked(&target.0, t);
+        self.reload_thread(target.0.clone(), turn_id, observer_generation, cx);
         self.turn_changed(target, true, cx);
     }
 
@@ -2353,23 +1864,37 @@ impl Project {
         cx.spawn(async move |weak, cx| {
             timer.await;
             let _ = weak.update(cx, |p, cx| {
-                if p.has_pending_read(&target.0, &turn_id, observer_generation) {
+                if p.unsaved.contains(&target.0, &turn_id) {
                     return;
                 }
                 let still_waiting = p.live.get(&target).is_some_and(|live| {
-                    live.id.as_deref() == Some(turn_id.as_str())
+                    live.id == turn_id
                         && live.observer_generation == observer_generation
-                        && live.status == TurnStatus::Running
-                        && live.is_disconnected()
-                        && !live.unsaved
-                        && !live.manual_reconnect
+                        && matches!(
+                            live.state,
+                            HostedTurnState::Running {
+                                connection: ObserverConnection::Disconnected {
+                                    recovery: ReconnectPolicy::AutoRetry {
+                                        reload_in_flight: false,
+                                        ..
+                                    },
+                                    ..
+                                },
+                                ..
+                            }
+                        )
                 });
                 if !still_waiting {
                     return;
                 }
                 if p.store.is_none() {
-                    if let Some(live) = p.live.get_mut(&target) {
-                        live.manual_reconnect = true;
+                    if let Some(live) = p.live.get_mut(&target)
+                        && let HostedTurnState::Running {
+                            connection: ObserverConnection::Disconnected { recovery, .. },
+                            ..
+                        } = &mut live.state
+                    {
+                        *recovery = ReconnectPolicy::ManualRequired;
                     }
                     p.turn_changed(&target, true, cx);
                     return;
@@ -2401,7 +1926,7 @@ impl Project {
         }
         if let Ok((row, _)) = result
             && let Some(existing) = self.thread(thread_id)
-            && has_additional_or_newer_turns(row, existing)
+            && ThreadFreshness::has_additional_or_newer_turns(row, existing)
         {
             self.refresh_catalog_readonly(cx);
         }
@@ -2417,10 +1942,16 @@ impl Project {
         let Some(store) = self.store.clone() else {
             return;
         };
-        let (op_id, start_generation) = self.begin_tracked_operation();
-        self.clear_pending_reads_for_thread(&thread_id);
-        self.pending_reads
-            .insert((thread_id.clone(), turn_id.clone(), observer_generation));
+        let target = ThreadId(thread_id.clone());
+        let Some(live) = self
+            .live
+            .get_mut(&target)
+            .filter(|live| live.id == turn_id && live.observer_generation == observer_generation)
+        else {
+            return;
+        };
+        live.set_reload_in_flight(true);
+        let (op_id, start_generation) = self.catalog.begin_tracked_operation();
         let read_id = thread_id.clone();
         let check_turn_id = turn_id.clone();
         // Reading without crash recovery keeps a failed final save from turning
@@ -2446,13 +1977,18 @@ impl Project {
         cx.spawn(async move |weak, cx| {
             let result = job.await;
             let _ = weak.update(cx, |p, cx| {
-                let deleted = p.was_deleted_since(&thread_id, start_generation)
+                let deleted = p.catalog.was_deleted_since(&thread_id, start_generation)
                     || result
                         .as_ref()
-                        .is_ok_and(|(row, _)| p.was_deleted_since(&row.id, start_generation));
-                p.finish_tracked_operation(op_id);
-                let pending_key = (thread_id.clone(), turn_id.clone(), observer_generation);
-                if !p.pending_reads.remove(&pending_key) {
+                        .is_ok_and(|(row, _)| p.catalog.was_deleted_since(&row.id, start_generation));
+                p.catalog.finish_tracked_operation(op_id);
+                let target = ThreadId(thread_id.clone());
+                let valid_in_flight = p.live.get(&target).is_some_and(|live| {
+                    live.id == turn_id
+                        && live.observer_generation == observer_generation
+                        && live.reload_in_flight()
+                });
+                if !valid_in_flight {
                     p.maybe_refresh_after_invalidated_reload(
                         &thread_id,
                         observer_generation,
@@ -2462,36 +1998,15 @@ impl Project {
                     );
                     return;
                 }
-                let target = ThreadId(thread_id.clone());
+                if let Some(live) = p.live.get_mut(&target) {
+                    live.set_reload_in_flight(false);
+                }
                 if deleted {
-                    if p.live.get(&target).is_some_and(|live| {
-                        live.id.as_deref() == Some(turn_id.as_str())
-                            && live.observer_generation == observer_generation
-                    }) {
-                        p.retain_unsaved(&target);
-                        p.live.remove(&target);
+                    if let Some(live) = p.live.remove(&target) {
+                        p.unsaved.sync_from_live_if_tracked(&target.0, &live);
                     }
-                    p.reconnect_attempts
-                        .remove(&(thread_id.clone(), turn_id.clone()));
-                    p.clear_reload_error_if_owned(&thread_id, observer_generation);
                     p.clear_save_warning_if_saved();
                     p.turn_changed(&target, true, cx);
-                    return;
-                }
-                // Reject stale responses if a replacement observer has already attached
-                // or the live entry was already resolved/removed.
-                if !p
-                    .live
-                    .get(&target)
-                    .is_some_and(|live| live.observer_generation == observer_generation)
-                {
-                    p.maybe_refresh_after_invalidated_reload(
-                        &thread_id,
-                        observer_generation,
-                        deleted,
-                        &result,
-                        cx,
-                    );
                     return;
                 }
                 // Check whether an accepted list already confirmed `(thread_id, turn_id)` terminal
@@ -2514,22 +2029,14 @@ impl Project {
                 if let Some(accepted) = accepted_terminal
                     && !row_confirms_terminal
                 {
-                    if let Some(live) = p.live.get_mut(&target).filter(|live| {
-                        live.id.as_deref() == Some(turn_id.as_str())
-                            && live.observer_generation == observer_generation
-                    }) {
-                        let needs_unsaved_preserve = (live.unsaved
-                            || (!live.is_disconnected() && live.status == TurnStatus::Complete))
-                            && !saved_confirms_unsaved(&accepted, &live.text, &live.status);
+                    if let Some(live) = p.live.remove(&target) {
+                        let needs_unsaved_preserve = (p.unsaved.contains(&target.0, &live.id)
+                            || (!live.is_disconnected() && *live.status() == TurnStatus::Complete))
+                            && !saved_confirms_unsaved(&accepted, &live.text, live.status());
                         if needs_unsaved_preserve {
-                            live.unsaved = true;
-                            p.retain_unsaved(&target);
+                            p.unsaved.record_from_live(&target.0, &live);
                         }
-                        p.live.remove(&target);
                     }
-                    p.reconnect_attempts
-                        .remove(&(thread_id.clone(), turn_id.clone()));
-                    p.clear_reload_error_if_owned(&thread_id, observer_generation);
                     p.clear_save_warning_if_saved();
                     p.rejoin_host_turns(cx);
                     p.turn_changed(&target, true, cx);
@@ -2537,61 +2044,48 @@ impl Project {
                 }
                 match result {
                     Ok((row, host_live)) => {
-                        p.clear_reload_error_if_owned(&thread_id, observer_generation);
-                        p.unsaved_replies.retain(|(tid, uid), unsaved| {
-                            if tid != &thread_id {
-                                return true;
-                            }
-                            !row.turns
-                                .iter()
-                                .rev()
-                                .find(|t| t.id == *uid)
-                                .is_some_and(|saved| {
-                                    saved_confirms_unsaved(saved, &unsaved.text, &unsaved.status)
-                                })
-                        });
+                        let was_unsaved = p.unsaved.contains(&thread_id, &turn_id);
+                        p.unsaved.confirm_from_thread(&row);
+                        let still_unsaved = p.unsaved.contains(&thread_id, &turn_id);
                         let mut remove_live = false;
-                        let mut mark_unsaved = false;
-                        let mut clear_retries = false;
+                        let mut record_unsaved = false;
                         let mut reattach: Option<(uuid::Uuid, String, TurnContext)> = None;
-                        let key = (thread_id.clone(), turn_id.clone());
-                        let attempts = p.reconnect_attempts.get(&key).copied().unwrap_or(0);
                         let has_runtime = p.runtime.is_some();
-                        if let Some(live) = p.live.get_mut(&target).filter(|t| {
-                            t.id.as_ref() == Some(&turn_id)
-                                && t.observer_generation == observer_generation
-                        }) {
+                        if let Some(live) = p.live.get_mut(&target) {
+                            live.set_reload_error(None);
                             let saved = row.turns.iter().rev().find(|t| t.id == turn_id);
-                            if live.unsaved {
-                                if saved.is_some_and(|s| {
-                                    saved_confirms_unsaved(s, &live.text, &live.status)
-                                }) {
+                            if was_unsaved {
+                                if !still_unsaved {
                                     remove_live = true;
-                                    clear_retries = true;
                                 } else {
-                                    mark_unsaved = true;
-                                    p.set_error(
-                                        crate::agent_runtime::HistoryWarning::SaveReply
-                                            .message()
-                                            .into(),
-                                    );
+                                    record_unsaved = true;
+                                    p.set_error(HistoryWarning::SaveReply.message().into());
                                 }
-                            } else if live.is_disconnected() {
+                            } else if let HostedTurnState::Running {
+                                connection:
+                                    ObserverConnection::Disconnected {
+                                        reason,
+                                        recovery,
+                                        ..
+                                    },
+                                ..
+                            } = &mut live.state
+                            {
+                                let attempts = match *recovery {
+                                    ReconnectPolicy::AutoRetry { attempts, .. } => attempts,
+                                    ReconnectPolicy::ManualRequired => MAX_AUTO_RECONNECT_ATTEMPTS,
+                                };
                                 if let Some(saved) =
                                     saved.filter(|s| s.status == TurnStatus::Running)
                                 {
                                     let confirmed_dead = matches!(host_live, Some(Ok(false)));
                                     if confirmed_dead || attempts >= MAX_AUTO_RECONNECT_ATTEMPTS {
-                                        live.manual_reconnect = true;
-                                        if confirmed_dead {
-                                            live.connection_state = ConnectionState::Disconnected(
-                                                "The host agent is no longer running. Reconnect to check its status.".into(),
-                                            );
+                                        *recovery = ReconnectPolicy::ManualRequired;
+                                        *reason = if confirmed_dead {
+                                            "The host agent is no longer running. Reconnect to check its status.".into()
                                         } else {
-                                            live.connection_state = ConnectionState::Disconnected(
-                                                "Lost connection to the agent. Reconnect to check its status.".into(),
-                                            );
-                                        }
+                                            "Lost connection to the agent. Reconnect to check its status.".into()
+                                        };
                                     } else if has_runtime {
                                         if let Ok(turn_uuid) = uuid::Uuid::parse_str(&turn_id) {
                                             reattach = Some((
@@ -2600,56 +2094,39 @@ impl Project {
                                                 saved.context.clone(),
                                             ));
                                         } else {
-                                            live.manual_reconnect = true;
-                                            live.connection_state = ConnectionState::Disconnected(
-                                                "Lost connection to the agent. Reconnect to check its status.".into(),
-                                            );
+                                            *recovery = ReconnectPolicy::ManualRequired;
+                                            *reason = "Lost connection to the agent. Reconnect to check its status.".into();
                                         }
                                     }
                                 } else {
                                     remove_live = true;
-                                    clear_retries = true;
                                 }
-                            } else if let Some(saved) = saved {
-                                if saved.status == live.status {
+                            } else if let HostedTurnState::Finished { status, .. } = &live.state
+                                && let Some(saved) = saved
+                            {
+                                if saved.status == *status {
                                     remove_live = true;
-                                    clear_retries = true;
                                 } else {
-                                    live.unsaved = true;
-                                    mark_unsaved = true;
-                                    p.set_error(
-                                        crate::agent_runtime::HistoryWarning::SaveReply
-                                            .message()
-                                            .into(),
-                                    );
+                                    record_unsaved = true;
+                                    p.set_error(HistoryWarning::SaveReply.message().into());
                                 }
                             }
                         }
-                        if clear_retries {
-                            p.reconnect_attempts.remove(&key);
-                        }
-                        if mark_unsaved {
-                            p.retain_unsaved(&target);
+                        if record_unsaved
+                            && let Some(live) = p.live.get(&target)
+                        {
+                            p.unsaved.record_from_live(&target.0, live);
                         }
                         if remove_live {
                             p.live.remove(&target);
                         }
                         p.clear_save_warning_if_saved();
                         let existing_ahead = p.thread(&thread_id).is_some_and(|existing| {
-                            existing.turns.len() > row.turns.len()
-                                || (existing.turns.len() == row.turns.len()
-                                    && existing
-                                        .turns
-                                        .last()
-                                        .is_some_and(|e| e.status != TurnStatus::Running)
-                                    && row
-                                        .turns
-                                        .last()
-                                        .is_some_and(|r| r.status == TurnStatus::Running))
+                            ThreadFreshness::has_additional_or_newer_turns(existing, &row)
                         });
                         if !existing_ahead {
-                            p.replace_thread(row);
-                            p.catalog_mutation_generation += 1;
+                            p.catalog.replace_thread(row);
+                            p.catalog.bump_mutation_generation();
                         }
                         if let Some((turn_uuid, prompt, context)) = reattach {
                             p.reattach_observer(&target, turn_uuid, prompt, context, true, cx);
@@ -2658,41 +2135,50 @@ impl Project {
                         }
                     }
                     Err(e) => {
-                        let mut mark_unsaved = false;
+                        let error = user_error(&e, "Could not reload thread history.");
+                        let was_unsaved = p.unsaved.contains(&thread_id, &turn_id);
+                        let mut record_unsaved = false;
                         let mut retry_reload = false;
-                        if let Some(live) = p.live.get_mut(&target).filter(|t| {
-                            t.id.as_ref() == Some(&turn_id)
-                                && t.observer_generation == observer_generation
-                                && ((t.unsaved)
-                                    || (!t.is_disconnected() && t.status == TurnStatus::Complete))
-                        }) {
-                            live.unsaved = true;
-                            mark_unsaved = true;
-                        } else if let Some(live) = p.live.get_mut(&target).filter(|t| {
-                            t.id.as_ref() == Some(&turn_id)
-                                && t.observer_generation == observer_generation
-                                && t.status == TurnStatus::Running
-                                && t.is_disconnected()
-                                && !t.unsaved
-                        }) {
-                            let key = (thread_id.clone(), turn_id.clone());
-                            let attempts = p.reconnect_attempts.get(&key).copied().unwrap_or(0);
-                            if attempts < MAX_AUTO_RECONNECT_ATTEMPTS && p.store.is_some() {
-                                p.reconnect_attempts.insert(key, attempts + 1);
-                                retry_reload = true;
-                            } else {
-                                live.manual_reconnect = true;
-                                live.connection_state = ConnectionState::Disconnected(
-                                    "Lost connection to the agent. Reconnect to check its status."
-                                        .into(),
-                                );
+                        let has_store = p.store.is_some();
+                        if let Some(live) = p.live.get_mut(&target) {
+                            live.set_reload_error(Some(error));
+                            if was_unsaved
+                                || matches!(
+                                    live.state,
+                                    HostedTurnState::Finished {
+                                        status: TurnStatus::Complete,
+                                        ..
+                                    }
+                                )
+                            {
+                                record_unsaved = true;
+                            } else if let HostedTurnState::Running {
+                                connection:
+                                    ObserverConnection::Disconnected {
+                                        reason, recovery, ..
+                                    },
+                                ..
+                            } = &mut live.state
+                            {
+                                match recovery {
+                                    ReconnectPolicy::AutoRetry { attempts, .. }
+                                        if *attempts < MAX_AUTO_RECONNECT_ATTEMPTS && has_store =>
+                                    {
+                                        *attempts += 1;
+                                        retry_reload = true;
+                                    }
+                                    _ => {
+                                        *recovery = ReconnectPolicy::ManualRequired;
+                                        *reason = "Lost connection to the agent. Reconnect to check its status.".into();
+                                    }
+                                }
                             }
                         }
-                        if mark_unsaved {
-                            p.retain_unsaved(&target);
+                        if record_unsaved
+                            && let Some(live) = p.live.get(&target)
+                        {
+                            p.unsaved.record_from_live(&target.0, live);
                         }
-                        let error = user_error(&e, "Could not reload thread history.");
-                        p.set_reload_error(thread_id.clone(), observer_generation, error);
                         if retry_reload {
                             p.schedule_reconnect_retry(
                                 target.clone(),
@@ -2720,12 +2206,12 @@ impl Project {
             let result = outcome.await;
             if let Err(error) = result {
                 let _ = weak.update(cx, |p, cx| {
-                    if let Some(t) = p
-                        .live
-                        .get_mut(&target)
-                        .filter(|t| t.id.as_deref() == Some(turn_id.as_str()))
+                    if let Some(t) = p.live.get_mut(&target).filter(|t| t.id == turn_id)
+                        && let HostedTurnState::Running {
+                            cancel_requested, ..
+                        } = &mut t.state
                     {
-                        t.cancel_requested = false;
+                        *cancel_requested = false;
                         p.set_error(user_error(
                             &error,
                             "The notebook host did not accept the stop request. Try again.",
@@ -2740,13 +2226,20 @@ impl Project {
 
     pub fn cancel(&mut self, target: &ThreadId, cx: &mut Context<Self>) {
         let Some((turn_id, dispatch)) = self.live.get_mut(target).and_then(|t| {
-            if t.status != TurnStatus::Running || t.cancel_requested {
+            let HostedTurnState::Running {
+                cancel_requested,
+                handle,
+                ..
+            } = &mut t.state
+            else {
+                return None;
+            };
+            if *cancel_requested {
                 return None;
             }
-            t.cancel_requested = true;
-            let turn_id = t.id.clone().unwrap_or_default();
-            let dispatch = t.handle.as_ref().map(|h| h.cancel_with_outcome());
-            Some((turn_id, dispatch))
+            *cancel_requested = true;
+            let dispatch = handle.as_deref().map(RunningTurn::cancel_with_outcome);
+            Some((t.id.clone(), dispatch))
         }) else {
             return;
         };
@@ -2759,8 +2252,12 @@ impl Project {
                 self.watch_cancel_outcome(target.clone(), turn_id, task, cx);
             }
             Some(Err(e)) => {
-                if let Some(t) = self.live.get_mut(target) {
-                    t.cancel_requested = false;
+                if let Some(t) = self.live.get_mut(target)
+                    && let HostedTurnState::Running {
+                        cancel_requested, ..
+                    } = &mut t.state
+                {
+                    *cancel_requested = false;
                 }
                 self.set_error(user_error(&e, "Could not cancel the request."));
             }
@@ -2787,19 +2284,147 @@ impl Project {
         cx: &mut Context<Self>,
     ) {
         let hosted = self.is_hosted();
-        if let Some(t) = self.live.get_mut(target)
-            && t.permissions.iter().any(|p| p.id == request)
-            && let Some(h) = &t.handle
-        {
-            match h.answer(request, option) {
-                Ok(()) if !hosted => t.permissions.retain(|p| p.id != request),
-                Ok(()) => {}
-                Err(e) => {
-                    self.set_error(user_error(&e, "Could not send your choice to the agent."))
-                }
-            }
-            self.turn_changed(target, true, cx);
+        let Some(t) = self.live.get_mut(target) else {
+            return;
+        };
+        let HostedTurnState::Running {
+            permissions,
+            handle: Some(handle),
+            ..
+        } = &mut t.state
+        else {
+            return;
+        };
+        if !permissions.iter().any(|p| p.id == request) {
+            return;
         }
+        match handle.answer(request, option) {
+            Ok(()) if !hosted => permissions.retain(|p| p.id != request),
+            Ok(()) => {}
+            Err(e) => self.set_error(user_error(&e, "Could not send your choice to the agent.")),
+        }
+        self.turn_changed(target, true, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn threads_mut(&mut self) -> &mut Vec<AgentThread> {
+        self.catalog.threads_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_threads(root: PathBuf, threads: Vec<AgentThread>) -> Self {
+        Self {
+            root,
+            catalog: CatalogLedger::from_threads(threads),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_store(root: PathBuf, store: ThreadStore) -> Self {
+        let mut project = Self::with_threads(root, store.list().expect("test thread history"));
+        project.store = Some(store);
+        project
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_store(&mut self, store: ThreadStore) {
+        self.store = Some(store);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_runtime(&mut self, runtime: Arc<AgentRuntime>) {
+        self.runtime = Some(runtime);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_remote(&mut self, remote: SshConnection) {
+        self.remote = Some(remote);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_unsaved_hosted_reply(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        prompt: &str,
+        text: &str,
+        status: TurnStatus,
+    ) {
+        let target = ThreadId(thread_id.to_owned());
+        let mut live = if status == TurnStatus::Running {
+            LiveTurn::fixture(turn_id, prompt)
+        } else {
+            LiveTurn::finished_fixture(turn_id, prompt, status.clone())
+        };
+        live.text = text.to_owned();
+        self.unsaved.record_from_live(thread_id, &live);
+        self.live.insert(target, live);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_test_unsaved_live(&mut self, target: &ThreadId) {
+        if let Some(live) = self.live.get(target) {
+            self.unsaved.record_from_live(&target.0, live);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reconcile_saved_threads(
+        &mut self,
+        threads: Vec<AgentThread>,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalog.advance_applied_refresh_unconditionally();
+        self.reconcile_saved_threads_inner(threads, None, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_test_rename(&mut self, id: &str, title: &str, cx: &mut Context<Self>) {
+        if self.catalog.rename_in_place(id, title) {
+            self.catalog.bump_revision();
+            cx.emit(ProjectEvent::Catalog);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_test_delete(&mut self, id: &str, cx: &mut Context<Self>) {
+        let target = ThreadId(id.to_owned());
+        self.catalog.remove_thread(id);
+        self.live.remove(&target);
+        self.unsaved.remove_thread(id);
+        self.clear_save_warning_if_saved();
+        let deletion_generation = self.catalog.bump_mutation_generation();
+        self.catalog
+            .record_deleted(id.to_owned(), deletion_generation);
+        self.catalog.bump_revision();
+        cx.emit(ProjectEvent::Catalog);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_rejoined_test_turn(
+        &mut self,
+        target: &ThreadId,
+        turn: uuid::Uuid,
+        prompt: String,
+        context: TurnContext,
+        running: RunningTurn,
+        cx: &mut Context<Self>,
+    ) {
+        let live = LiveTurn::new(turn.to_string(), prompt, context);
+        let observer_generation = live.observer_generation;
+        self.live.insert(target.clone(), live);
+        self.watch_turn(
+            target.clone(),
+            turn,
+            observer_generation,
+            WatchOrigin::Rejoin,
+            gpui_kit::Task::ready(StartOutcome {
+                persisted: Vec::new(),
+                result: Ok(running),
+            }),
+            cx,
+        );
     }
 }
 
@@ -2843,7 +2468,7 @@ mod tests {
         let target = ThreadId(first.id.clone());
         let project = cx.new(|cx| {
             let mut project = Project::with_threads(root, vec![first]);
-            project.store = Some(store.clone());
+            project.set_test_store(store.clone());
             let mut reply = LiveTurn::fixture("turn-1", "Inspect");
             let observer_gen = reply.observer_generation;
             reply.text = "42".into();
@@ -2854,7 +2479,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             let state = project.read(cx);
-            assert_eq!(state.live[&target].status, TurnStatus::Complete);
+            assert_eq!(*state.live[&target].status(), TurnStatus::Complete);
             assert_eq!(state.live[&target].text, "42");
             assert_eq!(
                 state.error.as_deref(),
@@ -2902,7 +2527,7 @@ mod tests {
         let target = ThreadId(first.id.clone());
         let project = cx.new(|cx| {
             let mut project = Project::with_threads(root, rows);
-            project.store = Some(store);
+            project.set_test_store(store);
             let live = LiveTurn::fixture("turn-1", "Inspect");
             let observer_gen = live.observer_generation;
             project.live.insert(target.clone(), live);
@@ -2959,20 +2584,19 @@ mod tests {
                 ],
             );
             let mut stale = LiveTurn::fixture("t-stale", "Prompt");
-            stale.connection_state =
-                ConnectionState::Disconnected("The agent connection closed.".into());
+            stale.set_test_disconnected("The agent connection closed.", false);
             p.live.insert(stale_target.clone(), stale);
 
             let mut deleted = LiveTurn::fixture("t-del", "Prompt");
-            deleted.connection_state =
-                ConnectionState::Disconnected("The agent connection closed.".into());
+            deleted.set_test_disconnected("The agent connection closed.", false);
             p.live.insert(deleted_target.clone(), deleted);
 
             let mut unsaved = LiveTurn::fixture("t-unsaved", "Prompt");
-            unsaved.status = TurnStatus::Complete;
+            unsaved.set_test_status(TurnStatus::Complete);
             unsaved.text = "important unsaved reply".into();
-            unsaved.unsaved = true;
-            p.live.insert(unsaved_target.clone(), unsaved);
+            let target_key = unsaved_target.clone();
+            p.live.insert(target_key.clone(), unsaved);
+            p.record_test_unsaved_live(&target_key);
             p
         });
 
@@ -3059,7 +2683,7 @@ mod tests {
         let target = ThreadId(first.id.clone());
         let project = cx.new(|cx| {
             let mut p = Project::with_threads(root.clone(), vec![first.clone()]);
-            p.store = Some(store.clone());
+            p.set_test_store(store.clone());
             let live = LiveTurn::fixture(&turn_id, "Run");
             let observer_gen = live.observer_generation;
             p.live.insert(target.clone(), live);
@@ -3082,15 +2706,12 @@ mod tests {
             assert!(p.unsaved_hosted_replies().is_empty());
             let live = p.live.get(&target).expect("active remote turn stays live");
             assert_eq!(
-                live.status,
+                *live.status(),
                 TurnStatus::Running,
                 "stream disconnect must NOT turn an active remote turn into Failed"
             );
-            assert!(matches!(
-                live.connection_state,
-                ConnectionState::Disconnected(_)
-            ));
-            assert!(!live.unsaved);
+            assert!(live.disconnected_reason().is_some());
+            assert!(!p.is_live_unsaved(&target));
         });
 
         // Reconciling while host still reports Running keeps the active remote turn Running
@@ -3109,8 +2730,8 @@ mod tests {
             let running_row = store.read_latest(&first.id).unwrap();
             p.reconcile_saved_threads(vec![running_row], cx);
             let live = p.live.get(&target).expect("reattached observer");
-            assert_eq!(live.status, TurnStatus::Running);
-            assert_eq!(live.connection_state, ConnectionState::Reconnecting);
+            assert_eq!(*live.status(), TurnStatus::Running);
+            assert!(live.is_reconnecting());
             assert!(
                 live.observer_generation > prev_gen,
                 "reconcile confirming Running must automatically reattach a new observer"
@@ -3122,14 +2743,11 @@ mod tests {
             let p = project.read(cx);
             let live = p.live.get(&target).expect("running turn stays live");
             assert_eq!(
-                live.status,
+                *live.status(),
                 TurnStatus::Running,
                 "failed rejoin must keep TurnStatus::Running, not turn into Failed"
             );
-            assert!(matches!(
-                live.connection_state,
-                ConnectionState::Disconnected(_)
-            ));
+            assert!(live.disconnected_reason().is_some());
             assert!(!p.has_unsaved_hosted_replies());
         });
 
@@ -3156,7 +2774,7 @@ mod tests {
                 live.observer_generation > gen_before_reload,
                 "reload confirming Running must automatically reattach a newer observer"
             );
-            assert_eq!(live.status, TurnStatus::Running);
+            assert_eq!(*live.status(), TurnStatus::Running);
             assert!(!p.has_unsaved_hosted_replies());
         });
 
@@ -3226,14 +2844,20 @@ mod tests {
         let mut replacement_gen = 0;
         let project = cx.new(|cx| {
             let mut p = Project::with_threads(root.clone(), vec![first.clone()]);
-            p.store = Some(store.clone());
+            p.set_test_store(store.clone());
 
             // Observer 1 disconnects and kicks off async reload_thread(observer_gen_1).
             let obs1 = LiveTurn::fixture(&turn_id, "Run");
             let gen1 = obs1.observer_generation;
             p.live.insert(target.clone(), obs1);
             p.observer_disconnected(&target, &turn_id, gen1, "SSH dropped".into(), cx);
-            assert!(p.has_pending_read(&first.id, &turn_id, gen1));
+            assert!(
+                p.live
+                    .get(&ThreadId(first.id.clone()))
+                    .is_some_and(|l| l.id == turn_id
+                        && l.observer_generation == gen1
+                        && l.reload_in_flight())
+            );
 
             // Before obs1's async history check completes, a replacement observer (obs2)
             // attaches for the SAME turn_id with a strictly newer observer_generation!
@@ -3253,8 +2877,8 @@ mod tests {
                 .get(&target)
                 .expect("delayed response from obs1 must NOT remove replacement observer obs2");
             assert_eq!(live.observer_generation, replacement_gen);
-            assert_eq!(live.status, TurnStatus::Running);
-            assert_eq!(live.connection_state, ConnectionState::Connected);
+            assert_eq!(*live.status(), TurnStatus::Running);
+            assert!(!live.is_disconnected());
         });
     }
 
@@ -3285,16 +2909,17 @@ mod tests {
             let mut p =
                 Project::with_threads("/proj".into(), vec![make_thread("turn-1", "Running", "")]);
             let mut unsaved = LiveTurn::fixture("turn-1", "First");
-            unsaved.status = TurnStatus::Complete;
+            unsaved.set_test_status(TurnStatus::Complete);
             unsaved.text = "critical unsaved reply".into();
-            unsaved.unsaved = true;
-            p.live.insert(target.clone(), unsaved);
+            let target_key = target.clone();
+            p.live.insert(target_key.clone(), unsaved);
+            p.record_test_unsaved_live(&target_key);
             p
         });
 
         // Simulate sending a follow-up turn (which overwrites live[target] and even fails to start).
         project.update(cx, |p, _| {
-            p.retain_unsaved(&target);
+            p.record_test_unsaved_live(&target);
             p.live
                 .insert(target.clone(), LiveTurn::fixture("turn-2", "Second"));
             // Follow-up fails to start and removes live[target].
@@ -3355,21 +2980,22 @@ mod tests {
         let target = ThreadId(first.id.clone());
         let project = cx.new(|cx| {
             let mut p = Project::with_threads(root.clone(), vec![first.clone()]);
-            p.store = Some(store.clone());
+            p.set_test_store(store.clone());
 
             // Simulate receiving Text + HistoryWarning::SaveReply while status is STILL Running,
             // immediately retaining in unsaved_replies, followed by disconnect BEFORE Finished.
             let mut live = LiveTurn::fixture(&turn_id, "Summarize");
             let obs_gen = live.observer_generation;
             live.text = "unsaved reply before disconnect".into();
-            live.unsaved = true;
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
                     .into(),
             );
-            p.live.insert(target.clone(), live);
-            p.retain_unsaved(&target);
+            let target_key = target.clone();
+            p.live.insert(target_key.clone(), live);
+            p.record_test_unsaved_live(&target_key);
+            p.record_test_unsaved_live(&target);
             assert!(p.has_unsaved_hosted_replies());
             assert_eq!(
                 p.unsaved_hosted_replies(),
@@ -3501,7 +3127,7 @@ sys.stdout.flush()
             p.set_test_runtime(runtime);
             let mut live = LiveTurn::fixture(&turn_uuid.to_string(), "Run");
             let obs_gen = live.observer_generation;
-            live.handle = Some(running);
+            live.set_test_handle(Some(running));
             p.live.insert(target.clone(), live);
             p.observer_disconnected(
                 &target,
@@ -3516,18 +3142,15 @@ sys.stdout.flush()
 
         // Case 1 (disconnected with handle): first Stop fails on host -> cancel_requested resets!
         project.update(cx, |p, cx| {
-            assert!(matches!(
-                p.live[&target].connection_state,
-                ConnectionState::Disconnected(_)
-            ));
+            assert!(p.live[&target].disconnected_reason().is_some());
             p.cancel(&target, cx);
-            assert!(p.live[&target].cancel_requested);
+            assert!(p.live[&target].cancel_requested());
         });
         cx.run_until_parked();
         cx.update(|cx| {
             let p = project.read(cx);
             assert!(
-                !p.live[&target].cancel_requested,
+                !p.live[&target].cancel_requested(),
                 "failed Stop after observer disconnect must reset cancel_requested"
             );
             assert!(p.error.is_some());
@@ -3537,28 +3160,28 @@ sys.stdout.flush()
         // Retry Stop now succeeds via the command's own outcome channel!
         project.update(cx, |p, cx| {
             p.cancel(&target, cx);
-            assert!(p.live[&target].cancel_requested);
+            assert!(p.live[&target].cancel_requested());
         });
         cx.run_until_parked();
         assert_eq!(fs::read_to_string(&cancel_count_file).unwrap().trim(), "2");
-        assert!(project.read_with(cx, |p, _| p.live[&target].cancel_requested));
+        assert!(project.read_with(cx, |p, _| p.live[&target].cancel_requested()));
 
         // Case 2 (disconnected with handle == None, e.g. after failed rejoin): Stop uses
         // direct hosted runtime.cancel_turn, resets cancel_requested on failure, and retries!
         fs::write(&cancel_count_file, "0").unwrap();
         project.update(cx, |p, cx| {
             let live = p.live.get_mut(&target).unwrap();
-            live.handle = None;
-            live.cancel_requested = false;
+            live.set_test_handle(None);
+            live.set_test_cancel_requested(false);
             p.error = None;
             p.cancel(&target, cx);
-            assert!(p.live[&target].cancel_requested);
+            assert!(p.live[&target].cancel_requested());
         });
         cx.run_until_parked();
         cx.update(|cx| {
             let p = project.read(cx);
             assert!(
-                !p.live[&target].cancel_requested,
+                !p.live[&target].cancel_requested(),
                 "failed direct hosted Stop must reset cancel_requested"
             );
             assert!(p.error.is_some());
@@ -3567,11 +3190,11 @@ sys.stdout.flush()
 
         project.update(cx, |p, cx| {
             p.cancel(&target, cx);
-            assert!(p.live[&target].cancel_requested);
+            assert!(p.live[&target].cancel_requested());
         });
         cx.run_until_parked();
         assert_eq!(fs::read_to_string(&cancel_count_file).unwrap().trim(), "2");
-        assert!(project.read_with(cx, |p, _| p.live[&target].cancel_requested));
+        assert!(project.read_with(cx, |p, _| p.live[&target].cancel_requested()));
     }
 
     #[gpui_kit::test]
@@ -3639,7 +3262,7 @@ sys.stdout.flush()
                 "dead host must NOT spawn a replacement observer"
             );
             assert!(
-                live.manual_reconnect,
+                live.needs_manual_reconnect(),
                 "dead host must switch directly to manual Reconnect"
             );
         });
@@ -3656,13 +3279,16 @@ sys.stdout.flush()
             .unwrap();
         host_lock.try_lock().unwrap();
 
-        let key = (first.id.clone(), turn_id.clone());
+        project.update(cx, |p, _| {
+            p.live
+                .insert(target.clone(), LiveTurn::fixture(&turn_id, "Run"));
+        });
         let mut last_gen = 0u64;
         for attempt in 1..=MAX_AUTO_RECONNECT_ATTEMPTS {
             let before_gen = project.update(cx, |p, cx| {
-                let live = LiveTurn::fixture(&turn_id, "Run");
+                let live = p.live.get_mut(&target).unwrap();
+                live.set_test_connected_preserving_attempts();
                 let obs_gen = live.observer_generation;
-                p.live.insert(target.clone(), live);
                 p.observer_disconnected(&target, &turn_id, obs_gen, "flaky SSH".into(), cx);
                 obs_gen
             });
@@ -3674,16 +3300,16 @@ sys.stdout.flush()
                     live.observer_generation > before_gen,
                     "attempt {attempt} within budget should auto-reattach"
                 );
-                assert_eq!(p.reconnect_attempts.get(&key).copied(), Some(attempt));
+                assert_eq!(live.reconnect_attempts(), attempt);
                 last_gen = live.observer_generation;
             });
         }
 
         // Next disconnect after budget exhausted MUST NOT spawn another observer and MUST switch to manual Reconnect.
         let exhausted_gen = project.update(cx, |p, cx| {
-            let live = LiveTurn::fixture(&turn_id, "Run");
+            let live = p.live.get_mut(&target).unwrap();
+            live.set_test_connected_preserving_attempts();
             let obs_gen = live.observer_generation;
-            p.live.insert(target.clone(), live);
             p.observer_disconnected(&target, &turn_id, obs_gen, "flaky SSH again".into(), cx);
             obs_gen
         });
@@ -3695,7 +3321,7 @@ sys.stdout.flush()
                 live.observer_generation, exhausted_gen,
                 "exhausted retry budget must NOT spawn another automatic observer"
             );
-            assert!(live.manual_reconnect);
+            assert!(live.needs_manual_reconnect());
         });
 
         // Full reconcile while budget is exhausted MUST ALSO NOT restart automatic reconnection.
@@ -3703,15 +3329,12 @@ sys.stdout.flush()
             let row = store.read_latest(&first.id).unwrap();
             p.reconcile_saved_threads(vec![row], cx);
             assert_eq!(p.live[&target].observer_generation, exhausted_gen);
-            assert!(p.live[&target].manual_reconnect);
+            assert!(p.live[&target].needs_manual_reconnect());
 
             // Explicit manual Reconnect spawns a fresh observer once.
             p.reconnect(&target, cx);
             assert!(p.live[&target].observer_generation > exhausted_gen);
-            assert_eq!(
-                p.live[&target].connection_state,
-                ConnectionState::Reconnecting
-            );
+            assert!(p.live[&target].is_reconnecting());
         });
         cx.run_until_parked();
         drop(host_lock);
@@ -3746,28 +3369,27 @@ sys.stdout.flush()
                 vec![make_thread("t-race", "turn-1", "Running", "")],
             );
             let mut obs1 = LiveTurn::fixture("turn-1", "Prompt");
-            obs1.connection_state = ConnectionState::Disconnected("SSH dropped".into());
+            obs1.set_test_disconnected("SSH dropped", false);
             p.live.insert(target.clone(), obs1);
             p
         });
 
         project.update(cx, |p, cx| {
             // 1. Full remote thread-list starts -> captures observer_generations (obs1) and refresh_gen 1.
-            let stale_token = p.begin_list_refresh();
+            let stale_token = p.catalog.begin_list_refresh(&p.live);
 
             // 2. While the full list is in flight, obs1 is replaced by obs2 (in Reconnecting state,
             // where `is_disconnected()` is true!) AND a brand-new thread/observer starts.
             let mut obs2 = LiveTurn::fixture("turn-1", "Prompt");
-            obs2.connection_state = ConnectionState::Reconnecting;
+            obs2.set_test_reconnecting(1);
             let obs2_gen = obs2.observer_generation;
             p.live.insert(target.clone(), obs2);
 
             let new_target = ThreadId("t-new".into());
-            p.threads
-                .push(make_thread("t-new", "turn-new", "Running", ""));
-            p.index_threads();
+            p.catalog
+                .replace_thread(make_thread("t-new", "turn-new", "Running", ""));
             let mut new_obs = LiveTurn::fixture("turn-new", "Prompt");
-            new_obs.connection_state = ConnectionState::Reconnecting;
+            new_obs.set_test_reconnecting(1);
             let new_obs_gen = new_obs.observer_generation;
             p.live.insert(new_target.clone(), new_obs);
 
@@ -3792,8 +3414,8 @@ sys.stdout.flush()
 
             // 4. Out-of-order refresh generations: an older refresh token arriving after a newer
             // refresh was applied is ignored completely.
-            let older_token = p.begin_list_refresh();
-            let newer_token = p.begin_list_refresh();
+            let older_token = p.catalog.begin_list_refresh(&p.live);
+            let newer_token = p.catalog.begin_list_refresh(&p.live);
             p.reconcile_saved_threads_with_token(
                 vec![make_thread("t-race", "turn-1", "Complete", "fresh")],
                 &newer_token,
@@ -3911,16 +3533,17 @@ sys.stdout.flush()
                 executable: helper.clone(),
             });
             let mut live = LiveTurn::fixture(&turn_id, "Explore");
-            live.status = TurnStatus::Complete;
+            live.set_test_status(TurnStatus::Complete);
             live.text = "Explore proposal ready.".into();
-            live.unsaved = true;
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
                     .into(),
             );
-            p.live.insert(target.clone(), live);
-            p.retain_unsaved(&target);
+            let target_key = target.clone();
+            p.live.insert(target_key.clone(), live);
+            p.record_test_unsaved_live(&target_key);
+            p.record_test_unsaved_live(&target);
             p
         });
 
@@ -4062,10 +3685,10 @@ sys.stdout.flush()
             let p = project.read(cx);
             assert!(p.has_unsaved_hosted_replies());
             assert!(
-                !p.has_non_terminal_unsaved_replies(),
+                !p.unsaved.has_non_terminal(),
                 "atomic FinishedUnsaved must record authoritative terminal status, not Running"
             );
-            let records = p.unsaved_hosted_reply_records();
+            let records = p.unsaved.terminal_records();
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].thread_id, thread_id);
             assert_eq!(records[0].turn_id, turn_id);
@@ -4165,7 +3788,10 @@ sys.stdout.flush()
         cx.update(|cx| {
             let p = project.read(cx);
             let live = p.live.get(&target).expect("waiting for scheduled retry");
-            assert!(!live.manual_reconnect, "attempt 1 should auto-retry");
+            assert!(
+                !live.needs_manual_reconnect(),
+                "attempt 1 should auto-retry"
+            );
         });
         cx.executor().advance_clock(AUTO_RECONNECT_RETRY_DELAY);
         cx.run_until_parked();
@@ -4197,13 +3823,8 @@ sys.stdout.flush()
         for expected_attempt in 1..=MAX_AUTO_RECONNECT_ATTEMPTS {
             cx.update(|cx| {
                 let p = project.read(cx);
-                assert!(!p.live[&target].manual_reconnect);
-                assert_eq!(
-                    p.reconnect_attempts
-                        .get(&(thread_id.clone(), turn_id_a2.clone()))
-                        .copied(),
-                    Some(expected_attempt)
-                );
+                assert!(!p.live[&target].needs_manual_reconnect());
+                assert_eq!(p.live[&target].reconnect_attempts(), expected_attempt);
             });
             cx.executor().advance_clock(AUTO_RECONNECT_RETRY_DELAY);
             cx.run_until_parked();
@@ -4215,7 +3836,7 @@ sys.stdout.flush()
                 .get(&target)
                 .expect("disconnected turn stays controllable");
             assert!(
-                live.manual_reconnect,
+                live.needs_manual_reconnect(),
                 "exhausted history-read retries must enable manual Reconnect"
             );
         });
@@ -4287,11 +3908,10 @@ sys.stdout.flush()
 
         // Attempt 1 starts and fails on observer startup -> schedules retry (manual_reconnect false).
         cx.run_until_parked();
-        let key = (created.id.clone(), rejoin_turn_id.clone());
         cx.update(|cx| {
             let p = rejoin_project.read(cx);
-            assert_eq!(p.reconnect_attempts.get(&key).copied(), Some(1));
-            assert!(!p.live[&rejoin_target].manual_reconnect);
+            assert_eq!(p.live[&rejoin_target].reconnect_attempts(), 1);
+            assert!(!p.live[&rejoin_target].needs_manual_reconnect());
         });
 
         // Advancing clock drives attempt 2 and attempt 3 automatically; when attempt 3 fails
@@ -4300,17 +3920,17 @@ sys.stdout.flush()
         cx.run_until_parked();
         cx.update(|cx| {
             let p = rejoin_project.read(cx);
-            assert_eq!(p.reconnect_attempts.get(&key).copied(), Some(2));
-            assert!(!p.live[&rejoin_target].manual_reconnect);
+            assert_eq!(p.live[&rejoin_target].reconnect_attempts(), 2);
+            assert!(!p.live[&rejoin_target].needs_manual_reconnect());
         });
 
         cx.executor().advance_clock(AUTO_RECONNECT_RETRY_DELAY);
         cx.run_until_parked();
         cx.update(|cx| {
             let p = rejoin_project.read(cx);
-            assert_eq!(p.reconnect_attempts.get(&key).copied(), Some(3));
+            assert_eq!(p.live[&rejoin_target].reconnect_attempts(), 3);
             assert!(
-                p.live[&rejoin_target].manual_reconnect,
+                p.live[&rejoin_target].needs_manual_reconnect(),
                 "observer startup failure exhausting budget must enable manual Reconnect"
             );
         });
@@ -4366,7 +3986,7 @@ sys.stdout.flush()
         });
 
         // 1. Capture an SSH list-refresh token BEFORE creating and forking new threads.
-        let stale_token = project.update(cx, |p, _| p.begin_list_refresh());
+        let stale_token = project.update(cx, |p, _| p.catalog.begin_list_refresh(&p.live));
 
         // 2. Create a new thread AND fork the original thread (neither has an active observer!).
         project.update(cx, |p, cx| {
@@ -4374,7 +3994,7 @@ sys.stdout.flush()
         });
         cx.run_until_parked();
         let created_id = project.read_with(cx, |p, _| {
-            p.threads
+            p.threads()
                 .iter()
                 .find(|t| t.id != original.id)
                 .expect("created thread present")
@@ -4397,7 +4017,7 @@ sys.stdout.flush()
         });
         cx.run_until_parked();
         let forked_id = project.read_with(cx, |p, _| {
-            p.threads
+            p.threads()
                 .iter()
                 .find(|t| t.id != original.id && t.id != created_id)
                 .expect("forked thread present")
@@ -4421,7 +4041,7 @@ sys.stdout.flush()
                 "forked thread must be preserved"
             );
             assert!(
-                p.refreshing_remote,
+                matches!(p.refresh, RefreshState::InFlight { .. }),
                 "rejecting a stale remote refresh must automatically trigger a fresh refresh"
             );
         });
@@ -4430,7 +4050,7 @@ sys.stdout.flush()
         cx.run_until_parked();
         cx.update(|cx| {
             let p = project.read(cx);
-            assert!(!p.refreshing_remote);
+            assert!(!matches!(p.refresh, RefreshState::InFlight { .. }));
             assert!(p.thread(&original.id).is_some());
             assert!(p.thread(&created_id).is_some());
             assert!(p.thread(&forked_id).is_some());
@@ -4438,7 +4058,7 @@ sys.stdout.flush()
 
         // 5. Rename and delete also advance catalog_mutation_generation so a stale list
         // cannot revert a rename or resurrect a deleted thread.
-        let before_rename = project.update(cx, |p, _| p.begin_list_refresh());
+        let before_rename = project.update(cx, |p, _| p.catalog.begin_list_refresh(&p.live));
         project.update(cx, |p, cx| {
             p.change_thread(
                 ThreadId(created_id.clone()),
@@ -4455,7 +4075,7 @@ sys.stdout.flush()
         });
         cx.run_until_parked();
 
-        let before_delete = project.update(cx, |p, _| p.begin_list_refresh());
+        let before_delete = project.update(cx, |p, _| p.catalog.begin_list_refresh(&p.live));
         project.update(cx, |p, cx| {
             p.change_thread(ThreadId(forked_id.clone()), ThreadChange::Delete, cx);
         });
@@ -4590,16 +4210,17 @@ for line in sys.stdin:
             p.set_test_store(store.clone());
             p.set_test_runtime(runtime);
             let mut unsaved = LiveTurn::fixture(&turn1_id, "First question");
-            unsaved.status = TurnStatus::Complete;
+            unsaved.set_test_status(TurnStatus::Complete);
             unsaved.text = "Turn 1 unsaved answer".into();
-            unsaved.unsaved = true;
             p.set_error(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
                     .into(),
             );
-            p.live.insert(target.clone(), unsaved);
-            p.retain_unsaved(&target);
+            let target_key = target.clone();
+            p.live.insert(target_key.clone(), unsaved);
+            p.record_test_unsaved_live(&target_key);
+            p.record_test_unsaved_live(&target);
             cx.subscribe(&cx.entity(), move |_, _, event: &ProjectEvent, _| {
                 if let ProjectEvent::ReplySubmitted { prompt, error, .. } = event {
                     submissions_log
@@ -4652,8 +4273,8 @@ for line in sys.stdin:
                     .get(&target)
                     .expect("unsaved Turn 1 reply must stay visible after blocked follow-up");
                 assert_eq!(live.text, "Turn 1 unsaved answer");
-                assert_eq!(live.status, TurnStatus::Complete);
-                assert!(live.unsaved);
+                assert_eq!(*live.status(), TurnStatus::Complete);
+                assert!(p.is_live_unsaved(&target));
                 assert!(p.error.is_some());
             });
             let on_disk = store.read_saved(&created.id).unwrap();
@@ -4832,11 +4453,12 @@ sys.stdout.flush()
             p.set_test_store(store);
             p.set_test_runtime(runtime);
             let mut unsaved = LiveTurn::fixture(&turn1_id, "Ask 1");
-            unsaved.status = TurnStatus::Complete;
+            unsaved.set_test_status(TurnStatus::Complete);
             unsaved.text = "Ask 1 unsaved reply".into();
-            unsaved.unsaved = true;
-            p.live.insert(target.clone(), unsaved);
-            p.retain_unsaved(&target);
+            let target_key = target.clone();
+            p.live.insert(target_key.clone(), unsaved);
+            p.record_test_unsaved_live(&target_key);
+            p.record_test_unsaved_live(&target);
             p
         });
 
@@ -4983,11 +4605,12 @@ sys.stdout.flush()
             ] {
                 let target = ThreadId(tid.clone());
                 let mut live = LiveTurn::fixture(uid, "Ask");
-                live.status = TurnStatus::Complete;
+                live.set_test_status(TurnStatus::Complete);
                 live.text = text.into();
-                live.unsaved = true;
-                p.live.insert(target.clone(), live);
-                p.retain_unsaved(&target);
+                let target_key = target.clone();
+                p.live.insert(target_key.clone(), live);
+                p.record_test_unsaved_live(&target_key);
+                p.record_test_unsaved_live(&target);
             }
             p.set_error(
                 crate::agent_runtime::HistoryWarning::SaveReply
@@ -4998,7 +4621,7 @@ sys.stdout.flush()
         });
 
         // 1. Capture refresh token BEFORE user deletes Thread A and renames Thread B.
-        let stale_token = project.update(cx, |p, _| p.begin_list_refresh());
+        let stale_token = project.update(cx, |p, _| p.catalog.begin_list_refresh(&p.live));
 
         // Simulate recovery writes completing on host for C before rename/delete happen.
         write_turn(&thread_c, &turn_c, "Complete", "Recovered C");
@@ -5043,7 +4666,7 @@ sys.stdout.flush()
             );
             assert!(p.error.is_none());
             assert!(
-                p.refreshing_remote,
+                matches!(p.refresh, RefreshState::InFlight { .. }),
                 "stale recovery response must trigger a fresh list refresh"
             );
         });
@@ -5052,7 +4675,7 @@ sys.stdout.flush()
         cx.run_until_parked();
         cx.update(|cx| {
             let p = project.read(cx);
-            assert!(!p.refreshing_remote);
+            assert!(!matches!(p.refresh, RefreshState::InFlight { .. }));
             assert!(p.thread(&thread_a.id).is_none());
             assert_eq!(p.thread(&thread_b.id).unwrap().title, "New Title B");
             assert_eq!(
@@ -5113,7 +4736,7 @@ sys.stdout.flush()
         });
 
         // 1. Start SSH refresh (captured BEFORE follow-up turn completes).
-        let older_list_token = project.update(cx, |p, _| p.begin_list_refresh());
+        let older_list_token = project.update(cx, |p, _| p.catalog.begin_list_refresh(&p.live));
 
         // 2. Follow-up completes on host and independent reload_thread commits Turn 2.
         let mut v2 = v1.clone();
@@ -5165,14 +4788,14 @@ sys.stdout.flush()
                 p.thread(&created.id).unwrap().turns[1].response,
                 "Second reply"
             );
-            assert!(p.refreshing_remote);
+            assert!(matches!(p.refresh, RefreshState::InFlight { .. }));
         });
 
         // 4. Fresh refresh completes from store and keeps both turns.
         cx.run_until_parked();
         cx.update(|cx| {
             let p = project.read(cx);
-            assert!(!p.refreshing_remote);
+            assert!(!matches!(p.refresh, RefreshState::InFlight { .. }));
             assert_eq!(p.thread(&created.id).unwrap().turns.len(), 2);
             assert_eq!(
                 p.thread(&created.id).unwrap().turns[1].response,
@@ -5323,7 +4946,7 @@ sys.stdout.flush()
         cx.update(|cx| {
             let p = project.read(cx);
             assert_eq!(
-                p.threads.iter().filter(|t| t.id == created_id).count(),
+                p.threads().iter().filter(|t| t.id == created_id).count(),
                 1,
                 "delayed create ack must NOT create duplicate thread entry"
             );
@@ -5367,7 +4990,7 @@ sys.stdout.flush()
         cx.update(|cx| {
             let p = project.read(cx);
             assert_eq!(
-                p.threads.iter().filter(|t| t.id == forked_id).count(),
+                p.threads().iter().filter(|t| t.id == forked_id).count(),
                 1,
                 "delayed fork ack must NOT create duplicate thread entry"
             );
@@ -5433,7 +5056,7 @@ sys.stdout.flush()
         cx.update(|cx| {
             let p = project.read(cx);
             assert_eq!(
-                p.threads.iter().filter(|t| t.id == inline_id).count(),
+                p.threads().iter().filter(|t| t.id == inline_id).count(),
                 1,
                 "delayed inline creation ack must NOT create duplicate thread entry"
             );
@@ -5442,7 +5065,7 @@ sys.stdout.flush()
                 "Inline answer from host",
                 "delayed inline creation ack must preserve newer existing record"
             );
-            assert_eq!(p.threads.len(), 3);
+            assert_eq!(p.threads().len(), 3);
         });
     }
 
@@ -5499,7 +5122,7 @@ sys.stdout.flush()
         cx.update(|cx| {
             let p = project.read(cx);
             let live = p.live.get(&target).expect("observer waiting for retry");
-            assert!(!live.manual_reconnect);
+            assert!(!live.needs_manual_reconnect());
         });
 
         // While history file is STILL unreadable, SSH refresh runs list_readonly.
@@ -5517,7 +5140,7 @@ sys.stdout.flush()
                 .get(&target)
                 .expect("transient read failure must NOT drop disconnected observer");
             assert!(
-                !live.manual_reconnect,
+                !live.needs_manual_reconnect(),
                 "transient read failure must NOT cancel automatic reconnect retry"
             );
         });
@@ -5600,7 +5223,7 @@ sys.stdout.flush()
         });
         cx.run_until_parked();
         assert_eq!(
-            project.read_with(cx, |p, _| p.error.clone()),
+            project.read_with(cx, |p, _| p.display_error().map(str::to_owned)),
             Some("Could not reload thread history.".into())
         );
 
@@ -5613,7 +5236,7 @@ sys.stdout.flush()
         });
         cx.run_until_parked();
         assert_eq!(
-            project.read_with(cx, |p, _| p.error.clone()),
+            project.read_with(cx, |p, _| p.display_error().map(str::to_owned)),
             Some("Could not reload thread history.".into()),
             "Thread B reload success must NOT clear reload error owned by Thread A"
         );
@@ -5625,9 +5248,9 @@ sys.stdout.flush()
         cx.update(|cx| {
             let p = project.read(cx);
             assert!(
-                p.error.is_none(),
+                p.display_error().is_none(),
                 "matching auto-recovery must clear stale reload error, got {:?}",
-                p.error
+                p.display_error()
             );
             assert_eq!(
                 p.thread(&thread_a.id).unwrap().turns[0].response,
@@ -5647,7 +5270,7 @@ sys.stdout.flush()
         });
         cx.run_until_parked();
         assert_eq!(
-            project.read_with(cx, |p, _| p.error.clone()),
+            project.read_with(cx, |p, _| p.display_error().map(str::to_owned)),
             Some("Could not reload thread history.".into())
         );
         project.update(cx, |p, _| {
@@ -5661,7 +5284,7 @@ sys.stdout.flush()
         cx.executor().advance_clock(AUTO_RECONNECT_RETRY_DELAY);
         cx.run_until_parked();
         assert_eq!(
-            project.read_with(cx, |p, _| p.error.clone()),
+            project.read_with(cx, |p, _| p.display_error().map(str::to_owned)),
             Some("Could not delete the thread.".into()),
             "unrelated error must NOT be cleared when Thread A's reload recovers"
         );
@@ -5754,11 +5377,12 @@ sys.stdout.flush()
             p.set_test_store(store.clone());
             p.set_test_runtime(runtime);
             let mut live_a = LiveTurn::fixture(&turn_a, "First");
-            live_a.status = TurnStatus::Complete;
+            live_a.set_test_status(TurnStatus::Complete);
             live_a.text = "Retained unsaved reply A".into();
-            live_a.unsaved = true;
-            p.live.insert(target.clone(), live_a);
-            p.retain_unsaved(&target);
+            let target_key = target.clone();
+            p.live.insert(target_key.clone(), live_a);
+            p.record_test_unsaved_live(&target_key);
+            p.record_test_unsaved_live(&target);
             p
         });
 
@@ -5787,7 +5411,7 @@ sys.stdout.flush()
                 "retained reply A must stay preserved after save failure"
             );
             assert_eq!(
-                p.live.get(&target).and_then(|l| l.id.as_deref()),
+                p.live.get(&target).map(|l| l.id.as_str()),
                 Some(turn_a.as_str()),
                 "previous unsaved live turn A must be restored on save failure"
             );
@@ -5855,11 +5479,12 @@ sys.stdout.flush()
                 executable: PathBuf::from("/usr/bin/false"),
             });
             let mut live = LiveTurn::fixture(&turn_a, "Ask");
-            live.status = TurnStatus::Complete;
+            live.set_test_status(TurnStatus::Complete);
             live.text = "Recovered A".into();
-            live.unsaved = true;
-            p.live.insert(target_a.clone(), live);
-            p.retain_unsaved(&target_a);
+            let target_key = target_a.clone();
+            p.live.insert(target_key.clone(), live);
+            p.record_test_unsaved_live(&target_key);
+            p.record_test_unsaved_live(&target_a);
             p.set_error(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
@@ -5868,8 +5493,8 @@ sys.stdout.flush()
             p
         });
 
-        let ssh_token = project.update(cx, |p, _| p.begin_list_refresh());
-        let close_guard_token = project.update(cx, |p, _| p.begin_list_refresh());
+        let ssh_token = project.update(cx, |p, _| p.catalog.begin_list_refresh(&p.live));
+        let close_guard_token = project.update(cx, |p, _| p.catalog.begin_list_refresh(&p.live));
 
         // Close-guard fallback read applies older running record first -> bumps applied refresh gen.
         project.update(cx, |p, cx| {
@@ -5899,14 +5524,14 @@ sys.stdout.flush()
             assert!(!p.has_unsaved_hosted_replies());
             assert!(p.error.is_none());
             assert!(
-                p.refreshing_remote,
+                matches!(p.refresh, RefreshState::InFlight { .. }),
                 "rejected refresh confirming an unsaved reply must schedule a fresh read"
             );
         });
         cx.run_until_parked();
         cx.update(|cx| {
             let p = project.read(cx);
-            assert!(!p.refreshing_remote);
+            assert!(!matches!(p.refresh, RefreshState::InFlight { .. }));
             assert_eq!(
                 p.thread(&thread_a.id).unwrap().turns[0].status,
                 TurnStatus::Complete
@@ -5988,17 +5613,18 @@ sys.stdout.flush()
                 executable: PathBuf::from("/usr/bin/false"),
             });
             let mut live = LiveTurn::fixture(&turn_b, "Ask B");
-            live.status = TurnStatus::Complete;
+            live.set_test_status(TurnStatus::Complete);
             live.text = "Recovered B".into();
-            live.unsaved = true;
-            p.live.insert(target_b.clone(), live);
-            p.retain_unsaved(&target_b);
+            let target_key = target_b.clone();
+            p.live.insert(target_key.clone(), live);
+            p.record_test_unsaved_live(&target_key);
+            p.record_test_unsaved_live(&target_b);
             p
         });
 
         project_b.update(cx, |p, cx| {
-            let older_token = p.begin_list_refresh();
-            let newer_token = p.begin_list_refresh();
+            let older_token = p.catalog.begin_list_refresh(&p.live);
+            let newer_token = p.catalog.begin_list_refresh(&p.live);
             // Newer fallback read bumps applied_refresh_generation.
             assert!(p.reconcile_recovered_threads_with_token(
                 vec![running_b.clone()],
@@ -6007,20 +5633,30 @@ sys.stdout.flush()
             ));
             // Start an active refresh_remote (returns stale Running on its 1st ListReadOnly).
             p.refresh_remote(cx);
-            assert!(p.refreshing_remote);
+            assert!(matches!(p.refresh, RefreshState::InFlight { .. }));
             // While that refresh is active, older recovery confirms Reply B and is rejected ->
             // MUST set pending_followup_refresh so one additional refresh runs right after!
             let applied =
                 p.reconcile_recovered_threads_with_token(vec![saved_b.clone()], &older_token, cx);
             assert!(!applied);
             assert!(!p.has_unsaved_hosted_replies());
-            assert!(p.pending_followup_refresh);
+            assert!(matches!(
+                p.refresh,
+                RefreshState::InFlight {
+                    followup_requested: true
+                }
+            ));
         });
         cx.run_until_parked();
         cx.update(|cx| {
             let p = project_b.read(cx);
-            assert!(!p.refreshing_remote);
-            assert!(!p.pending_followup_refresh);
+            assert!(!matches!(p.refresh, RefreshState::InFlight { .. }));
+            assert!(!matches!(
+                p.refresh,
+                RefreshState::InFlight {
+                    followup_requested: true
+                }
+            ));
             assert_eq!(
                 p.thread(&thread_b).unwrap().turns[0].status,
                 TurnStatus::Complete
@@ -6157,7 +5793,7 @@ sys.stdout.flush()
         // token has the SAME observer_generation for B), wait for host acceptance to bump
         // catalog_mutation_generation, then deliver the stale SSH list omitting B!
         let (turn_b_id, older_list_token, mutation_before) = project.update(cx, |p, cx| {
-            let gen_before = p.catalog_mutation_generation;
+            let gen_before = p.catalog.mutation_generation();
             let turn_b = p
                 .start(
                     Some(thread_id.clone()),
@@ -6168,7 +5804,7 @@ sys.stdout.flush()
                     cx,
                 )
                 .unwrap();
-            let token = p.begin_list_refresh();
+            let token = p.catalog.begin_list_refresh(&p.live);
             (turn_b, token, gen_before)
         });
 
@@ -6177,7 +5813,7 @@ sys.stdout.flush()
         loop {
             cx.run_until_parked();
             if project.read_with(cx, |p, _| {
-                p.catalog_mutation_generation > mutation_before && !p.busy(&target)
+                p.catalog.mutation_generation() > mutation_before && !p.busy(&target)
             }) {
                 break;
             }
@@ -6191,7 +5827,7 @@ sys.stdout.flush()
         // Stale SSH list captured before host acceptance MUST be rejected and trigger a fresh read!
         project.update(cx, |p, cx| {
             assert!(
-                p.catalog_mutation_generation > mutation_before,
+                p.catalog.mutation_generation() > mutation_before,
                 "host acceptance of a follow-up turn must bump catalog_mutation_generation"
             );
             let applied = p.reconcile_saved_threads_with_token(
@@ -6203,7 +5839,7 @@ sys.stdout.flush()
                 !applied,
                 "older SSH list captured before follow-up host acceptance must be rejected"
             );
-            assert!(p.refreshing_remote);
+            assert!(matches!(p.refresh, RefreshState::InFlight { .. }));
             assert_eq!(p.thread(&thread_id).unwrap().turns.len(), 2);
             assert_eq!(p.thread(&thread_id).unwrap().turns[1].id, turn_b_id);
         });
@@ -6268,7 +5904,13 @@ sys.stdout.flush()
             let obs_gen = live.observer_generation;
             p.live.insert(target2.clone(), live);
             p.observer_disconnected(&target2, &turn_b2, obs_gen, "SSH dropped".into(), cx);
-            assert!(p.has_pending_read(&created2.id, &turn_b2, obs_gen));
+            assert!(
+                p.live
+                    .get(&ThreadId(created2.id.clone()))
+                    .is_some_and(|l| l.id == turn_b2
+                        && l.observer_generation == obs_gen
+                        && l.reload_in_flight())
+            );
             // Deliver a stale list omitting Turn B BEFORE reload_thread completes!
             p.reconcile_saved_threads(vec![stale_row], cx);
             assert!(
@@ -6414,7 +6056,7 @@ sys.stdout.flush()
         // deletion generation so earlier in-flight creations are rejected while later ones are not.
         let real_deleted_id = uuid::Uuid::new_v4().to_string();
         let gen_before_real_delete = project.update(cx, |p, cx| {
-            let gen_before = p.catalog_mutation_generation;
+            let gen_before = p.catalog.mutation_generation();
             p.reconcile_saved_threads(vec![make_refreshed(&real_deleted_id, "Real delete")], cx);
             p.change_thread(ThreadId(real_deleted_id.clone()), ThreadChange::Delete, cx);
             gen_before
@@ -6424,11 +6066,13 @@ sys.stdout.flush()
             let p = project.read(cx);
             assert!(p.thread(&real_deleted_id).is_none());
             assert!(
-                p.was_deleted_since(&real_deleted_id, gen_before_real_delete),
+                p.catalog
+                    .was_deleted_since(&real_deleted_id, gen_before_real_delete),
                 "real change_thread(Delete) must record deleted thread ID with deletion generation"
             );
             assert!(
-                !p.was_deleted_since(&real_deleted_id, p.catalog_mutation_generation),
+                !p.catalog
+                    .was_deleted_since(&real_deleted_id, p.catalog.mutation_generation()),
                 "was_deleted_since must only reject creations started strictly before the deletion"
             );
         });
@@ -6584,7 +6228,7 @@ sys.stdout.flush()
         });
         cx.run_until_parked();
         assert_eq!(
-            project.read_with(cx, |p, _| p.error.clone()),
+            project.read_with(cx, |p, _| p.display_error().map(str::to_owned)),
             Some("Could not reload thread history.".into())
         );
 
@@ -6597,9 +6241,9 @@ sys.stdout.flush()
                 "reconcile must automatically replace disconnected observer"
             );
             assert!(
-                p.error.is_none(),
+                p.display_error().is_none(),
                 "automatic observer replacement must clear previous observer's reload_error, got {:?}",
-                p.error
+                p.display_error()
             );
         });
         cx.run_until_parked();
@@ -6609,7 +6253,6 @@ sys.stdout.flush()
         fs::write(&file_a, b"{").unwrap();
         fs::write(&file_b, b"{").unwrap();
         let old_gen_2 = project.update(cx, |p, cx| {
-            p.reconnect_attempts.clear();
             let live_b = LiveTurn::fixture(&turn_b, "Run B");
             let gen_b = live_b.observer_generation;
             p.live.insert(target_b.clone(), live_b);
@@ -6624,7 +6267,7 @@ sys.stdout.flush()
         cx.run_until_parked();
         // Thread B set reload_error first, so Thread B owns it.
         assert_eq!(
-            project.read_with(cx, |p, _| p.error.clone()),
+            project.read_with(cx, |p, _| p.display_error().map(str::to_owned)),
             Some("Could not reload thread history.".into())
         );
 
@@ -6635,11 +6278,14 @@ sys.stdout.flush()
         project.update(cx, |p, cx| {
             // Keep Thread B on manual_reconnect so Thread B's observer stays disconnected while
             // Thread A's observer is automatically replaced.
-            p.live.get_mut(&target_b).unwrap().manual_reconnect = true;
+            p.live
+                .get_mut(&target_b)
+                .unwrap()
+                .set_test_manual_reconnect();
             p.reconcile_saved_threads(vec![running_a2.clone(), running_b2], cx);
             assert!(p.live[&target_a].observer_generation > old_gen_2);
             assert_eq!(
-                p.error.as_deref(),
+                p.display_error(),
                 Some("Could not reload thread history."),
                 "replacing Thread A's observer must preserve reload_error owned by Thread B"
             );
@@ -6650,7 +6296,6 @@ sys.stdout.flush()
         fs::write(&file_a, b"{").unwrap();
         let old_gen_3 = project.update(cx, |p, cx| {
             p.clear_error();
-            p.reconnect_attempts.clear();
             p.live.remove(&target_b);
             let live_a = LiveTurn::fixture(&turn_a, "Run A");
             let gen_a = live_a.observer_generation;
@@ -6668,7 +6313,7 @@ sys.stdout.flush()
             p.reconcile_saved_threads(vec![running_a3, thread_b], cx);
             assert!(p.live[&target_a].observer_generation > old_gen_3);
             assert_eq!(
-                p.error.as_deref(),
+                p.display_error(),
                 Some("Could not rename the thread."),
                 "replacing Thread A's observer must preserve unrelated error messages"
             );
@@ -6777,7 +6422,13 @@ sys.stdout.flush()
                 obs_gen = live.observer_generation;
                 p.live.insert(target.clone(), live);
                 p.observer_disconnected(&target, &turn_b_id, obs_gen, "SSH dropped".into(), cx);
-                assert!(p.has_pending_read(&thread_id, &turn_b_id, obs_gen));
+                assert!(
+                    p.live
+                        .get(&ThreadId(thread_id.clone()))
+                        .is_some_and(|l| l.id == turn_b_id
+                            && l.observer_generation == obs_gen
+                            && l.reload_in_flight())
+                );
                 p
             });
             (project, obs_gen)
@@ -6786,30 +6437,42 @@ sys.stdout.flush()
         // First verify preservation: an accepted list omitting Turn B OR still reporting Turn B
         // Running MUST preserve BOTH the disconnected observer and its pending read!
         project.update(cx, |p, cx| {
-            let tok_omitted = p.begin_list_refresh();
+            let tok_omitted = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(
                 vec![omitted_b.clone()],
                 &tok_omitted,
                 cx,
             ));
             assert!(p.live.contains_key(&target));
-            assert!(p.has_pending_read(&thread_id, &turn_b_id, obs_gen));
+            assert!(
+                p.live
+                    .get(&ThreadId(thread_id.clone()))
+                    .is_some_and(|l| l.id == turn_b_id
+                        && l.observer_generation == obs_gen
+                        && l.reload_in_flight())
+            );
 
-            let tok_running = p.begin_list_refresh();
+            let tok_running = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(
                 vec![running_b.clone()],
                 &tok_running,
                 cx,
             ));
             assert!(p.live.contains_key(&target));
-            assert!(p.has_pending_read(&thread_id, &turn_b_id, obs_gen));
+            assert!(
+                p.live
+                    .get(&ThreadId(thread_id.clone()))
+                    .is_some_and(|l| l.id == turn_b_id
+                        && l.observer_generation == obs_gen
+                        && l.reload_in_flight())
+            );
         });
 
         // Now Turn B finishes on host and an accepted SSH list delivers completed B BEFORE
         // the pending reload_thread (Read=Running B + TurnLive=false) finishes:
         // MUST drop the observer AND invalidate the pending read immediately!
         project.update(cx, |p, cx| {
-            let tok_complete = p.begin_list_refresh();
+            let tok_complete = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(
                 vec![completed_b.clone()],
                 &tok_complete,
@@ -6820,7 +6483,11 @@ sys.stdout.flush()
                 "accepted list confirming Turn B finished must drop disconnected observer"
             );
             assert!(
-                !p.has_pending_read(&thread_id, &turn_b_id, obs_gen),
+                !p.live
+                    .get(&ThreadId(thread_id.clone()))
+                    .is_some_and(|l| l.id == turn_b_id
+                        && l.observer_generation == obs_gen
+                        && l.reload_in_flight()),
                 "accepted list confirming Turn B finished must invalidate matching pending_reads"
             );
             assert_eq!(
@@ -6848,7 +6515,11 @@ sys.stdout.flush()
                 !p.live.contains_key(&target),
                 "delayed liveness=false callback must not recreate disconnected observer"
             );
-            assert!(!p.has_pending_read_for_thread(&thread_id));
+            assert!(
+                !p.live
+                    .get(&ThreadId(thread_id.clone()))
+                    .is_some_and(LiveTurn::reload_in_flight)
+            );
             let saved = p.thread(&thread_id).unwrap();
             assert_eq!(saved.turns[1].status, TurnStatus::Complete);
             assert_eq!(saved.turns[1].response, "Completed B reply");
@@ -6858,7 +6529,7 @@ sys.stdout.flush()
         // preserved while self.threads already recorded completed B), the delayed reload_thread
         // returning (Running B, TurnLive=false) STILL must not revert completed B!
         project.update(cx, |p, cx| {
-            let stale_obs_token = p.begin_list_refresh();
+            let stale_obs_token = p.catalog.begin_list_refresh(&p.live);
             let live2 = LiveTurn::fixture(&turn_b_id, "B");
             let obs_gen2 = live2.observer_generation;
             p.live.insert(target.clone(), live2);
@@ -6981,7 +6652,13 @@ else:
                 p.live.insert(target.clone(), live_a);
                 // Finish Turn A, launching its delayed reload_thread (still pending!).
                 p.finish(&target, obs_a_gen, TurnStatus::Complete, cx);
-                assert!(p.has_pending_read(&thread_id, &turn_a_id, obs_a_gen));
+                assert!(
+                    p.live
+                        .get(&ThreadId(thread_id.clone()))
+                        .is_some_and(|l| l.id == turn_a_id
+                            && l.observer_generation == obs_a_gen
+                            && l.reload_in_flight())
+                );
                 p
             });
             (project, obs_a_gen)
@@ -6991,21 +6668,25 @@ else:
         // BEFORE Turn A's reload_thread finishes!
         // MUST prune Turn A's obsolete pending read BEFORE rejoin_host_turns and attach to B!
         let obs_b_gen = project.update(cx, |p, cx| {
-            let tok = p.begin_list_refresh();
+            let tok = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(
                 vec![a_complete_b_running.clone()],
                 &tok,
                 cx,
             ));
             assert!(
-                !p.has_pending_read(&thread_id, &turn_a_id, obs_a_gen),
+                !p.live
+                    .get(&ThreadId(thread_id.clone()))
+                    .is_some_and(|l| l.id == turn_a_id
+                        && l.observer_generation == obs_a_gen
+                        && l.reload_in_flight()),
                 "obsolete pending read for completed Turn A must be pruned before rejoin_host_turns"
             );
             let live_b = p
                 .live
                 .get(&target)
                 .expect("rejoin_host_turns must automatically attach to running Turn B");
-            assert_eq!(live_b.id.as_deref(), Some(turn_b_id.as_str()));
+            assert_eq!(live_b.id.as_str(), turn_b_id.as_str());
             assert_eq!(live_b.status, TurnStatus::Running);
             assert!(live_b.observer_generation > obs_a_gen);
             live_b.observer_generation
@@ -7045,7 +6726,7 @@ else:
                 .live
                 .get(&target)
                 .expect("Turn B observer must remain active");
-            assert_eq!(live_b.id.as_deref(), Some(turn_b_id.as_str()));
+            assert_eq!(live_b.id.as_str(), turn_b_id.as_str());
             assert_eq!(live_b.observer_generation, obs_b_gen);
             assert_eq!(p.thread(&thread_id).unwrap().turns.len(), 2);
             assert_eq!(p.thread(&thread_id).unwrap().turns[1].id, turn_b_id);
@@ -7186,14 +6867,14 @@ sys.stdout.flush()
         // 1. Delayed create ack after SSH list 1 shows thread and SSH list 2 omits it (deleted by another client).
         project.update(cx, |p, cx| {
             p.create(adapter.clone(), window_id, cx);
-            let tok1 = p.begin_list_refresh();
+            let tok1 = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(
                 vec![make_row(&created_id, "Created remotely deleted")],
                 &tok1,
                 cx,
             ));
             assert!(p.thread(&created_id).is_some());
-            let tok2 = p.begin_list_refresh();
+            let tok2 = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(vec![], &tok2, cx));
             assert!(p.thread(&created_id).is_none());
             assert!(p.is_thread_deleted(&created_id));
@@ -7227,14 +6908,14 @@ sys.stdout.flush()
                 window_id,
                 cx,
             );
-            let tok1 = p.begin_list_refresh();
+            let tok1 = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(
                 vec![make_row(&forked_id, "Forked remotely deleted")],
                 &tok1,
                 cx,
             ));
             assert!(p.thread(&forked_id).is_some());
-            let tok2 = p.begin_list_refresh();
+            let tok2 = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(vec![], &tok2, cx));
             assert!(p.thread(&forked_id).is_none());
             assert!(p.is_thread_deleted(&forked_id));
@@ -7267,14 +6948,14 @@ sys.stdout.flush()
                     cx,
                 )
                 .unwrap();
-            let tok1 = p.begin_list_refresh();
+            let tok1 = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(
                 vec![make_row(&id, "Inline remotely deleted")],
                 &tok1,
                 cx,
             ));
             assert!(p.thread(&id).is_some());
-            let tok2 = p.begin_list_refresh();
+            let tok2 = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(vec![], &tok2, cx));
             assert!(p.thread(&id).is_none());
             assert!(p.is_thread_deleted(&id));
@@ -7418,14 +7099,21 @@ sys.stdout.flush()
                 "SSH dropped".into(),
                 cx,
             );
-            assert!(p.has_pending_read(&reload_thread_id, &reload_turn_id, obs_gen));
+            assert!(
+                p.live
+                    .get(&ThreadId(reload_thread_id.clone()))
+                    .is_some_and(|l| l.id == reload_turn_id
+                        && l.observer_generation == obs_gen
+                        && l.reload_in_flight())
+            );
 
             // Thread with an unsaved live reply that will also be deleted remotely.
             let mut unsaved_live = LiveTurn::fixture(&unsaved_turn_id, "Draft");
-            unsaved_live.status = TurnStatus::Complete;
+            unsaved_live.set_test_status(TurnStatus::Complete);
             unsaved_live.text = "keep my unsaved reply".into();
-            unsaved_live.unsaved = true;
-            p.live.insert(unsaved_target.clone(), unsaved_live);
+            let target_key = unsaved_target.clone();
+            p.live.insert(target_key.clone(), unsaved_live);
+            p.record_test_unsaved_live(&target_key);
 
             // Start delayed rename on rename_thread_id.
             p.change_thread(
@@ -7439,7 +7127,7 @@ sys.stdout.flush()
 
         // All three threads are deleted remotely; an accepted complete list omits them!
         project.update(cx, |p, cx| {
-            let tok = p.begin_list_refresh();
+            let tok = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(vec![], &tok, cx));
             assert!(p.thread(&reload_thread_id).is_none());
             assert!(p.thread(&unsaved_thread_id).is_none());
@@ -7449,7 +7137,9 @@ sys.stdout.flush()
                 "confirmed remote removal must drop saved observer even with pending reload"
             );
             assert!(
-                !p.has_pending_read_for_thread(&reload_thread_id),
+                !p.live
+                    .get(&ThreadId(reload_thread_id.clone()))
+                    .is_some_and(LiveTurn::reload_in_flight),
                 "confirmed remote removal must invalidate matching pending_reads"
             );
             assert!(
@@ -7471,7 +7161,7 @@ sys.stdout.flush()
             let calls = fs::read_to_string(&call_log).unwrap_or_default();
             let rename_done =
                 project.read_with(cx, |p, _| !p.pending_changes.contains(&rename_target));
-            let ops_done = project.read_with(cx, |p, _| p.active_operation_generations.is_empty());
+            let ops_done = project.read_with(cx, |p, _| p.catalog.active_operation_count() == 0);
             if calls.contains("Read") && calls.contains("Rename") && rename_done && ops_done {
                 break;
             }
@@ -7604,8 +7294,7 @@ else:
             if observed_log.exists()
                 && project.read_with(cx, |p, _| {
                     p.live.get(&target).is_some_and(|l| {
-                        l.id.as_deref() == Some(turn_b_id.as_str())
-                            && l.text.contains("Live B output")
+                        l.id.as_str() == turn_b_id.as_str() && l.text.contains("Live B output")
                     })
                 })
             {
@@ -7626,12 +7315,12 @@ else:
                 .get(&target)
                 .expect("must have attached to running Turn B");
             assert_eq!(
-                live.id.as_deref(),
-                Some(turn_b_id.as_str()),
+                live.id.as_str(),
+                turn_b_id.as_str(),
                 "Turn A's completed observer must be replaced by Turn B (never showing A twice)"
             );
             assert!(live.observer_generation > obs_a_gen);
-            assert_eq!(live.status, TurnStatus::Running);
+            assert_eq!(*live.status(), TurnStatus::Running);
             let saved = p.thread(&thread_id).unwrap();
             assert_eq!(saved.turns.len(), 2);
             assert_eq!(saved.turns[0].id, turn_a_id);
@@ -7739,7 +7428,7 @@ sys.stdout.flush()
             // Capture an accepted list token BEFORE attaching the disconnected observers
             // so the list confirms completion in `self.threads` while the in-flight reload
             // callback still runs for the newer observer generation!
-            let token = p.begin_list_refresh();
+            let token = p.catalog.begin_list_refresh(&p.live);
 
             let live = LiveTurn::fixture(&turn_id, "Run");
             let obs_gen = live.observer_generation;
@@ -7750,8 +7439,9 @@ sys.stdout.flush()
             let mut unsaved_live = LiveTurn::fixture(&unsaved_turn_id, "Save me");
             let unsaved_obs_gen = unsaved_live.observer_generation;
             unsaved_live.text = "unsaved text preserved on err".into();
-            unsaved_live.unsaved = true;
-            p.live.insert(unsaved_target.clone(), unsaved_live);
+            let target_key = unsaved_target.clone();
+            p.live.insert(target_key.clone(), unsaved_live);
+            p.record_test_unsaved_live(&target_key);
             p.observer_disconnected(
                 &unsaved_target,
                 &unsaved_turn_id,
@@ -7772,7 +7462,7 @@ sys.stdout.flush()
         // Release both failing reload_thread requests (returning Err).
         fs::write(&read_gate, "go").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !project.read_with(cx, |p, _| p.active_operation_generations.is_empty()) {
+        while !project.read_with(cx, |p, _| p.catalog.active_operation_count() == 0) {
             cx.run_until_parked();
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
@@ -7789,10 +7479,7 @@ sys.stdout.flush()
                 !p.busy(&target),
                 "failed reload after accepted completion must NOT leave thread busy"
             );
-            assert!(
-                !p.reconnect_attempts
-                    .contains_key(&(thread_id.clone(), turn_id.clone()))
-            );
+            assert!(!p.live.contains_key(&target));
             assert!(p.error.is_none(), "unexpected error: {:?}", p.error);
 
             // Unsaved reply with conflicting accepted terminal status must unblock the thread
@@ -7894,22 +7581,22 @@ sys.stdout.flush()
         project.update(cx, |p, cx| {
             // Start delayed create operation -> pins deletion records >= start_generation.
             p.create(adapter, window_id, cx);
-            assert_eq!(p.active_operation_generations.len(), 1);
+            assert_eq!(p.catalog.active_operation_count(), 1);
 
             // Thread appears in SSH list and is then deleted remotely.
-            let tok1 = p.begin_list_refresh();
+            let tok1 = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(vec![make_row(&created_id)], &tok1, cx));
-            let tok2 = p.begin_list_refresh();
+            let tok2 = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(vec![], &tok2, cx));
             assert!(p.is_thread_deleted(&created_id));
 
             // Record >256 additional deletions while the create ack is still in flight!
-            for i in 0..(MAX_DELETED_THREAD_IDS + 10) {
+            for i in 0..(catalog::MAX_DELETED_THREAD_IDS + 10) {
                 let extra_id = format!("extra-deleted-{i}");
                 p.apply_test_delete(&extra_id, cx);
             }
             assert!(
-                p.deleted_thread_ids.len() > MAX_DELETED_THREAD_IDS,
+                p.catalog.deleted_thread_count() > catalog::MAX_DELETED_THREAD_IDS,
                 "active in-flight operation must prevent evicting deletion records >= min_active_start_generation"
             );
             assert!(
@@ -7919,7 +7606,7 @@ sys.stdout.flush()
         });
 
         // Release delayed create ack: MUST NOT restore or select the deleted thread,
-        // and MUST prune expired deletion records back to <= MAX_DELETED_THREAD_IDS!
+        // and MUST prune expired deletion records back to <= catalog::MAX_DELETED_THREAD_IDS!
         fs::write(&create_gate, "go").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while project.read_with(cx, |p, _| p.creating) {
@@ -7933,11 +7620,11 @@ sys.stdout.flush()
                 p.thread(&created_id).is_none(),
                 "delayed create ack must NOT restore deleted thread after >256 other deletions"
             );
-            assert!(p.active_operation_generations.is_empty());
+            assert!((p.catalog.active_operation_count() == 0));
             assert!(
-                p.deleted_thread_ids.len() <= MAX_DELETED_THREAD_IDS,
+                p.catalog.deleted_thread_count() <= catalog::MAX_DELETED_THREAD_IDS,
                 "expired deletion records must be pruned once no active operation depends on them (len={})",
-                p.deleted_thread_ids.len()
+                p.catalog.deleted_thread_count()
             );
         });
         assert!(
@@ -8025,11 +7712,12 @@ sys.stdout.flush()
 
             // Retain an unsaved completed reply on Thread A, then start rename on the SAME Thread A.
             let mut unsaved_live = LiveTurn::fixture(&turn_id, "Draft");
-            unsaved_live.status = TurnStatus::Complete;
+            unsaved_live.set_test_status(TurnStatus::Complete);
             unsaved_live.text = "keep my unsaved reply".into();
-            unsaved_live.unsaved = true;
-            p.live.insert(target.clone(), unsaved_live);
-            p.retain_unsaved(&target);
+            let target_key = target.clone();
+            p.live.insert(target_key.clone(), unsaved_live);
+            p.record_test_unsaved_live(&target_key);
+            p.record_test_unsaved_live(&target);
 
             p.change_thread(
                 target.clone(),
@@ -8044,7 +7732,7 @@ sys.stdout.flush()
         // before the rename callback delivers its response, preserving the retained
         // unsaved reply locally.
         project.update(cx, |p, cx| {
-            let tok = p.begin_list_refresh();
+            let tok = p.catalog.begin_list_refresh(&p.live);
             assert!(p.reconcile_saved_threads_with_token(vec![], &tok, cx));
             assert!(p.thread(&thread_id).is_none());
             assert!(!p.live.contains_key(&target));
@@ -8061,7 +7749,7 @@ sys.stdout.flush()
             cx.run_until_parked();
             let calls = fs::read_to_string(&call_log).unwrap_or_default();
             let done = project.read_with(cx, |p, _| {
-                !p.pending_changes.contains(&target) && p.active_operation_generations.is_empty()
+                !p.pending_changes.contains(&target) && (p.catalog.active_operation_count() == 0)
             });
             if calls.contains("RecoverReply") && calls.contains("Rename") && done {
                 break;
@@ -8208,9 +7896,15 @@ else:
                     p.live.insert(target.clone(), live_a);
                     // Finish Turn A -> starts gated reload_thread that will read [A(Complete), B(Running)].
                     p.finish(&target, obs_a_gen, TurnStatus::Complete, cx);
-                    assert!(p.has_pending_read(&thread_id, &turn_a_id, obs_a_gen));
+                    assert!(
+                        p.live
+                            .get(&ThreadId(thread_id.clone()))
+                            .is_some_and(|l| l.id == turn_a_id
+                                && l.observer_generation == obs_a_gen
+                                && l.reload_in_flight())
+                    );
                     // Capture complete list token while A's observer is still present.
-                    token = Some(p.begin_list_refresh());
+                    token = Some(p.catalog.begin_list_refresh(&p.live));
                     p
                 });
                 (project, token.unwrap(), obs_a_gen)
@@ -8227,7 +7921,13 @@ else:
                         cx,
                     ));
                     assert!(!p.live.contains_key(&target));
-                    assert!(!p.has_pending_read(&thread_id, &turn_a_id, obs_a_gen));
+                    assert!(
+                        !p.live
+                            .get(&ThreadId(thread_id.clone()))
+                            .is_some_and(|l| l.id == turn_a_id
+                                && l.observer_generation == obs_a_gen
+                                && l.reload_in_flight())
+                    );
                 });
                 fs::write(&reload_gate, "go").unwrap();
             } else {
@@ -8242,7 +7942,7 @@ else:
                         p.thread(&thread_id).is_some_and(|t| t.turns.len() == 2)
                             && p.live
                                 .get(&target)
-                                .is_some_and(|l| l.id.as_deref() == Some(turn_b_id.as_str()))
+                                .is_some_and(|l| l.id.as_str() == turn_b_id.as_str())
                     }) {
                         break;
                     }
@@ -8269,7 +7969,7 @@ else:
                     && project.read_with(cx, |p, _| {
                         p.thread(&thread_id).is_some_and(|t| t.turns.len() == 2)
                             && p.live.get(&target).is_some_and(|l| {
-                                l.id.as_deref() == Some(turn_b_id.as_str())
+                                l.id.as_str() == turn_b_id.as_str()
                                     && l.text.contains("Live B output")
                             })
                     })
@@ -8295,8 +7995,8 @@ else:
                     .live
                     .get(&target)
                     .expect("running Turn B must be attached");
-                assert_eq!(live.id.as_deref(), Some(turn_b_id.as_str()));
-                assert_eq!(live.status, TurnStatus::Running);
+                assert_eq!(live.id.as_str(), turn_b_id.as_str());
+                assert_eq!(*live.status(), TurnStatus::Running);
                 assert!(live.observer_generation > obs_a_gen);
                 assert!(live.text.contains("Live B output"));
                 assert!(p.error.is_none());
@@ -8389,13 +8089,12 @@ sys.stdout.flush()
                 p.finish(&target, obs_a_gen, TurnStatus::Complete, cx);
                 if replacement_observer {
                     // Attach a replacement observer (superseding pending reads for obs_a_gen).
-                    p.clear_pending_reads_for_thread(&thread_id);
                     let replacement = LiveTurn::fixture(&turn_b_id, "B");
                     assert!(replacement.observer_generation > obs_a_gen);
                     p.live.insert(target.clone(), replacement);
                 } else {
                     // Delete the thread remotely via complete list.
-                    let tok = p.begin_list_refresh();
+                    let tok = p.catalog.begin_list_refresh(&p.live);
                     assert!(p.reconcile_saved_threads_with_token(vec![], &tok, cx));
                 }
                 p
@@ -8403,7 +8102,7 @@ sys.stdout.flush()
 
             fs::write(&reload_gate, "go").unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while !project.read_with(cx, |p, _| p.active_operation_generations.is_empty()) {
+            while !project.read_with(cx, |p, _| p.catalog.active_operation_count() == 0) {
                 cx.run_until_parked();
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(10));
@@ -8515,10 +8214,11 @@ sys.stdout.flush()
                     (&target_b, &turn_b, "Unsaved B"),
                 ] {
                     let mut live = LiveTurn::fixture(uid, "Ask");
-                    live.status = TurnStatus::Complete;
+                    live.set_test_status(TurnStatus::Complete);
                     live.text = text.into();
-                    live.unsaved = true;
-                    p.live.insert(target.clone(), live);
+                    let target_key = target.clone();
+                    p.live.insert(target_key.clone(), live);
+                    p.record_test_unsaved_live(&target_key);
                 }
                 p.set_error(
                     crate::agent_runtime::HistoryWarning::SaveReply
@@ -8531,7 +8231,8 @@ sys.stdout.flush()
             project.update(cx, |p, cx| p.refresh_remote(cx));
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while project.read_with(cx, |p, _| {
-                p.refreshing_remote || !p.active_operation_generations.is_empty()
+                matches!(p.refresh, RefreshState::InFlight { .. })
+                    || !(p.catalog.active_operation_count() == 0)
             }) {
                 cx.run_until_parked();
                 assert!(std::time::Instant::now() < deadline);
@@ -8602,10 +8303,11 @@ sys.stdout.flush()
                     (&target_b, &turn_b, "Unaffected B"),
                 ] {
                     let mut live = LiveTurn::fixture(uid, "Ask");
-                    live.status = TurnStatus::Complete;
+                    live.set_test_status(TurnStatus::Complete);
                     live.text = text.into();
-                    live.unsaved = true;
-                    p.live.insert(target.clone(), live);
+                    let target_key = target.clone();
+                    p.live.insert(target_key.clone(), live);
+                    p.record_test_unsaved_live(&target_key);
                 }
                 p.set_error(
                     crate::agent_runtime::HistoryWarning::SaveReply
@@ -8616,8 +8318,8 @@ sys.stdout.flush()
             });
 
             project.update(cx, |p, cx| {
-                let stale_combined_tok = p.begin_list_refresh();
-                let newer_delete_tok = p.begin_list_refresh();
+                let stale_combined_tok = p.catalog.begin_list_refresh(&p.live);
+                let newer_delete_tok = p.catalog.begin_list_refresh(&p.live);
 
                 // Newer complete list omits Thread A (remote delete) while keeping Thread B running.
                 assert!(p.reconcile_saved_threads_with_token(
@@ -8722,10 +8424,11 @@ sys.stdout.flush()
                     (&target_b, &turn_b, "Delayed unsaved B"),
                 ] {
                     let mut live = LiveTurn::fixture(uid, "Ask");
-                    live.status = TurnStatus::Complete;
+                    live.set_test_status(TurnStatus::Complete);
                     live.text = text.into();
-                    live.unsaved = true;
-                    p.live.insert(target.clone(), live);
+                    let target_key = target.clone();
+                    p.live.insert(target_key.clone(), live);
+                    p.record_test_unsaved_live(&target_key);
                 }
                 p.set_error(
                     crate::agent_runtime::HistoryWarning::SaveReply
@@ -8741,7 +8444,7 @@ sys.stdout.flush()
             // Before the delayed recovery-only response returns, an accepted remote-deletion list
             // removes Thread A (retaining A's unsaved reply locally) while keeping Thread B.
             project.update(cx, |p, cx| {
-                let del_tok = p.begin_list_refresh();
+                let del_tok = p.catalog.begin_list_refresh(&p.live);
                 assert!(p.reconcile_saved_threads_with_token(
                     vec![running_b.clone()],
                     &del_tok,
@@ -8756,9 +8459,14 @@ sys.stdout.flush()
             fs::write(&gate, "go").unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while project.read_with(cx, |p, _| {
-                p.refreshing_remote
-                    || p.pending_followup_refresh
-                    || !p.active_operation_generations.is_empty()
+                matches!(p.refresh, RefreshState::InFlight { .. })
+                    || matches!(
+                        p.refresh,
+                        RefreshState::InFlight {
+                            followup_requested: true
+                        }
+                    )
+                    || !(p.catalog.active_operation_count() == 0)
             }) {
                 cx.run_until_parked();
                 assert!(std::time::Instant::now() < deadline);
@@ -8799,10 +8507,11 @@ sys.stdout.flush()
         let project = cx.new(|_| {
             let mut p = Project::with_threads(root.clone(), vec![]);
             // Retained unsaved reply on a remotely deleted thread.
-            p.record_deleted_thread(thread_deleted.0.clone(), 1);
-            p.unsaved_replies.insert(
-                (thread_deleted.0.clone(), "turn-del".into()),
-                UnsavedReply {
+            p.catalog.record_deleted(thread_deleted.0.clone(), 1);
+            p.unsaved.record(
+                thread_deleted.0.clone(),
+                "turn-del".into(),
+                UnsavedEntry {
                     text: "Deleted thread reply".into(),
                     activity: vec![],
                     links: vec![],
@@ -8811,17 +8520,19 @@ sys.stdout.flush()
             );
             // Live unsaved reply whose text will stay unchanged.
             let mut live_same = LiveTurn::fixture("turn-live", "Prompt");
-            live_same.status = TurnStatus::Complete;
+            live_same.set_test_status(TurnStatus::Complete);
             live_same.text = "Unchanged live reply".into();
-            live_same.unsaved = true;
-            p.live.insert(thread_live.clone(), live_same);
+            let target_key = thread_live.clone();
+            p.live.insert(target_key.clone(), live_same);
+            p.record_test_unsaved_live(&target_key);
             // Live unsaved reply whose text/status will change before discard.
             let mut live_updated = LiveTurn::fixture("turn-upd", "Prompt");
-            live_updated.status = TurnStatus::Running;
+            live_updated.set_test_status(TurnStatus::Running);
             live_updated.text = "Partial text".into();
-            live_updated.unsaved = true;
-            p.live.insert(thread_updated.clone(), live_updated);
-            p.retain_unsaved(&thread_updated);
+            let target_key = thread_updated.clone();
+            p.live.insert(target_key.clone(), live_updated);
+            p.record_test_unsaved_live(&target_key);
+            p.record_test_unsaved_live(&thread_updated);
             p.set_error(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
@@ -8840,12 +8551,13 @@ sys.stdout.flush()
         project.update(cx, |p, _| {
             let upd = p.live.get_mut(&thread_updated).unwrap();
             upd.text = "Partial text + final sentence".into();
-            upd.status = TurnStatus::Complete;
-            p.retain_unsaved(&thread_updated);
+            upd.set_test_status(TurnStatus::Complete);
+            p.record_test_unsaved_live(&thread_updated);
 
-            p.unsaved_replies.insert(
-                ("thread-new".into(), "turn-new".into()),
-                UnsavedReply {
+            p.unsaved.record(
+                "thread-new".into(),
+                "turn-new".into(),
+                UnsavedEntry {
                     text: "Newly arrived reply".into(),
                     activity: vec![],
                     links: vec![],
@@ -8859,10 +8571,7 @@ sys.stdout.flush()
             assert!(p.discard_confirmed_unsaved_replies(&confirmed, cx));
             assert!(p.thread(&thread_deleted.0).is_none());
             assert!(p.is_thread_deleted(&thread_deleted.0));
-            assert!(
-                !p.unsaved_replies
-                    .contains_key(&(thread_deleted.0.clone(), "turn-del".into()))
-            );
+            assert!(!p.unsaved.contains(&thread_deleted.0, "turn-del"));
             assert!(!p.live.contains_key(&thread_live));
 
             // Updated reply and newly arrived reply MUST remain intact!

@@ -19,53 +19,33 @@ use gpui_kit::{
 };
 use turbobook::protocol::{EditKind, EditRef, ExperimentRef, VarInfo};
 
+mod attachments;
+mod close_guard;
 mod composer;
 mod controls;
 mod conversation;
 mod edits;
 mod experiments;
+mod inline;
 mod navigator;
+mod outline;
 mod progress;
+mod project_tree;
+mod receipt_review;
+mod runtime_context;
 mod sharing;
 mod threads;
 
 use composer::Composer;
+use inline::Inline;
+#[allow(unused_imports)]
+pub(crate) use inline::build_fix_error_prompt;
+#[allow(unused_imports)]
+pub(crate) use outline::{OutlineHeading, extract_outline_from_cells};
+use receipt_review::{ReceiptFocus, Review, ReviewReturn};
+use runtime_context::RuntimeContextState;
 
 const REPLY_RUNNING: &str = "Wait for the agent reply to finish, then try again.";
-const RUNTIME_SCHEMA_CONTEXT_URI: &str = "turbobook://context/runtime-schema";
-const SCHEMA_CONTEXT_MAX_CHARS: usize = 2000;
-const RUNTIME_VARS_MAX_ITEMS: usize = 40;
-const RUNTIME_VARS_MAX_CHARS: usize = 2000;
-const RUNTIME_VAR_MAX_COLUMNS: usize = 12;
-const FIX_TRACEBACK_MAX_LINES: usize = 12;
-const FIX_TRACEBACK_MAX_CHARS: usize = 1000;
-
-struct RuntimeVarsCache {
-    session: String,
-    generation: u64,
-    vars: Vec<VarInfo>,
-}
-
-#[derive(Default)]
-struct RuntimeContextState {
-    enabled: bool,
-    vars: Option<RuntimeVarsCache>,
-    fetched: Option<(String, u64)>,
-    loading: Option<(String, u64)>,
-    schema_connections: usize,
-    pending_thread_send: Option<u64>,
-}
-
-struct Inline {
-    cell: String,
-    focus: FocusHandle,
-    prompt: Entity<TextareaState>,
-    source: String,
-    revision: Option<u64>,
-    selection: Option<String>,
-    pending: Option<String>,
-    pending_submission: Option<PendingSubmission>,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PendingSubmission {
@@ -119,31 +99,6 @@ impl AgentPanel {
             .is_some_and(|form| form.focus.contains_focused(window, cx))
             || self.navigator.has_focus(window, cx)
     }
-}
-
-#[derive(Clone)]
-struct ReviewReturn {
-    window: gpui_kit::AnyWindowHandle,
-    target: ThreadId,
-    receipt: Option<ReceiptFocus>,
-    position: Option<conversation::ReadingPosition>,
-    experiment: Option<ExperimentRef>,
-}
-
-#[derive(Clone)]
-struct ReceiptFocus {
-    turn: String,
-    index: usize,
-    focus: FocusHandle,
-}
-
-struct Review {
-    link: NotebookLink,
-    origin: ReviewReturn,
-    back: FocusHandle,
-    diff: Option<edits::Diff>,
-    error: Option<String>,
-    shown: usize,
 }
 
 struct AgentDetail {
@@ -271,139 +226,6 @@ fn status_text(status: &TurnStatus) -> String {
     }
 }
 
-fn trim_traceback_tail(traceback: &str) -> String {
-    let lines: Vec<&str> = traceback.lines().collect();
-    let first = lines.iter().position(|line| !line.trim().is_empty());
-    let last = lines.iter().rposition(|line| !line.trim().is_empty());
-    let (Some(first), Some(last)) = (first, last) else {
-        return String::new();
-    };
-    let slice = &lines[first..=last];
-    let mut truncated = false;
-    let tail_slice = if slice.len() > FIX_TRACEBACK_MAX_LINES {
-        truncated = true;
-        &slice[slice.len() - FIX_TRACEBACK_MAX_LINES..]
-    } else {
-        slice
-    };
-    let joined = tail_slice.join("\n");
-    let char_count = joined.chars().count();
-    let bounded = if char_count > FIX_TRACEBACK_MAX_CHARS {
-        truncated = true;
-        let skip = char_count - FIX_TRACEBACK_MAX_CHARS;
-        let start = joined
-            .char_indices()
-            .nth(skip)
-            .map_or(0, |(byte_idx, _)| byte_idx);
-        let tail = &joined[start..];
-        tail.find('\n')
-            .filter(|&nl| nl + 1 < tail.len())
-            .map_or(tail, |nl| &tail[nl + 1..])
-            .to_owned()
-    } else {
-        joined
-    };
-    if truncated {
-        format!("…\n{bounded}")
-    } else {
-        bounded
-    }
-}
-
-pub(crate) fn build_fix_error_prompt(summary: &str, traceback: &str) -> String {
-    let clean_summary = crate::output::strip_ansi(summary).trim().to_owned();
-    let clean_traceback = crate::output::strip_ansi(traceback);
-    let tail = trim_traceback_tail(&clean_traceback);
-    let include_tail = !tail.is_empty() && tail != clean_summary;
-
-    match (clean_summary.is_empty(), include_tail) {
-        (false, true) => {
-            format!("Fix the error in this cell: {clean_summary}\n\nTraceback:\n{tail}")
-        }
-        (false, false) => format!("Fix the error in this cell: {clean_summary}"),
-        (true, true) => format!("Fix the error in this cell.\n\nTraceback:\n{tail}"),
-        (true, false) => "Fix the error in this cell.".into(),
-    }
-}
-
-fn format_runtime_var_line(var: &VarInfo) -> String {
-    let mut line = format!("- {}: {}", var.name, var.type_name);
-    if let Some(shape) = var.shape.as_deref().filter(|s| !s.is_empty()) {
-        line.push(' ');
-        line.push_str(shape);
-    }
-    if !var.columns.is_empty() {
-        let shown: Vec<String> = var
-            .columns
-            .iter()
-            .take(RUNTIME_VAR_MAX_COLUMNS)
-            .map(|(col, dtype)| format!("{col}: {dtype}"))
-            .collect();
-        line.push_str(" [");
-        line.push_str(&shown.join(", "));
-        if var.columns.len() > RUNTIME_VAR_MAX_COLUMNS {
-            line.push_str(", ...");
-        }
-        line.push(']');
-    }
-    line
-}
-
-fn format_runtime_and_schema_attachment(
-    vars: &[VarInfo],
-    schemas: &[(String, String)],
-    session: Option<String>,
-) -> Option<Attachment> {
-    let mut sections = Vec::new();
-    let has_vars = !vars.is_empty();
-    let has_schemas = !schemas.is_empty();
-    if !has_vars && !has_schemas {
-        return None;
-    }
-
-    if has_vars {
-        let mut lines = vec!["Runtime variables:".to_owned()];
-        let mut used_chars = lines[0].chars().count();
-        let mut shown = 0usize;
-        for var in vars.iter().take(RUNTIME_VARS_MAX_ITEMS) {
-            let line = format_runtime_var_line(var);
-            let line_chars = line.chars().count() + 1;
-            if shown > 0 && used_chars + line_chars > RUNTIME_VARS_MAX_CHARS {
-                break;
-            }
-            used_chars += line_chars;
-            lines.push(line);
-            shown += 1;
-        }
-        if vars.len() > shown {
-            lines.push(format!("- ... (+{} more)", vars.len() - shown));
-        }
-        sections.push(lines.join("\n"));
-    }
-
-    if has_schemas {
-        let mut lines = vec!["SQL schemas:".to_owned()];
-        for (conn, summary) in schemas {
-            lines.push(format!("- @{conn}: {summary}"));
-        }
-        sections.push(lines.join("\n"));
-    }
-
-    let title = match (has_vars, has_schemas) {
-        (true, true) => "Runtime + Schema",
-        (true, false) => "Runtime variables",
-        (false, true) => "SQL schema",
-        (false, false) => unreachable!(),
-    };
-
-    Some(Attachment {
-        uri: RUNTIME_SCHEMA_CONTEXT_URI.into(),
-        title: title.into(),
-        text: sections.join("\n\n"),
-        session,
-    })
-}
-
 impl Notebook {
     pub(crate) fn render_agent_detail(
         &mut self,
@@ -429,15 +251,6 @@ impl Notebook {
 
     pub(super) fn uses_agent_project(&self) -> bool {
         self.agents.project.is_some() || self.agents.inline.is_some()
-    }
-
-    pub(super) fn needs_agent_close_confirmation(&self, cx: &App) -> bool {
-        self.agents.project.as_ref().is_some_and(|project| {
-            let project = project.read(cx);
-            project.has_unsaved_hosted_replies()
-                || (!project.is_hosted()
-                    && (project.has_running_turn() || project.unprotected_store().is_some()))
-        })
     }
 
     pub(crate) fn set_initial_project_root(&mut self, root: PathBuf) {
@@ -622,332 +435,30 @@ impl Notebook {
         }
     }
 
-    pub(super) fn check_agent_before_leaving(
+    /// Clear any version-matched output preview for a submitted composer and return `true` iff
+    /// the composer is still unmodified and matches `expected_prompt`.
+    fn finish_pending_submission(
         &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        leave: LeaveAction,
-    ) {
-        let Some(project) = self.last_agent_project(window, cx) else {
-            leave(self, window, cx);
-            return;
-        };
-        if project.is_hosted() {
-            if !project.has_unsaved_hosted_replies() {
-                leave(self, window, cx);
-                return;
-            }
-            let Some(project_entity) = self.agents.project.clone() else {
-                leave(self, window, cx);
-                return;
-            };
-            let Some(store) = project.store_clone() else {
-                self.unsaved_hosted_reply_prompt(false, None, window, cx, leave);
-                return;
-            };
-            let records = project.unsaved_hosted_reply_records();
-            let attempted_keys: std::collections::HashSet<(String, String)> = records
-                .iter()
-                .map(|record| (record.thread_id.clone(), record.turn_id.clone()))
-                .collect();
-            let has_non_terminal = project.has_non_terminal_unsaved_replies();
-            let unsaved_thread_ids = project.unsaved_hosted_thread_ids();
-            let (token, op_id) = project_entity.update(cx, |project, _| {
-                (
-                    project.begin_list_refresh(),
-                    project.begin_tracked_operation().0,
-                )
-            });
-            self.closing = true;
-            let job = cx.background_spawn(async move {
-                // Submit retained unsaved replies through the dedicated recovery write
-                // operation BEFORE listing threads, and ALWAYS use read-only listing
-                // (never cancelling crash recovery) so a reply B arriving concurrently
-                // while reply A is being persisted can NEVER be cancelled!
-                let mut persisted = Vec::new();
-                let mut all_persisted = true;
-                for record in records {
-                    match store.persist_recovered_reply(record) {
-                        Ok(row) => persisted.push(row),
-                        Err(error) => {
-                            eprintln!(
-                                "Turbobook could not persist the hosted agent reply: {error:#}"
-                            );
-                            all_persisted = false;
-                        }
-                    }
-                }
-                if all_persisted && !has_non_terminal {
-                    match store.list_readonly() {
-                        Ok(threads) => return Ok((Some(threads), persisted)),
-                        Err(error) => return Err((error, persisted)),
-                    }
-                }
-                // Do NOT invoke `store.list()` while any unsaved reply remains unpersisted
-                // or non-terminal — read latest without crash recovery instead.
-                for thread_id in unsaved_thread_ids {
-                    if persisted.iter().any(|row| row.id == thread_id) {
-                        continue;
-                    }
-                    if let Ok(row) = store.read_latest(&thread_id) {
-                        persisted.push(row);
-                    }
-                }
-                Ok((None, persisted))
-            });
-            cx.spawn_in(window, async move |weak, cx| {
-                let refreshed = job.await;
-                let updated = weak.update_in(cx, |notebook, window, cx| {
-                    notebook.closing = false;
-                    match refreshed {
-                        Ok((Some(threads), persisted)) => {
-                            if notebook.agents.project.as_ref() == Some(&project_entity) {
-                                project_entity.update(cx, |project, cx| {
-                                    project.reconcile_refresh_with_token(
-                                        persisted, threads, &token, cx,
-                                    );
-                                });
-                            }
-                        }
-                        Ok((None, recovered)) => {
-                            if !recovered.is_empty()
-                                && notebook.agents.project.as_ref() == Some(&project_entity)
-                            {
-                                project_entity.update(cx, |project, cx| {
-                                    project.reconcile_recovered_threads_with_token(
-                                        recovered, &token, cx,
-                                    );
-                                });
-                            }
-                        }
-                        Err((error, recovered)) => {
-                            if !recovered.is_empty()
-                                && notebook.agents.project.as_ref() == Some(&project_entity)
-                            {
-                                project_entity.update(cx, |project, cx| {
-                                    project.reconcile_recovered_threads_with_token(
-                                        recovered, &token, cx,
-                                    );
-                                });
-                            }
-                            eprintln!(
-                                "Turbobook could not verify the hosted agent reply: {error:#}"
-                            );
-                        }
-                    }
-                    project_entity.update(cx, |project, _| {
-                        project.finish_tracked_operation(op_id);
-                    });
-                    let remaining_project = notebook.last_agent_project(window, cx);
-                    if remaining_project.is_some_and(Project::has_unsaved_hosted_replies) {
-                        let has_unattempted_terminal = remaining_project.is_some_and(|project| {
-                            project.unsaved_hosted_reply_records().iter().any(|record| {
-                                !attempted_keys
-                                    .contains(&(record.thread_id.clone(), record.turn_id.clone()))
-                            })
-                        });
-                        if has_unattempted_terminal {
-                            notebook.check_agent_before_leaving(window, cx, leave);
-                        } else {
-                            notebook.unsaved_hosted_reply_prompt(false, None, window, cx, leave);
-                        }
-                    } else {
-                        notebook.check_agent_before_leaving(window, cx, leave);
-                    }
-                });
-                if updated.is_err() {
-                    project_entity.update(cx, |project, _| {
-                        project.finish_tracked_operation(op_id);
-                    });
-                }
-            })
-            .detach();
-            return;
-        }
-        if project.has_running_turn() {
-            self.cancel_pending_close(window, cx);
-            self.message = Some(REPLY_RUNNING.into());
-            cx.notify();
-            return;
-        }
-        let Some(store) = project.unprotected_store() else {
-            leave(self, window, cx);
-            return;
-        };
-        self.closing = true;
-        let retry = store.clone();
-        let job = cx.background_spawn(async move { retry.protect_replies() });
-        cx.spawn_in(window, async move |weak, cx| {
-            if let Err(error) = job.await {
-                eprintln!("Turbobook could not save the agent reply: {error:#}");
-            }
-            let _ = weak.update_in(cx, |notebook, window, cx| {
-                notebook.closing = false;
-                if notebook.last_agent_project(window, cx).is_some()
-                    && store.has_unprotected_replies()
-                {
-                    notebook.unsaved_reply_prompt(store, false, window, cx, leave);
-                } else {
-                    notebook.check_agent_before_leaving(window, cx, leave);
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn last_agent_project<'a>(&self, window: &Window, cx: &'a App) -> Option<&'a Project> {
-        self.agents
-            .project
-            .as_ref()
-            .map(|project| project.read(cx))
-            .filter(|project| !project.has_other_window(window.window_handle().window_id(), cx))
-    }
-
-    fn unsaved_reply_prompt(
-        &mut self,
-        store: ThreadStore,
-        copied: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        leave: LeaveAction,
-    ) {
-        self.closing = true;
-        let detail = if copied {
-            "Copied the reply text to the clipboard. Try to save again or keep this project open."
-        } else {
-            "Turbobook could not save the reply to thread history or to a recovery file. Try to save again, copy the reply text, or keep this project open."
-        };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Could not save the agent reply",
-            Some(detail),
-            &["Retry Save", "Copy Reply", "Keep Open"],
-            cx,
-        );
-        cx.spawn_in(window, async move |weak, cx| {
-            let answer = answer.await;
-            let _ = weak.update_in(cx, |notebook, window, cx| {
-                notebook.closing = false;
-                match answer {
-                    Ok(0) => notebook.check_agent_before_leaving(window, cx, leave),
-                    Ok(1) => {
-                        let replies = store.unprotected_replies();
-                        if replies.is_empty() {
-                            notebook.cancel_pending_close(window, cx);
-                            notebook.message = Some("The agent reply is saved.".into());
-                            cx.notify();
-                        } else {
-                            cx.write_to_clipboard(ClipboardItem::new_string(replies.join("\n\n")));
-                            notebook.unsaved_reply_prompt(store, true, window, cx, leave);
-                        }
-                    }
-                    _ => {
-                        notebook.cancel_pending_close(window, cx);
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn unsaved_hosted_reply_prompt(
-        &mut self,
-        copied: bool,
-        confirmed_versions: Option<Vec<crate::agent_ui::UnsavedHostedReplyVersion>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        leave: LeaveAction,
-    ) {
-        let confirmed = confirmed_versions.unwrap_or_else(|| {
-            self.last_agent_project(window, cx)
-                .map(Project::unsaved_hosted_reply_versions)
-                .unwrap_or_default()
+        input: &Entity<TextareaState>,
+        pending: Option<PendingSubmission>,
+        expected_prompt: Option<&str>,
+        require_preview_match: bool,
+        cx: &App,
+    ) -> bool {
+        let input_id = input.entity_id();
+        let version_matches = pending.is_none_or(|p| {
+            p.input == input_id
+                && self.prompt_version(p.input) == p.prompt_version
+                && (!require_preview_match
+                    || self.current_preview_version(p.input) == p.preview_version)
         });
-        let count = crate::agent_ui::UnsavedHostedReplyVersion::distinct_count(&confirmed);
-        let plural = count > 1;
-        self.closing = true;
-        let title = if plural {
-            format!("Could not save {count} agent replies")
+        if let Some(pending) = pending {
+            self.clear_output_preview_if_version(pending.input, pending.preview_version);
         } else {
-            "Could not save the agent reply".to_owned()
-        };
-        let detail = match (copied, plural) {
-            (true, true) => format!(
-                "Copied all {count} replies to the clipboard. Try to save again, choose Discard All & Close to drop all {count} copied unsaved replies in this project so this window can close, or keep this project open."
-            ),
-            (true, false) => "Copied the reply text to the clipboard. Try to save again, choose Discard & Close to drop the copied unsaved reply so this window can close, or keep this project open.".to_owned(),
-            (false, true) => format!(
-                "Turbobook could not confirm {count} hosted agent replies in thread history. Try again, copy all {count} replies, choose Discard All & Close to drop all {count} unsaved replies in this project so this window can close, or keep this project open."
-            ),
-            (false, false) => "Turbobook could not confirm the hosted agent reply in thread history. Try again, copy the reply text, choose Discard & Close to drop the current unsaved reply so this window can close, or keep this project open.".to_owned(),
-        };
-        let buttons: &[&str] = match (copied, plural) {
-            (true, true) => &["Retry Save", "Discard All & Close", "Keep Open"],
-            (true, false) => &["Retry Save", "Discard & Close", "Keep Open"],
-            (false, true) => &[
-                "Retry Save",
-                "Copy All Replies",
-                "Discard All & Close",
-                "Keep Open",
-            ],
-            (false, false) => &["Retry Save", "Copy Reply", "Discard & Close", "Keep Open"],
-        };
-        let answer = window.prompt(PromptLevel::Warning, &title, Some(&detail), buttons, cx);
-        cx.spawn_in(window, async move |weak, cx| {
-            let answer = answer.await;
-            let _ = weak.update_in(cx, |notebook, window, cx| {
-                notebook.closing = false;
-                match answer {
-                    Ok(0) => notebook.check_agent_before_leaving(window, cx, leave),
-                    Ok(1) if !copied => {
-                        let (replies, copied_versions) = notebook
-                            .last_agent_project(window, cx)
-                            .map(|project| {
-                                (
-                                    project.unsaved_hosted_replies(),
-                                    project.unsaved_hosted_reply_versions(),
-                                )
-                            })
-                            .unwrap_or_default();
-                        if replies.is_empty() {
-                            notebook.cancel_pending_close(window, cx);
-                            notebook.message = Some(
-                                if plural {
-                                    "The agent replies are saved."
-                                } else {
-                                    "The agent reply is saved."
-                                }
-                                .into(),
-                            );
-                            cx.notify();
-                        } else {
-                            cx.write_to_clipboard(ClipboardItem::new_string(replies.join("\n\n")));
-                            notebook.unsaved_hosted_reply_prompt(
-                                true,
-                                Some(copied_versions),
-                                window,
-                                cx,
-                                leave,
-                            );
-                        }
-                    }
-                    Ok(choice) if (copied && choice == 1) || (!copied && choice == 2) => {
-                        if let Some(project) = notebook.agents.project.clone()
-                            && notebook.last_agent_project(window, cx).is_some()
-                        {
-                            project.update(cx, |project, cx| {
-                                project.discard_confirmed_unsaved_replies(&confirmed, cx);
-                            });
-                        }
-                        notebook.check_agent_before_leaving(window, cx, leave);
-                    }
-                    _ => {
-                        notebook.cancel_pending_close(window, cx);
-                    }
-                }
-            });
-        })
-        .detach();
+            self.clear_output_preview(input_id);
+        }
+        version_matches
+            && expected_prompt.is_some_and(|expected| expected == input.read(cx).value().as_ref())
     }
 
     fn on_project_event(
@@ -1013,29 +524,18 @@ impl Notebook {
                         })
                     });
                     if let Some(input) = self.agents.draft.clone() {
-                        let input_id = input.entity_id();
-                        let version_matches = pending.is_none_or(|p| {
-                            p.input == input_id
-                                && self.prompt_version(p.input) == p.prompt_version
-                                && self.current_preview_version(p.input) == p.preview_version
-                        });
-                        if let Some(pending) = pending {
-                            self.clear_output_preview_if_version(
-                                pending.input,
-                                pending.preview_version,
-                            );
-                        } else {
-                            self.clear_output_preview(input_id);
-                        }
-                        if version_matches
-                            && project
-                                .read(cx)
-                                .thread(id)
-                                .and_then(|t| t.turns.first())
-                                .is_some_and(|turn| {
-                                    turn.prompt.as_str() == input.read(cx).value().as_ref()
-                                })
-                        {
+                        let expected = project
+                            .read(cx)
+                            .thread(id)
+                            .and_then(|t| t.turns.first())
+                            .map(|turn| turn.prompt.clone());
+                        if self.finish_pending_submission(
+                            &input,
+                            pending,
+                            expected.as_deref(),
+                            true,
+                            cx,
+                        ) {
                             let focused = input.read(cx).focus_handle(cx).is_focused(window);
                             self.agents.draft = None;
                             if self.agents.selected.is_none() && pane_open {
@@ -1055,8 +555,8 @@ impl Notebook {
                     .inline
                     .as_ref()
                     .filter(|i| i.pending.as_ref() == Some(id))
-                    .map(|i| (i.prompt.entity_id(), i.pending_submission));
-                if let Some((prompt_id, pending)) = matched {
+                    .map(|i| (i.prompt.clone(), i.pending_submission));
+                if let Some((input, pending)) = matched {
                     if let Some(error) = error {
                         if let Some(inline) = self.agents.inline.as_mut() {
                             inline.pending = None;
@@ -1064,30 +564,20 @@ impl Notebook {
                         }
                         self.message = Some(error.clone());
                     } else {
-                        let version_matches = pending.is_none_or(|p| {
-                            p.input == prompt_id
-                                && self.prompt_version(p.input) == p.prompt_version
-                                && self.current_preview_version(p.input) == p.preview_version
-                        });
-                        if let Some(pending) = pending {
-                            self.clear_output_preview_if_version(
-                                pending.input,
-                                pending.preview_version,
-                            );
-                        } else {
-                            self.clear_output_preview(prompt_id);
-                        }
+                        let expected = project
+                            .read(cx)
+                            .thread(id)
+                            .and_then(|thread| thread.turns.first())
+                            .map(|turn| turn.prompt.clone());
+                        let matched_submission = self.finish_pending_submission(
+                            &input,
+                            pending,
+                            expected.as_deref(),
+                            true,
+                            cx,
+                        );
                         if let Some(inline) = self.agents.inline.as_mut() {
-                            if version_matches
-                                && project
-                                    .read(cx)
-                                    .thread(id)
-                                    .and_then(|thread| thread.turns.first())
-                                    .is_some_and(|turn| {
-                                        turn.prompt.as_str()
-                                            == inline.prompt.read(cx).value().as_ref()
-                                    })
-                            {
+                            if matched_submission {
                                 if self.active == inline.cell
                                     && inline.focus.contains_focused(window, cx)
                                 {
@@ -1117,19 +607,28 @@ impl Notebook {
                 if let Some(error) = error {
                     self.message = Some(error.clone());
                 } else {
-                    self.clear_output_preview_if_version(pending.input, pending.preview_version);
                     let input = if self.agents.composer_thread.as_deref() == Some(target.0.as_str())
                     {
                         self.agents.thread_prompt.clone()
                     } else {
                         self.agents.composers.get(&target.0).cloned()
                     };
-                    if let Some(input) = input.filter(|i| i.entity_id() == pending.input)
-                        && self.prompt_version(pending.input) == pending.prompt_version
-                        && input.read(cx).value().as_ref() == prompt.as_str()
-                    {
-                        self.bump_prompt_version(pending.input);
-                        input.update(cx, |state, cx| state.set_value("", window, cx));
+                    if let Some(input) = input {
+                        if self.finish_pending_submission(
+                            &input,
+                            Some(pending),
+                            Some(prompt.as_str()),
+                            false,
+                            cx,
+                        ) {
+                            self.bump_prompt_version(pending.input);
+                            input.update(cx, |state, cx| state.set_value("", window, cx));
+                        }
+                    } else {
+                        self.clear_output_preview_if_version(
+                            pending.input,
+                            pending.preview_version,
+                        );
                     }
                 }
                 cx.notify();
@@ -1330,858 +829,137 @@ impl Notebook {
         }
         cx.notify();
     }
-
-    pub(crate) fn ask_active_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.agents.inline.is_some() {
-            self.close_inline(window, cx);
-        } else {
-            self.open_inline(&self.active.clone(), window, cx);
-        }
-    }
-
-    pub(crate) fn fix_cell_error(
-        &mut self,
-        id: &str,
-        summary: &str,
-        traceback: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_inline(id, window, cx);
-        let fix_prompt = build_fix_error_prompt(summary, traceback);
-        if let Some(inline) = self.agents.inline.as_ref().filter(|i| i.cell == id) {
-            let prompt_id = inline.prompt.entity_id();
-            inline.prompt.update(cx, |input, cx| {
-                input.set_value(fix_prompt, window, cx);
-            });
-            inline.prompt.read(cx).focus_handle(cx).focus(window, cx);
-            self.bump_prompt_version(prompt_id);
-            cx.notify();
-        }
-    }
-
-    fn sql_schema_connection_order(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        let mut push_unique = |name: &str| {
-            let trimmed = name.trim();
-            let resolved = if trimmed.is_empty() { "local" } else { trimmed };
-            if !names.iter().any(|existing: &String| existing == resolved) {
-                names.push(resolved.to_owned());
-            }
-        };
-
-        let target_cell = self
-            .agents
-            .inline
-            .as_ref()
-            .map(|inline| inline.cell.as_str())
-            .unwrap_or(self.active.as_str());
-        if let Some(cell) = self.cell(target_cell)
-            && cell.kind == CellKind::Sql
-        {
-            push_unique(cell.sql_connection.as_deref().unwrap_or("local"));
-        }
-
-        if let Some(state) = &self.state {
-            for cell in &state.cells {
-                if cell.kind == CellKind::Sql {
-                    push_unique(cell.sql_connection.as_deref().unwrap_or("local"));
-                }
-            }
-        }
-
-        if let Ok(connections) = turbobook::connections::load_connections(None) {
-            for conn in connections {
-                push_unique(&conn.name);
-            }
-        }
-        push_unique("local");
-        names
-    }
-
-    fn collect_sql_schema_summaries(&self) -> Vec<(String, String)> {
-        let mut remaining = SCHEMA_CONTEXT_MAX_CHARS;
-        let mut summaries = Vec::new();
-        for name in self.sql_schema_connection_order() {
-            if remaining == 0 {
-                break;
-            }
-            let Ok(Some(cache)) = turbobook::connections::SchemaCache::load(&name) else {
-                continue;
-            };
-            if cache.tables.is_empty() {
-                continue;
-            }
-            let summary = cache.format_for_ai_context(remaining);
-            if summary.is_empty() {
-                continue;
-            }
-            remaining = remaining.saturating_sub(summary.chars().count());
-            summaries.push((name, summary));
-        }
-        summaries
-    }
-
-    pub(crate) fn runtime_and_schema_context(&self, _cx: &App) -> Option<Attachment> {
-        let session = self.state.as_ref().map(|state| state.id.clone());
-        let vars = self
-            .agents
-            .runtime_context
-            .vars
-            .as_ref()
-            .filter(|cache| session.as_deref() == Some(cache.session.as_str()))
-            .map(|cache| cache.vars.as_slice())
-            .unwrap_or(&[]);
-        let schemas = self.collect_sql_schema_summaries();
-        format_runtime_and_schema_attachment(vars, &schemas, session)
-    }
-
-    pub(super) fn needs_runtime_vars_refresh(&self) -> bool {
-        if !self.connected() {
-            return false;
-        }
-        let Some(state) = self.state.as_ref() else {
-            return false;
-        };
-        if self
-            .agents
-            .runtime_context
-            .vars
-            .as_ref()
-            .is_some_and(|cache| {
-                cache.session == state.id && cache.generation == state.vars_generation
-            })
-        {
-            return false;
-        }
-        let key = (state.id.clone(), state.vars_generation);
-        self.agents.runtime_context.fetched.as_ref() != Some(&key)
-            && self.agents.runtime_context.loading.as_ref() != Some(&key)
-    }
-
-    pub(super) fn refresh_runtime_context(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.agents.runtime_context.schema_connections = self.collect_sql_schema_summaries().len();
-        if !self.needs_runtime_vars_refresh() {
-            return;
-        }
-        self.fetch_runtime_vars_then(Box::new(|_, _, _| {}), window, cx);
-    }
-
-    pub(super) fn fetch_runtime_vars_then(
-        &mut self,
-        finish: Action,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(state) = self.state.as_ref() else {
-            return;
-        };
-        if !self.connected() {
-            return;
-        }
-        let session = state.id.clone();
-        let vars_generation = state.vars_generation;
-        let key = (session.clone(), vars_generation);
-        self.agents.runtime_context.loading = Some(key.clone());
-        self.request_remote(
-            |client| request(&client, Request::Variables),
-            move |this, result, window, cx| {
-                if this.agents.runtime_context.loading.as_ref() == Some(&key) {
-                    this.agents.runtime_context.loading = None;
-                }
-                if this.state.as_ref().map(|s| s.id.as_str()) == Some(session.as_str()) {
-                    this.agents.runtime_context.fetched = Some(key);
-                    if let Ok(Reply::Variables(vars)) = result {
-                        this.agents.runtime_context.vars = Some(RuntimeVarsCache {
-                            session,
-                            generation: vars_generation,
-                            vars,
-                        });
-                    }
-                }
-                finish(this, window, cx);
-                if let Some(detail) = &this.agents.detail {
-                    detail.update(cx, |_, cx| cx.notify());
-                }
-                cx.notify();
-            },
-            window,
-            cx,
-        );
-    }
-
-    pub(super) fn toggle_runtime_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.agents.runtime_context.enabled = !self.agents.runtime_context.enabled;
-        if self.agents.runtime_context.enabled {
-            self.refresh_runtime_context(window, cx);
-        }
-        if let Some(detail) = &self.agents.detail {
-            detail.update(cx, |_, cx| cx.notify());
-        }
-        cx.notify();
-    }
-
-    fn runtime_context_counts(&self) -> (usize, usize) {
-        let session = self.state.as_ref().map(|state| state.id.as_str());
-        let var_count = self
-            .agents
-            .runtime_context
-            .vars
-            .as_ref()
-            .filter(|cache| session == Some(cache.session.as_str()))
-            .map_or(0, |cache| cache.vars.len());
-        (var_count, self.agents.runtime_context.schema_connections)
-    }
-
-    pub(crate) fn open_inline(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let id = id.to_owned();
-        if self.active != id {
-            if self
-                .fields
-                .get(&self.active)
-                .is_some_and(|f| f.dirty(&self.active, cx))
-            {
-                self.message =
-                    Some("Apply the current edits before asking about another cell.".into());
-                cx.notify();
-                return;
-            }
-            if self.inherited_cell(&id) {
-                self.navigate_to_cell(self.row(&id), window, cx);
-            } else {
-                self.enter_now(&id, false, false, window, cx);
-            }
-        }
-        self.bind_project(window, cx);
-        self.ensure_field(&id, window, cx);
-        if !crate::appearance::Shell::pane_pinned(window) && self.shell.pane_open {
-            self.close_pane(window, cx);
-        }
-        if !self.agents.inline.as_ref().is_some_and(|i| i.cell == id) {
-            let Some(field) = self.fields.get(&id) else {
-                return;
-            };
-            let input = field.input.read(cx);
-            let selection = input.selected_text().to_string();
-            self.agents.inline = Some(Inline {
-                cell: id.clone(),
-                source: input.value().to_string(),
-                focus: cx.focus_handle(),
-                prompt: prompt("Ask about this cell…", window, cx),
-                revision: field.revision,
-                selection: (!selection.is_empty()).then_some(selection),
-                pending: None,
-                pending_submission: None,
-            });
-        }
-        self.refresh_runtime_context(window, cx);
-        self.agents
-            .inline
-            .as_ref()
-            .unwrap()
-            .prompt
-            .read(cx)
-            .focus_handle(cx)
-            .focus(window, cx);
-        cx.notify();
-    }
-
-    fn close_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(inline) = &self.agents.inline {
-            self.clear_output_preview(inline.prompt.entity_id());
-        }
-        self.agents.inline = None;
-        self.focus_active_cell(window, cx);
-        cx.notify();
-    }
-
-    fn inline_context(&self, id: &str) -> Option<TurnContext> {
-        let path = self.path.as_ref()?;
-        let cell = self.cell(id)?;
-        let session = self.state.as_ref()?.id.clone();
-        let mut uri = url::Url::from_file_path(path).ok()?;
-        let fragment = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("cell", id)
-            .append_pair("revision", &cell.revision.to_string())
-            .finish();
-        uri.set_fragment(Some(&fragment));
-        let attachments = vec![Attachment {
-            uri: uri.to_string(),
-            title: format!(
-                "{} · Cell {}",
-                path.file_name()?.to_string_lossy(),
-                self.row(id) + 1,
-            ),
-            text: cell.source.clone(),
-            session: Some(session.clone()),
-        }];
-        Some(TurnContext {
-            policy: None,
-            notebook: Some(path.clone()),
-            cell: Some(id.into()),
-            revision: Some(cell.revision),
-            attachments,
-            session: Some(session),
-        })
-    }
-
-    fn send_inline(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(i) = &self.agents.inline else { return };
-        let text = i.prompt.read(cx).value().to_string();
-        if self.publishing || i.pending.is_some() {
-            return;
-        }
-        if !self.connected() {
-            self.message = Some("Reconnect to the notebook before you ask the agent.".into());
-            cx.notify();
-            return;
-        }
-        if self.agent_config(cx).is_none() {
-            if self.has_remote_agent_choices(cx) {
-                self.message = Some("Choose a detected agent from the agent menu first.".into());
-                cx.notify();
-            } else {
-                crate::appearance::open_agent_settings(cx);
-            }
-            return;
-        }
-        if text.trim().is_empty() {
-            return;
-        }
-        if !self
-            .agents
-            .project
-            .as_ref()
-            .is_some_and(|p| p.read(cx).ready())
-        {
-            self.message = Some(
-                "The project agent is unavailable. Check the project folder and agent settings."
-                    .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let id = i.cell.clone();
-        if self.active != id {
-            self.message = Some("Select this cell again before you send the prompt.".into());
-            cx.notify();
-            return;
-        }
-        let Some(field) = self.fields.get(&id) else {
-            return;
-        };
-        let current_revision = self.cell(&id).map(|cell| cell.revision);
-        if field.input.read(cx).text() != i.source.as_str() || i.revision != current_revision {
-            self.refresh_inline_context(cx);
-            return;
-        }
-        let input = i.prompt.clone();
-        self.start_inline(&input, text, cx);
-    }
-
-    fn refresh_inline_context(&mut self, cx: &mut Context<Self>) {
-        let Some(i) = &mut self.agents.inline else {
-            return;
-        };
-        let Some(field) = self.fields.get(&i.cell) else {
-            return;
-        };
-        i.source = field.input.read(cx).value().to_string();
-        i.revision = self
-            .state
-            .as_ref()
-            .and_then(|state| state.cells.iter().find(|cell| cell.id == i.cell))
-            .map(|cell| cell.revision);
-        i.selection = None;
-        self.message = Some("The source changed. Review the current cell before sending.".into());
-        cx.notify();
-    }
-
-    fn start_inline(
-        &mut self,
-        input: &Entity<TextareaState>,
-        text: String,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(i) = self
-            .agents
-            .inline
-            .as_ref()
-            .filter(|i| &i.prompt == input && i.pending.is_none())
-        else {
-            return;
-        };
-        let Some(session) = self.state.as_ref().map(|s| s.id.clone()) else {
-            return;
-        };
-        let mut context = self.inline_context(&i.cell).unwrap_or_else(|| TurnContext {
-            session: Some(session.clone()),
-            notebook: self.path.clone(),
-            cell: i.revision.map(|_| i.cell.clone()),
-            revision: i.revision,
-            ..Default::default()
-        });
-        context.policy = Some(self.agent_policy(cx));
-        let text_to_share = i.selection.as_ref().unwrap_or(&i.source).clone();
-        let title = if i.selection.is_some() {
-            "Selection"
-        } else {
-            "Current cell"
-        };
-        if let Some(first) = context.attachments.first_mut() {
-            first.text = text_to_share;
-            first.title = title.into();
-        } else {
-            context.attachments.push(Attachment {
-                uri: "turbobook://context/current".into(),
-                title: title.into(),
-                text: text_to_share,
-                session: Some(session),
-            });
-        }
-        if let Err(reason) = self.append_output_preview(input, &mut context.attachments, cx) {
-            self.message = Some(reason.into());
-            cx.notify();
-            return;
-        }
-        if self.agents.runtime_context.enabled
-            && let Some(runtime_ctx) = self.runtime_and_schema_context(cx)
-        {
-            context.attachments.push(runtime_ctx);
-        }
-        let input_id = input.entity_id();
-        let pending_submission = PendingSubmission {
-            input: input_id,
-            prompt_version: self.prompt_version(input_id),
-            preview_version: self.current_preview_version(input_id),
-        };
-        let (Some(config), Some(project)) = (self.agent_config(cx), self.agents.project.clone())
-        else {
-            return;
-        };
-        match project.update(cx, |p, cx| p.start(None, config, text, context, false, cx)) {
-            Ok(id) => {
-                self.message = None;
-                let inline = self.agents.inline.as_mut().expect("current inline prompt");
-                inline.pending = Some(id);
-                inline.pending_submission = Some(pending_submission);
-            }
-            Err(error) => self.message = Some(error.to_string()),
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn render_agent_prompt(
-        &self,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        use crate::appearance::Shell;
-        use gpui_kit::{MouseButton, TestSupportExt as _};
-        let inline = self.agents.inline.as_ref()?;
-        let navigator = if self.project_picker_open() && Shell::navigator_pinned(window) {
-            self.shell.effective_left_width()
-        } else {
-            px(0.)
-        };
-        let agent = if self.shell.pane_open && Shell::pane_pinned(window) {
-            self.shell.effective_right_width(window)
-        } else {
-            px(0.)
-        };
-        // When the pinned sidebars leave too little room for all three modes,
-        // center the prompt across the workspace without resizing the notebook.
-        let (left, right) = if window.viewport_size().width - navigator - agent < px(394.) {
-            (px(0.), px(0.))
-        } else if crate::preferences::AgentSide::on_left(cx) {
-            (agent, navigator)
-        } else {
-            (navigator, agent)
-        };
-        let id = inline.cell.as_str();
-        let colors = Colors::from(cx);
-        let dirty = self.fields.get(id).is_some_and(|f| f.dirty(id, cx));
-        let scope = if id.is_empty() {
-            "New cell".into()
-        } else {
-            self.agent_cell_label(id)
-        };
-        let header = row()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("Turbobook Agent"),
-            )
-            .child(div().text_xs().text_color(colors.muted).child(format!(
-                "{scope}{}",
-                if dirty { " · Unapplied edits" } else { "" }
-            )))
-            .child(div().flex_1())
-            .child(
-                action("inline-close", "Esc", Self::close_inline, cx)
-                    .accessibility_label("Dismiss agent prompt"),
-            );
-        let prompt = stack()
-            .id("agent-prompt")
-            .test_support()
-            .track_focus(&inline.focus)
-            .capture_action(cx.listener(|n, _: &Escape, w, cx| {
-                cx.stop_propagation();
-                n.close_inline(w, cx);
-            }))
-            .occlude()
-            .w_full()
-            .max_w(px(560.))
-            .max_h_full()
-            .overflow_y_scroll()
-            .rounded(px(16.))
-            .shadow_lg()
-            .bg(colors.overlay)
-            .border_1()
-            .border_color(colors.ink(0.16))
-            .p_3()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(header)
-            .children(inline.selection.as_ref().map(|s| {
-                div()
-                    .truncate()
-                    .text_xs()
-                    .text_color(colors.muted)
-                    .child(format!("Selection · {s}"))
-            }))
-            .child(self.composer(&inline.prompt, Composer::Inline, None, window, cx));
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(left)
-                .right(right)
-                .occlude()
-                .flex()
-                .justify_center()
-                .items_start()
-                .pt(px(48.))
-                .px_4()
-                .pb_3()
-                .bg(gpui_kit::black().opacity(0.08))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|n, _, w, cx| n.close_inline(w, cx)),
-                )
-                .child(prompt)
-                .into_any_element(),
-        )
-    }
-
-    fn follow_link(&mut self, link: NotebookLink, window: &mut Window, cx: &mut Context<Self>) {
-        self.follow_agent_receipt(link, None, window, cx);
-    }
-
-    fn follow_agent_receipt(
-        &mut self,
-        link: NotebookLink,
-        experiment: Option<ExperimentRef>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let origin = self.agents.selected.clone().map(|target| ReviewReturn {
-            window: window.window_handle(),
-            position: self.agents.conversations.get(&target).map(|c| c.position()),
-            target,
-            receipt: self.agents.receipt_focus.clone(),
-            experiment,
-        });
-        if self.state.as_ref().is_some_and(|s| s.id == link.session)
-            || (link.notebook.is_some() && self.path == link.notebook)
-        {
-            self.agents.navigation = Some((link, origin));
-            self.finish_agent_navigation(window, cx);
-            return;
-        }
-        let Some(path) = link.notebook.clone() else {
-            self.message =
-                Some("Reconnect to the original untitled session to inspect this result.".into());
-            cx.notify();
-            return;
-        };
-        let project = self
-            .agents
-            .project
-            .as_ref()
-            .map(|p| p.read(cx).root.clone());
-        if let Some(connection) = self.remote_connection().cloned() {
-            cx.defer(move |cx| {
-                crate::open_remote_notebook_then(
-                    connection,
-                    Some(path),
-                    Some(Box::new(move |book, w, cx| {
-                        book.update(cx, |n, cx| {
-                            if let Some(root) = project {
-                                n.set_initial_project_root(root);
-                                n.bind_project(w, cx);
-                            }
-                            n.agents.navigation = Some((link, origin));
-                            n.finish_agent_navigation(w, cx);
-                        });
-                    })),
-                    cx,
-                );
-            });
-            return;
-        }
-        cx.defer(move |cx| {
-            crate::open_notebook_then(
-                path,
-                Some(Box::new(move |book, w, cx| {
-                    book.update(cx, |n, cx| {
-                        if let Some(root) = project {
-                            n.select_project(root, w, cx);
-                        }
-                        n.agents.navigation = Some((link, origin));
-                        n.finish_agent_navigation(w, cx);
-                    });
-                })),
-                cx,
-            );
-        });
-    }
-
-    pub(super) fn finish_agent_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.is_none() || self.agents.navigation.is_none() {
-            return;
-        }
-        if let Some(expected_root) = self.agents.explicit_root.clone()
-            && self.agents.project.as_ref().map(|p| &p.read(cx).root) != Some(&expected_root)
-        {
-            self.bind_project(window, cx);
-            if self.remote_connection().is_some()
-                && self.agents.project.as_ref().map(|p| &p.read(cx).root) != Some(&expected_root)
-            {
-                // Wait until the requested remote project is bound before
-                // consuming pending navigation so a delayed SSH bind cannot clear it.
-                return;
-            }
-        }
-        let Some((link, origin)) = self.agents.navigation.take() else {
-            return;
-        };
-        if link.edit.is_some() || link.run.is_some() {
-            let Some(origin) = origin else { return };
-            let back = cx.focus_handle();
-            back.focus(window, cx);
-            let edit = link.edit.clone();
-            self.agents.review = Some(Review {
-                link,
-                origin,
-                back,
-                diff: None,
-                error: None,
-                shown: 40,
-            });
-            if let Some(id) = edit {
-                self.load_diff(id, true, window, cx);
-            }
-            self.shell.tab = PaneTab::Threads;
-            self.shell.pane_open = true;
-            self.retry_failed_experiment_history(window, cx);
-            cx.notify();
-        } else if let Some(cell) = link.cell {
-            if self.cell(&cell).is_some() {
-                self.reveal_notebook_cell(&cell, window, cx);
-                self.enter(&cell, false, window, cx);
-            } else {
-                self.message = Some("This cell is no longer in the notebook.".into());
-                cx.notify();
-            }
-        }
-    }
-
-    pub(super) fn reviewing_run(&self, id: &str, _window: &Window) -> bool {
-        self.shell.tab == PaneTab::Threads
-            && self.shell.pane_open
-            && self
-                .agents
-                .review
-                .as_ref()
-                .is_some_and(|r| r.link.run.as_deref() == Some(id))
-    }
-
-    fn back_to_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(review) = self.agents.review.take() else {
-            return;
-        };
-        let origin = review.origin;
-        if origin.window == window.window_handle() || !cx.windows().contains(&origin.window) {
-            self.restore_thread(origin, window, cx);
-        } else {
-            cx.notify();
-            cx.defer(move |cx| {
-                let _ = origin.window.update(cx, |view, w, cx| {
-                    let Ok(root) = view.downcast::<Root>() else {
-                        return;
-                    };
-                    let view = root.read(cx).view().clone();
-                    let book = if let Ok(workspace) =
-                        view.clone().downcast::<crate::workspace::Workspace>()
-                    {
-                        Some(workspace.read(cx).active_notebook())
-                    } else {
-                        view.downcast::<Notebook>().ok()
-                    };
-                    let Some(book) = book else {
-                        return;
-                    };
-                    book.update(cx, |n, cx| n.restore_thread(origin, w, cx));
-                    w.activate_window();
-                });
-            });
-        }
-    }
-
-    fn restore_thread(
-        &mut self,
-        origin: ReviewReturn,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let target = origin.target;
-        self.activate_agent(target.clone(), window, cx);
-        let Some(conversation) = self.agents.conversations.get_mut(&target) else {
-            return;
-        };
-        if let Some(project) = &self.agents.project {
-            conversation.sync(&Self::conversation_turns(project.read(cx), &target));
-        }
-        if let Some(position) = origin.position {
-            conversation.restore_position(position);
-        }
-        if let Some(receipt) = origin
-            .receipt
-            .filter(|_| origin.window == window.window_handle())
-        {
-            receipt.focus.focus(window, cx);
-            self.agents.receipt_focus = Some(receipt);
-        } else {
-            conversation.focus.focus(window, cx);
-        }
-        if let Some(detail) = &self.agents.detail {
-            detail.update(cx, |_, cx| cx.notify());
-        }
-    }
-
-    fn render_agent_review(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let pending_count = self.agents.pending_reviews.len();
-        let pending_owner = self
-            .agents
-            .pending_reviews
-            .iter()
-            .rev()
-            .find_map(|r| self.review_owner(&r.item.turn, cx));
-        let review = self.agents.review.as_ref().expect("review selected");
-        let colors = Colors::from(cx);
-        let mut pane = stack().p_2().min_h_0().child(
-            action(
-                "back-to-thread",
-                "Back to thread",
-                |n, w, cx| n.back_to_thread(w, cx),
-                cx,
-            )
-            .track_focus(&review.back),
-        );
-        if pending_count > 0 {
-            let label = if pending_count == 1 {
-                "Pending proposal waiting for review".to_owned()
-            } else {
-                format!("{pending_count} pending proposals waiting for review")
-            };
-            pane = pane.child(
-                row()
-                    .id("receipt-pending-proposal-indicator")
-                    .flex_shrink_0()
-                    .justify_between()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(colors.stroke())
-                    .bg(colors.panel)
-                    .child(div().text_xs().text_color(colors.muted).child(label))
-                    .child(
-                        action(
-                            "receipt-open-pending-proposal",
-                            "Review proposal…",
-                            move |n, w, cx| {
-                                n.agents.review = None;
-                                if let Some(owner) = pending_owner.clone() {
-                                    n.select_agent(owner, w, cx);
-                                }
-                                n.shell.tab = PaneTab::Threads;
-                                n.shell.pane_open = true;
-                                cx.notify();
-                            },
-                            cx,
-                        )
-                        .primary(),
-                    ),
-            );
-        }
-        let name = link_name(&review.link);
-        if review.link.edit.is_some() {
-            pane = pane.child(format!("Applied edit · {name}"));
-            if let Some(diff) = &review.diff {
-                pane =
-                    pane.child(self.diff_view(diff, edits::DiffSurface::Review, review.shown, cx));
-            } else if let Some(error) = &review.error {
-                pane = pane.child(error.clone());
-            } else {
-                pane = pane.child("Loading change…");
-            }
-        }
-        if let Some(id) = review.link.run.clone() {
-            let experiment = review.origin.experiment.clone();
-            pane = pane.child(if experiment.is_some() {
-                format!("Explore experiment · {name}")
-            } else {
-                format!("Run · {name}")
-            });
-            let current_session = self
-                .state
-                .as_ref()
-                .is_some_and(|s| s.id == review.link.session);
-            if current_session
-                && self.runs.get(&id).is_some_and(|view| {
-                    experiment.as_ref().is_none_or(|reference| {
-                        review.link.notebook == self.path
-                            && view.run.cell.is_none()
-                            && view.run.actor == reference.actor
-                    })
-                })
-            {
-                pane = pane.child(self.run_detail(&id, Colors::from(cx), window, cx));
-            } else if let Some(reference) = experiment {
-                pane = pane.child(self.saved_experiment_detail(
-                    &reference,
-                    Colors::from(cx),
-                    window,
-                    cx,
-                ));
-            } else if current_session {
-                pane = pane.child("Waiting for the run.");
-            } else {
-                pane = pane.child("Run from an earlier Python session.");
-            }
-        }
-        pane.into_any_element()
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::runtime_context::{
+        RUNTIME_SCHEMA_CONTEXT_URI, RuntimeVarsCache, format_runtime_and_schema_attachment,
+    };
     use super::*;
-    use crate::agent_runtime::tests::ReplySaveFailure;
+    use crate::agent_runtime::{AgentRuntime, TurnEvent};
+    use crate::preferences::AdapterConfig;
     use gpui_kit::{TestAppContext, WindowHandle, size};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct ReplySaveFailure {
+        _temp: tempfile::TempDir,
+        project: PathBuf,
+        store: ThreadStore,
+        pub thread: String,
+    }
+
+    impl ReplySaveFailure {
+        fn new(block_recovery: bool) -> anyhow::Result<Self> {
+            let temp = tempfile::tempdir()?;
+            let project = temp.path().join("project");
+            std::fs::create_dir(&project)?;
+            let book = project.join("book.tb");
+            std::fs::write(&book, "{}")?;
+            let state = temp.path().join("state");
+            if block_recovery {
+                let recovery = state.join("reply-recovery");
+                std::fs::create_dir_all(&recovery)?;
+                std::fs::set_permissions(&recovery, std::fs::Permissions::from_mode(0o500))?;
+            }
+            let script = temp.path().join("fixture.py");
+            std::fs::write(
+                &script,
+                r#"import json, sys, uuid
+from pathlib import Path
+session, scope = "", Path()
+def send(msg):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **msg}) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    p = json.loads(line)
+    m, par, i = p.get("method"), p.get("params", {}), p.get("id")
+    if m == "initialize":
+        send({"id": i, "result": {"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"embeddedContext": True}}, "authMethods": []}})
+    elif m == "session/new":
+        session = str(uuid.uuid4())
+        args = par["mcpServers"][0]["args"]
+        scope = Path(args[args.index("--scope-file") + 1])
+        send({"id": i, "result": {"sessionId": session}})
+    elif m == "session/prompt":
+        text = par["prompt"][-1]["text"]
+        send({"method": "session/update", "params": {"sessionId": session, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text, "annotations": {"audience": ["user"]}}}}})
+        scope.parent.parent.chmod(0o500)
+        send({"id": i, "result": {"stopReason": "end_turn"}})
+"#,
+            )?;
+            let store = ThreadStore::at(&project, &state)?;
+            let runtime = AgentRuntime::new(store.clone(), "/usr/bin/false".into());
+            let turn = runtime.start(
+                uuid::Uuid::new_v4(),
+                AdapterConfig {
+                    cli: None,
+                    executable: "python3".into(),
+                    arguments: vec![script.display().to_string()],
+                },
+                None,
+                "unwritable history".into(),
+                TurnContext {
+                    notebook: Some(book),
+                    session: Some("kernel".into()),
+                    cell: Some("c1".into()),
+                    revision: Some(7),
+                    ..Default::default()
+                },
+                false,
+            )?;
+            loop {
+                match turn.events.recv_blocking()? {
+                    TurnEvent::Finished(status) | TurnEvent::FinishedUnsaved { status, .. } => {
+                        assert_eq!(status, TurnStatus::Complete);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Self {
+                _temp: temp,
+                project,
+                store,
+                thread: turn.id.clone(),
+            })
+        }
+
+        fn store(&self) -> ThreadStore {
+            self.store.clone()
+        }
+
+        fn project(&self) -> PathBuf {
+            self.project.clone()
+        }
+
+        fn restore_recovery(&self) -> anyhow::Result<()> {
+            let recovery = self._temp.path().join("state/reply-recovery");
+            if recovery.exists() {
+                std::fs::set_permissions(recovery, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+
+        fn reopen(&self) -> anyhow::Result<ThreadStore> {
+            ThreadStore::at(&self.project(), &self._temp.path().join("state"))
+        }
+    }
+
+    impl Drop for ReplySaveFailure {
+        fn drop(&mut self) {
+            let _ = self.restore_recovery();
+            let threads_dir = self._temp.path().join("state/threads");
+            if let Ok(entries) = std::fs::read_dir(&threads_dir) {
+                for entry in entries.flatten() {
+                    let _ = std::fs::set_permissions(
+                        entry.path(),
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+            }
+        }
+    }
 
     fn reply_window(project: Entity<Project>, cx: &mut TestAppContext) -> WindowHandle<Notebook> {
         cx.open_window(size(px(900.), px(600.)), move |window, cx| {
@@ -2766,10 +1544,11 @@ mod tests {
         let project = cx.new(|_| {
             let mut p = Project::with_threads(root.clone(), vec![]);
             let mut live = LiveTurn::fixture("turn-1", "Summarize");
-            live.status = TurnStatus::Complete;
+            live.set_test_status(TurnStatus::Complete);
             live.text = "hosted reply text".into();
-            live.unsaved = true;
-            p.live.insert(target.clone(), live);
+            let target_key = target.clone();
+            p.live.insert(target_key.clone(), live);
+            p.record_test_unsaved_live(&target_key);
             p.set_test_store(store);
             p
         });
@@ -3454,8 +2233,6 @@ mod tests {
     fn unsaved_hosted_reply_stays_protected_even_when_observer_disconnected(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use crate::agent_ui::{ConnectionState, LiveTurn};
-
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -3463,12 +2240,13 @@ mod tests {
         let target = ThreadId("hosted-oob-unsaved".into());
         let project = cx.new(|_| {
             let mut p = Project::with_threads(root.clone(), vec![]);
-            let mut live = LiveTurn::fixture("turn-oob", "Summarize");
-            live.status = TurnStatus::Complete;
-            live.text = "out-of-band completed reply".into();
-            live.unsaved = true;
-            live.connection_state = ConnectionState::Disconnected("host exited".into());
-            p.live.insert(target.clone(), live);
+            p.insert_test_unsaved_hosted_reply(
+                &target.0,
+                "turn-oob",
+                "Summarize",
+                "out-of-band completed reply",
+                TurnStatus::Complete,
+            );
             p.set_test_store(store);
             p
         });
@@ -3502,7 +2280,7 @@ mod tests {
     fn save_reply_disconnect_before_finished_guards_close_and_copies_reply(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use crate::agent_ui::{ConnectionState, LiveTurn};
+        use crate::agent_ui::LiveTurn;
 
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
@@ -3517,16 +2295,16 @@ mod tests {
             // Turn received Text + HistoryWarning::SaveReply while STILL Running,
             // then observer disconnected BEFORE Finished arrived!
             let mut live = LiveTurn::fixture(&turn_id, "Explore");
-            live.status = TurnStatus::Running;
             live.text = "unsaved reply lost on disconnect".into();
-            live.unsaved = true;
-            live.connection_state = ConnectionState::Disconnected("SSH dropped".into());
+            live.set_test_disconnected("SSH dropped", false);
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
                     .into(),
             );
-            p.live.insert(target.clone(), live);
+            let target_key = target.clone();
+            p.live.insert(target_key.clone(), live);
+            p.record_test_unsaved_live(&target_key);
             p.set_test_store(store);
             p
         });
@@ -3706,15 +2484,16 @@ sys.stdout.flush()
         let project = cx.new(|_| {
             let mut p = Project::with_threads(root.clone(), vec![]);
             let mut live = LiveTurn::fixture(&turn_id, "Explore");
-            live.status = TurnStatus::Complete;
+            live.set_test_status(TurnStatus::Complete);
             live.text = "Proposed Explore cells ready.".into();
-            live.unsaved = true;
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
                     .into(),
             );
-            p.live.insert(target.clone(), live);
+            let target_key = target.clone();
+            p.live.insert(target_key.clone(), live);
+            p.record_test_unsaved_live(&target_key);
             p.set_test_store(store);
             p
         });
@@ -4072,15 +2851,16 @@ sys.stdout.flush()
                 ],
             );
             let mut live_a = LiveTurn::fixture(&turn_a, "Explore A");
-            live_a.status = TurnStatus::Complete;
+            live_a.set_test_status(TurnStatus::Complete);
             live_a.text = "Reply A saved.".into();
-            live_a.unsaved = true;
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
                     .into(),
             );
-            p.live.insert(target_a.clone(), live_a);
+            let target_key = target_a.clone();
+            p.live.insert(target_key.clone(), live_a);
+            p.record_test_unsaved_live(&target_key);
             p.set_test_store(store);
             p
         });
@@ -4093,10 +2873,11 @@ sys.stdout.flush()
         // storage failure and lands in Project::live!
         project.update(cx, |p, _| {
             let mut live_b = LiveTurn::fixture(&turn_b, "Explore B");
-            live_b.status = TurnStatus::Complete;
+            live_b.set_test_status(TurnStatus::Complete);
             live_b.text = "Reply B saved.".into();
-            live_b.unsaved = true;
-            p.live.insert(target_b.clone(), live_b);
+            let target_key = target_b.clone();
+            p.live.insert(target_key.clone(), live_b);
+            p.record_test_unsaved_live(&target_key);
         });
 
         cx.run_until_parked();
@@ -4259,7 +3040,8 @@ sys.stdout.flush()
         assert!(project.read_with(cx, |p, _| {
             p.live
                 .get(&target)
-                .is_some_and(|l| l.status == TurnStatus::Complete && l.unsaved)
+                .is_some_and(|l| *l.status() == TurnStatus::Complete)
+                && p.is_live_unsaved(&ThreadId(thread_id.clone()))
                 && !p.busy(&target)
         }));
 
@@ -4400,10 +3182,11 @@ sys.stdout.flush()
                 (&target_b, &turn_b, "Recovered B"),
             ] {
                 let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
-                live.status = TurnStatus::Complete;
+                live.set_test_status(TurnStatus::Complete);
                 live.text = text.into();
-                live.unsaved = true;
-                p.live.insert(target.clone(), live);
+                let target_key = target.clone();
+                p.live.insert(target_key.clone(), live);
+                p.record_test_unsaved_live(&target_key);
             }
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
@@ -4526,14 +3309,8 @@ sys.stdout.flush()
                 book.agents.pending_draft = Some(remote_deleted_id.clone());
                 project.update(cx, |p, cx| {
                     let existing_row = p.thread(&existing_id).unwrap().clone();
-                    let tok1 = p.begin_list_refresh();
-                    assert!(p.reconcile_saved_threads_with_token(
-                        vec![existing_row.clone(), remote_row],
-                        &tok1,
-                        cx,
-                    ));
-                    let tok2 = p.begin_list_refresh();
-                    assert!(p.reconcile_saved_threads_with_token(vec![existing_row], &tok2, cx));
+                    p.reconcile_saved_threads(vec![existing_row.clone(), remote_row], cx);
+                    p.reconcile_saved_threads(vec![existing_row], cx);
                 });
                 book.on_project_event(&project, &ProjectEvent::Catalog, window, cx);
                 assert!(book.agents.pending_draft.is_none());
@@ -4628,10 +3405,11 @@ sys.stdout.flush()
                 (&target_b, &turn_b, "Saved B"),
             ] {
                 let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
-                live.status = TurnStatus::Complete;
+                live.set_test_status(TurnStatus::Complete);
                 live.text = text.into();
-                live.unsaved = true;
-                p.live.insert(target.clone(), live);
+                let target_key = target.clone();
+                p.live.insert(target_key.clone(), live);
+                p.record_test_unsaved_live(&target_key);
             }
             p.set_test_store(store);
             p
@@ -4770,10 +3548,11 @@ sys.stdout.flush()
                 (&target_b, &turn_b, "Saved delayed B"),
             ] {
                 let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
-                live.status = TurnStatus::Complete;
+                live.set_test_status(TurnStatus::Complete);
                 live.text = text.into();
-                live.unsaved = true;
-                p.live.insert(target.clone(), live);
+                let target_key = target.clone();
+                p.live.insert(target_key.clone(), live);
+                p.record_test_unsaved_live(&target_key);
             }
             p.set_test_store(store);
             p
@@ -4785,8 +3564,7 @@ sys.stdout.flush()
         cx.update(crate::close_all_windows);
         // Remote deletion of Thread A arrives via an accepted complete list before close returns!
         project.update(cx, |p, cx| {
-            let del_tok = p.begin_list_refresh();
-            assert!(p.reconcile_saved_threads_with_token(vec![running_b.clone()], &del_tok, cx,));
+            p.reconcile_saved_threads(vec![running_b.clone()], cx);
             assert!(p.thread(&thread_a).is_none());
             assert!(p.is_thread_deleted(&thread_a));
         });
@@ -4903,10 +3681,11 @@ sys.stdout.flush()
                 (&target_b, &turn_b, "Saved B"),
             ] {
                 let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
-                live.status = TurnStatus::Complete;
+                live.set_test_status(TurnStatus::Complete);
                 live.text = text.into();
-                live.unsaved = true;
-                p.live.insert(target.clone(), live);
+                let target_key = target.clone();
+                p.live.insert(target_key.clone(), live);
+                p.record_test_unsaved_live(&target_key);
             }
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
@@ -5037,10 +3816,11 @@ sys.stdout.flush()
                 ],
             );
             let mut live_a = crate::agent_ui::LiveTurn::fixture(&turn_a, "Explore");
-            live_a.status = TurnStatus::Complete;
+            live_a.set_test_status(TurnStatus::Complete);
             live_a.text = "First unsaved reply A".into();
-            live_a.unsaved = true;
-            p.live.insert(target_a.clone(), live_a);
+            let target_key = target_a.clone();
+            p.live.insert(target_key.clone(), live_a);
+            p.record_test_unsaved_live(&target_key);
             p.set_test_store(store);
             p
         });
@@ -5065,10 +3845,11 @@ sys.stdout.flush()
         // WHILE the prompt for Reply A is open, a SECOND unsaved hosted reply B arrives!
         project.update(cx, |p, _| {
             let mut live_b = crate::agent_ui::LiveTurn::fixture(&turn_b, "Follow up");
-            live_b.status = TurnStatus::Complete;
+            live_b.set_test_status(TurnStatus::Complete);
             live_b.text = "Second newly arrived reply B".into();
-            live_b.unsaved = true;
-            p.live.insert(target_b.clone(), live_b);
+            let target_key = target_b.clone();
+            p.live.insert(target_key.clone(), live_b);
+            p.record_test_unsaved_live(&target_key);
         });
 
         // Clicking Discard & Close MUST clear ONLY Reply A and re-prompt for Reply B without
@@ -5099,6 +3880,7 @@ sys.stdout.flush()
         project.update(cx, |p, _| {
             let live_b = p.live.get_mut(&target_b).unwrap();
             live_b.text = "Second newly arrived reply B (updated)".into();
+            p.record_test_unsaved_live(&target_b);
         });
         cx.simulate_prompt_answer("Discard & Close");
         cx.run_until_parked();
@@ -5212,10 +3994,11 @@ sys.stdout.flush()
                 (&target_b, &turn_b, "Unsaved reply B (host failed)"),
             ] {
                 let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
-                live.status = TurnStatus::Complete;
+                live.set_test_status(TurnStatus::Complete);
                 live.text = text.into();
-                live.unsaved = true;
-                p.live.insert(target.clone(), live);
+                let target_key = target.clone();
+                p.live.insert(target_key.clone(), live);
+                p.record_test_unsaved_live(&target_key);
             }
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
@@ -5227,8 +4010,7 @@ sys.stdout.flush()
         });
         // Mark Thread A as remotely deleted while preserving its unsaved reply alongside Thread B.
         project.update(cx, |p, cx| {
-            let tok = p.begin_list_refresh();
-            assert!(p.reconcile_saved_threads_with_token(vec![running_b.clone()], &tok, cx));
+            p.reconcile_saved_threads(vec![running_b.clone()], cx);
             assert!(p.thread(&thread_a).is_none());
             assert!(p.is_thread_deleted(&thread_a));
             assert_eq!(p.unsaved_hosted_replies().len(), 2);
@@ -5285,12 +4067,13 @@ sys.stdout.flush()
         // clears ONLY the 2 confirmed replies (A and B), preserves Thread A's remote deletion,
         // keeps the window open, and re-prompts with singular copy for Reply C.
         project.update(cx, |p, _| {
-            p.threads.push(running_c);
+            p.threads_mut().push(running_c);
             let mut live_c = crate::agent_ui::LiveTurn::fixture(&turn_c, "Follow up");
-            live_c.status = TurnStatus::Complete;
+            live_c.set_test_status(TurnStatus::Complete);
             live_c.text = "Unsaved reply C (arrived late)".into();
-            live_c.unsaved = true;
-            p.live.insert(target_c.clone(), live_c);
+            let target_key = target_c.clone();
+            p.live.insert(target_key.clone(), live_c);
+            p.record_test_unsaved_live(&target_key);
         });
 
         cx.simulate_prompt_answer("Discard All & Close");

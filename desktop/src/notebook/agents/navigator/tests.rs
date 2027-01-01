@@ -145,11 +145,13 @@ fn picker_restores_source_focus_and_selection_stays_in_its_window(cx: &mut TestA
                 let mut project =
                     Project::with_threads("/project".into(), vec![thread(0), cell_thread]);
                 let mut awaiting = LiveTurn::fixture("inline", "Review this cell");
-                awaiting.permissions.push(crate::agent_ui::Permission {
-                    id: "grant".into(),
-                    title: "Allow work?".into(),
-                    choices: vec![],
-                });
+                awaiting
+                    .permissions_mut()
+                    .push(crate::agent_ui::Permission {
+                        id: "grant".into(),
+                        title: "Allow work?".into(),
+                        choices: vec![],
+                    });
                 project.live.insert(inline.clone(), awaiting);
                 project
             })
@@ -539,7 +541,7 @@ fn compact_agent_pane_keeps_permission_choices_and_header_controls_reachable(
     cx.update(|cx| {
         project.update(cx, |project, cx| {
             let mut live = LiveTurn::fixture("turn", "Inspect the notebook");
-            live.permissions.push(crate::agent_ui::Permission {
+            live.permissions_mut().push(crate::agent_ui::Permission {
                 id: "request".into(),
                 title: "Allow reading this notebook file?".into(),
                 choices: decisions[..4]
@@ -887,7 +889,7 @@ fn closed_panels_expose_permission_and_scratch_decisions(cx: &mut TestAppContext
     cx.update(|cx| {
         project.update(cx, |project, cx| {
             let mut live = LiveTurn::fixture("turn", "Inspect the notebook");
-            live.permissions.push(crate::agent_ui::Permission {
+            live.permissions_mut().push(crate::agent_ui::Permission {
                 id: "ask".into(),
                 title: "Read the file?".into(),
                 choices: vec![],
@@ -920,7 +922,7 @@ fn closed_panels_expose_permission_and_scratch_decisions(cx: &mut TestAppContext
         .unwrap();
     cx.update(|cx| {
         project.update(cx, |p, cx| {
-            p.live.get_mut(&target).unwrap().permissions.clear();
+            p.live.get_mut(&target).unwrap().permissions_mut().clear();
             p.turn_changed(&target, true, cx);
         })
     });
@@ -1213,7 +1215,7 @@ fn quick_prompt_floats_over_the_page_and_dismisses_without_a_turn(cx: &mut TestA
             .update(cx, |n, w, cx| {
                 assert!(n.agents.inline.is_none());
                 assert!(find(w, &[], &"agent-prompt".into()).is_none());
-                assert!(project.read(cx).threads.is_empty());
+                assert!(project.read(cx).threads().is_empty());
                 assert_eq!(n.active, "cell");
             })
             .unwrap();
@@ -1366,7 +1368,7 @@ fn agent_menu_preserves_the_prompt_and_existing_thread_identity(cx: &mut TestApp
             assert_eq!(n.agent_config(cx).unwrap().cli, Some(CliAgent::Claude));
             let prompt = &n.agents.inline.as_ref().unwrap().prompt;
             assert_eq!(prompt.read(cx).value().as_ref(), "Compare checkpoints");
-            assert_eq!(project.read(cx).threads[0].agent, thread(0).agent);
+            assert_eq!(project.read(cx).threads()[0].agent, thread(0).agent);
         })
         .unwrap();
 }
