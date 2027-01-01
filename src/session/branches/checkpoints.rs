@@ -1038,6 +1038,9 @@ impl Session {
             // returning!
             if write_attempted && write_replaced {
                 let committed_state = (|| -> Result<Option<Family>> {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        anyhow::bail!("checkpoint download timed out before catalog verification");
+                    }
                     let _lock = self.branch.transaction_with_deadline(deadline)?;
                     let family = self.branch.read()?;
                     if family

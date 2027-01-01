@@ -26121,10 +26121,18 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             let _held = storage::lock(&lock_for_thread).unwrap();
             let _ = release_rx.recv();
         });
+        let deadline = Instant::now() + Duration::from_millis(150);
         storage::inject_post_persist_sync_fault_with_hook(family_path.clone(), move || {
             let _ = trigger_tx.send(());
             let _ = entered_rx.recv();
-            thread::sleep(Duration::from_millis(60));
+            // Sleep past `deadline` (and long enough for `holder` to queue on `family.lock`)
+            // so the post-replace verification check fails deterministically regardless of OS
+            // `flock()` wakeup ordering.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep((remaining + Duration::from_millis(25)).max(Duration::from_millis(60)));
+            while Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
         });
 
         let reply = session.finish_async_download(
@@ -26132,7 +26140,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             Some(op_id),
             serde_json::json!({"checkpoint_id": cp_id}),
             None,
-            Some(Instant::now() + Duration::from_millis(180)),
+            Some(deadline),
         );
         assert!(
             matches!(reply, Reply::Error { .. }),
