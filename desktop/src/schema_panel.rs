@@ -641,7 +641,7 @@ impl Notebook {
         if self.block_if_destructive_drive_pull_active("adding a SQL cell", cx) {
             return;
         }
-        self.pending_delete = false;
+        self.clear_pending_chord();
         self.publish_and_run(
             false,
             Box::new(move |this, window, cx| {

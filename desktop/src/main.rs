@@ -131,13 +131,6 @@ struct Documents {
 
 impl Global for Documents {}
 
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StoredRecentEntry {
-    path: PathBuf,
-    opened_at: String,
-}
-
 pub(crate) fn saved_recent_notebooks(cx: &App) -> Vec<PathBuf> {
     let mut paths = turbobook::client::recent().unwrap_or_default();
     if let Some(docs) = cx.try_global::<Documents>() {
@@ -150,77 +143,6 @@ pub(crate) fn saved_recent_notebooks(cx: &App) -> Vec<PathBuf> {
     paths
 }
 
-fn rewrite_stored_recent_notebooks(replacements: &[(PathBuf, PathBuf)]) -> anyhow::Result<bool> {
-    use std::{
-        collections::{HashMap, HashSet},
-        fs::{self, OpenOptions},
-        os::unix::fs::OpenOptionsExt as _,
-    };
-
-    if replacements.is_empty() {
-        return Ok(false);
-    }
-    let map: HashMap<&Path, &Path> = replacements
-        .iter()
-        .map(|(old, new)| (old.as_path(), new.as_path()))
-        .collect();
-    let state = turbobook::storage::state_dir()?;
-    let index = state.join("native-recent.json");
-    if !index.exists() {
-        // Materialize legacy recent list if present before rewriting.
-        let _ = turbobook::client::recent();
-        if !index.exists() {
-            return Ok(false);
-        }
-    }
-    fs::create_dir_all(&state)?;
-    let lock_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(state.join("native-recent.lock"))?;
-    let lock_deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
-    loop {
-        match lock_file.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) => {
-                if std::time::Instant::now() >= lock_deadline {
-                    anyhow::bail!("native-recent.lock is busy");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
-        }
-    }
-    let raw = fs::read(&index)?;
-    let entries: Vec<StoredRecentEntry> = serde_json::from_slice(&raw)?;
-    let mut changed = false;
-    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(entries.len());
-    let mut updated: Vec<StoredRecentEntry> = Vec::with_capacity(entries.len());
-    for mut entry in entries {
-        if let Some(&replacement) = map.get(entry.path.as_path())
-            && replacement != entry.path
-        {
-            entry.path = replacement.to_path_buf();
-            changed = true;
-        }
-        if seen.insert(entry.path.clone()) {
-            updated.push(entry);
-        } else {
-            changed = true;
-        }
-    }
-    if changed {
-        updated.truncate(20);
-        let mut bytes = serde_json::to_vec_pretty(&updated)?;
-        bytes.push(b'\n');
-        turbobook::storage::write_atomic(&index, &bytes)?;
-    }
-    Ok(changed)
-}
-
 pub(crate) fn replace_recent_notebooks(
     persisted_replacements: &[(PathBuf, PathBuf)],
     in_memory_overrides: &[(PathBuf, PathBuf)],
@@ -230,7 +152,7 @@ pub(crate) fn replace_recent_notebooks(
     let (persisted_ok, vacated_paths) = if persisted_replacements.is_empty() {
         (true, Vec::new())
     } else {
-        match rewrite_stored_recent_notebooks(persisted_replacements) {
+        match turbobook::client::rewrite_recent_atomic(persisted_replacements) {
             Ok(_) => (
                 true,
                 persisted_replacements

@@ -135,7 +135,7 @@ impl Notebook {
 
     pub(crate) fn can_delete_variable(&self) -> bool {
         self.connected()
-            && self.pending_destructive_pull.is_none()
+            && !self.has_pending_destructive_pull()
             && self
                 .positions_index_after_active()
                 .is_none_or(|index| index >= self.inherited_count())
@@ -247,7 +247,7 @@ impl Notebook {
         let can_delete = self.can_delete_variable();
         let delete_disabled_tip = if !self.connected() {
             "Reconnect to Python to insert a deletion cell"
-        } else if self.pending_destructive_pull.is_some() {
+        } else if self.has_pending_destructive_pull() {
             "Wait for the Google Drive pull to finish before inserting a deletion cell"
         } else {
             "Select the last inherited cell or a branch cell to insert a deletion cell"
@@ -755,7 +755,7 @@ mod tests {
                 // both before confirmation prompt AND on direct dispatch!
                 let confirm = book.capture_drive_pull_confirm().unwrap();
                 book.sync_notebook_with_drive(false, true, w, cx);
-                assert!(book.pending_drive_pull_confirm.is_none());
+                assert!(book.drive_sync.pending_pull_confirm().is_none());
                 assert!(
                     book.message
                         .as_deref()
@@ -805,7 +805,7 @@ mod tests {
                 let confirm2 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
                 assert_eq!(book.test_drive_sync_requests.len(), 1);
-                assert!(book.pending_destructive_pull.is_some());
+                assert!(book.has_pending_destructive_pull());
                 assert!(
                     !book.can_delete_variable(),
                     "Insert deletion cell action must be disabled while destructive Drive pull is active"

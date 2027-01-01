@@ -118,6 +118,37 @@ fn live_preference_project_roots(cx: &App) -> Vec<PathBuf> {
         .collect()
 }
 
+struct ResolvedRestoreBatch {
+    tab_path_query_ix: Vec<Option<usize>>,
+    tab_project_query_ix: Vec<Option<usize>>,
+    active_project_query_ix: Option<usize>,
+    active_tab_query_ix: Option<usize>,
+    collapsed_query_start: usize,
+    project_folders_query_start: usize,
+    recent_paths_query_start: usize,
+    results: Vec<Option<crate::bookmarks::ResolvedSavedPath>>,
+}
+
+impl ResolvedRestoreBatch {
+    fn take(&mut self, index: usize, label: &str) -> crate::bookmarks::ResolvedSavedPath {
+        self.results[index]
+            .take()
+            .unwrap_or_else(|| panic!("batch result for {label}"))
+    }
+}
+
+struct MigratedProjectFolders {
+    scopes: HashMap<PathBuf, ScopeGuard>,
+    live_roots: Vec<PathBuf>,
+    any_migrated: bool,
+}
+
+struct RestoreTabOptions {
+    chrome: ChromeState,
+    offline: bool,
+    workspace_weak: gpui_kit::WeakEntity<Workspace>,
+}
+
 pub(crate) struct Workspace {
     tabs: Vec<TabEntry>,
     active: usize,
@@ -335,22 +366,51 @@ impl Workspace {
             left_width: state.left_sidebar_width,
             right_width: state.right_sidebar_width,
         };
-        let workspace_weak = cx.entity().downgrade();
-        let mut tabs = Vec::new();
-        let mut seen_paths: Vec<PathBuf> = Vec::new();
-        let mut next_id = 1_u64;
-        let mut last_tab_by_project = HashMap::new();
-        let mut any_migrated = false;
-        let mut outcome = ColdLaunchOutcome::default();
-
-        // Resolve ALL saved workspace tabs, projects, active/collapsed state, remembered
-        // project folders, AND Open Recent paths against ONE immutable bookmark snapshot
-        // BEFORE committing bookmark renewals or recording any explicit cold-launch paths.
-        // Otherwise resolving a rename chain (e.g. A open, B recent-only -> B -> C, A -> B)
-        // or an explicit launch at a reused path overwrites the second saved bookmark before
-        // it is resolved!
         let saved_project_folders = Preferences::current(cx).project_folders;
         let saved_recent_paths = crate::saved_recent_notebooks(cx);
+
+        // Enforce strict 4-phase Store restore ordering:
+        // 1. Resolve all saved paths against ONE immutable bookmark snapshot.
+        // 2. Migrate `native-recent.json` under lock, then commit Phase-2 vacated keys.
+        // 3. Migrate remembered project folders & retain live scopes/roots.
+        // 4. Restore saved tabs, collapsed/active state, and explicit cold-launch paths.
+        let mut batch =
+            Self::resolve_restore_batch(&state, &saved_project_folders, &saved_recent_paths, cx);
+        Self::migrate_saved_recent_notebooks(&mut batch, &saved_recent_paths, cx);
+        let migrated_projects =
+            Self::migrate_saved_project_folders(&mut batch, &saved_project_folders, cx);
+        let (mut this, outcome, any_migrated, had_launch_paths, retained_saved_scopes) =
+            Self::restore_tabs_and_launches(
+                state,
+                batch,
+                migrated_projects,
+                launch_paths,
+                RestoreTabOptions {
+                    chrome,
+                    offline,
+                    workspace_weak: cx.entity().downgrade(),
+                },
+                window,
+                cx,
+            );
+        let projects_migrated = this.ensure_project_bookmarks(cx);
+        drop(retained_saved_scopes);
+        if (had_launch_paths || any_migrated || projects_migrated) && !offline {
+            this.persist_state(cx);
+        }
+        this.update_window_title(window, cx);
+        (this, outcome)
+    }
+
+    /// Phase 1: Resolve all saved workspace tabs, projects, active/collapsed state,
+    /// remembered project folders, and Open Recent paths against ONE immutable bookmark
+    /// snapshot before committing any renewals or recording explicit cold-launch paths.
+    fn resolve_restore_batch(
+        state: &WorkspaceState,
+        saved_project_folders: &[PathBuf],
+        saved_recent_paths: &[PathBuf],
+        cx: &mut App,
+    ) -> ResolvedRestoreBatch {
         let mut batch_queries = Vec::new();
         let mut tab_path_query_ix: Vec<Option<usize>> = Vec::with_capacity(state.open_tabs.len());
         let mut tab_project_query_ix: Vec<Option<usize>> =
@@ -413,7 +473,7 @@ impl Workspace {
             });
         }
         let project_folders_query_start = batch_queries.len();
-        for raw_root in &saved_project_folders {
+        for raw_root in saved_project_folders {
             batch_queries.push(crate::bookmarks::SavedBatchQuery {
                 path: raw_root.clone(),
                 acquire_scope: true,
@@ -421,34 +481,46 @@ impl Workspace {
             });
         }
         let recent_paths_query_start = batch_queries.len();
-        for raw_recent in &saved_recent_paths {
+        for raw_recent in saved_recent_paths {
             batch_queries.push(crate::bookmarks::SavedBatchQuery {
                 path: raw_recent.clone(),
                 acquire_scope: false,
                 defer_key_reuse: true,
             });
         }
+        let results = crate::bookmarks::resolve_saved_batch(&batch_queries, cx)
+            .into_iter()
+            .map(Some)
+            .collect();
+        ResolvedRestoreBatch {
+            tab_path_query_ix,
+            tab_project_query_ix,
+            active_project_query_ix,
+            active_tab_query_ix,
+            collapsed_query_start,
+            project_folders_query_start,
+            recent_paths_query_start,
+            results,
+        }
+    }
 
-        let mut batch_results: Vec<Option<crate::bookmarks::ResolvedSavedPath>> =
-            crate::bookmarks::resolve_saved_batch(&batch_queries, cx)
-                .into_iter()
-                .map(Some)
-                .collect();
-
-        // Two-phase durability ordering: Phase 1 (`resolve_saved_batch`) persisted
-        // non-clobbering destinations (e.g. C) while keeping un-migrated recent keys (e.g. B)
-        // intact on disk. Durably rewrite `native-recent.json` under `native-recent.lock`
-        // FIRST, and ONLY AFTER durable persistence succeeds, run Phase 2
-        // (`finalize_vacated_bookmark_keys`) to commit deferred key reuses (e.g. A -> B)!
+    /// Phase 2: Durably rewrite `native-recent.json` under `native-recent.lock` BEFORE
+    /// running bookmark Phase-2 (`finalize_vacated_bookmark_keys`) to commit deferred key reuses.
+    fn migrate_saved_recent_notebooks(
+        batch: &mut ResolvedRestoreBatch,
+        saved_recent_paths: &[PathBuf],
+        cx: &mut App,
+    ) {
         let mut resolved_recent_pairs: Vec<(PathBuf, PathBuf)> =
             Vec::with_capacity(saved_recent_paths.len());
         for (offset, raw_recent) in saved_recent_paths.iter().enumerate() {
-            let resolved_entry = batch_results[recent_paths_query_start + offset]
-                .take()
-                .expect("batch result for saved recent notebook");
+            let resolved_entry = batch.take(
+                batch.recent_paths_query_start + offset,
+                "saved recent notebook",
+            );
             resolved_recent_pairs.push((raw_recent.clone(), resolved_entry.resolved));
         }
-        let mut remaining_recent_paths = saved_recent_paths.clone();
+        let mut remaining_recent_paths = saved_recent_paths.to_vec();
         let mut remaining_pairs: Vec<(PathBuf, PathBuf)> = resolved_recent_pairs
             .into_iter()
             .filter(|(raw, live)| live != raw)
@@ -489,66 +561,97 @@ impl Workspace {
                 break;
             }
         }
+    }
 
-        // Migrate remembered project folders atomically first so `resolve_project` sees the
-        // updated folder roots, and retain their acquired scopes directly in `project_scopes`.
-        // When bookmark (or preferences) persistence fails, keep the first batch's resolved
-        // live roots separately in `resolved_project_folders` so access & discovery preserve
-        // every folder (even across rename chains) without losing persisted identities.
-        let mut initial_project_scopes: HashMap<PathBuf, ScopeGuard> = HashMap::new();
-        let mut initial_resolved_projects: HashMap<PathBuf, PathBuf> = HashMap::new();
-        let mut initial_live_project_roots: Vec<PathBuf> =
+    /// Phase 3: Atomically migrate remembered project folders and retain acquired scopes +
+    /// live resolved roots so tab restoration sees the updated folder roots.
+    fn migrate_saved_project_folders(
+        batch: &mut ResolvedRestoreBatch,
+        saved_project_folders: &[PathBuf],
+        cx: &mut App,
+    ) -> MigratedProjectFolders {
+        let mut scopes: HashMap<PathBuf, ScopeGuard> = HashMap::new();
+        let mut unresolved_overrides: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let mut live_roots: Vec<PathBuf> = Vec::with_capacity(saved_project_folders.len());
+        let mut resolved_pairs: Vec<(PathBuf, PathBuf)> =
             Vec::with_capacity(saved_project_folders.len());
-        let mut resolved_project_pairs: Vec<(PathBuf, PathBuf)> =
-            Vec::with_capacity(saved_project_folders.len());
-        let mut project_replacements: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut replacements: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (offset, raw_root) in saved_project_folders.iter().enumerate() {
-            let resolved_entry = batch_results[project_folders_query_start + offset]
-                .take()
-                .expect("batch result for saved project folder");
+            let resolved_entry = batch.take(
+                batch.project_folders_query_start + offset,
+                "saved project folder",
+            );
             let resolved = resolved_entry.resolved;
-            if !initial_live_project_roots
-                .iter()
-                .any(|existing| existing == &resolved)
-            {
-                initial_live_project_roots.push(resolved.clone());
+            if !live_roots.iter().any(|existing| existing == &resolved) {
+                live_roots.push(resolved.clone());
             }
-            resolved_project_pairs.push((raw_root.clone(), resolved.clone()));
+            resolved_pairs.push((raw_root.clone(), resolved.clone()));
             if resolved != *raw_root {
                 if crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
-                    project_replacements.push((raw_root.clone(), resolved.clone()));
+                    replacements.push((raw_root.clone(), resolved.clone()));
                 } else {
-                    initial_resolved_projects.insert(raw_root.clone(), resolved.clone());
+                    unresolved_overrides.insert(raw_root.clone(), resolved.clone());
                 }
             }
             if let Some(guard) = resolved_entry.scope {
-                initial_project_scopes.insert(resolved, guard);
+                scopes.insert(resolved, guard);
             }
         }
-        filter_unpinned_project_replacements(&saved_project_folders, &mut project_replacements);
-        for (raw_root, live) in resolved_project_pairs {
-            if live != raw_root && !project_replacements.iter().any(|(old, _)| old == &raw_root) {
-                initial_resolved_projects.insert(raw_root, live);
+        filter_unpinned_project_replacements(saved_project_folders, &mut replacements);
+        for (raw_root, live) in resolved_pairs {
+            if live != raw_root && !replacements.iter().any(|(old, _)| old == &raw_root) {
+                unresolved_overrides.insert(raw_root, live);
             }
         }
-        if !project_replacements.is_empty() {
-            if let Err(error) = Preferences::current(cx).replace_projects(&project_replacements, cx)
-            {
+        let mut any_migrated = false;
+        if !replacements.is_empty() {
+            if let Err(error) = Preferences::current(cx).replace_projects(&replacements, cx) {
                 eprintln!("Turbobook project bookmark migration: {error:#}");
-                for (raw_root, resolved) in project_replacements {
-                    initial_resolved_projects.insert(raw_root, resolved);
+                for (raw_root, resolved) in replacements {
+                    unresolved_overrides.insert(raw_root, resolved);
                 }
             } else {
                 any_migrated = true;
             }
         }
-        if !initial_resolved_projects.is_empty() {
+        if !unresolved_overrides.is_empty() {
             with_shared_resolved_projects(cx, |shared| {
-                for (pref_root, live_root) in initial_resolved_projects {
+                for (pref_root, live_root) in unresolved_overrides {
                     shared.insert(pref_root, live_root);
                 }
             });
         }
+        MigratedProjectFolders {
+            scopes,
+            live_roots,
+            any_migrated,
+        }
+    }
+
+    /// Phase 4: Restore saved tabs, collapsed/active state, and explicit cold-launch paths
+    /// after all saved bookmark migrations have completed.
+    fn restore_tabs_and_launches(
+        state: WorkspaceState,
+        mut batch: ResolvedRestoreBatch,
+        migrated_projects: MigratedProjectFolders,
+        launch_paths: Vec<LaunchPath>,
+        options: RestoreTabOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Self, ColdLaunchOutcome, bool, bool, Vec<ScopeGuard>) {
+        let RestoreTabOptions {
+            chrome,
+            offline,
+            workspace_weak,
+        } = options;
+        let mut tabs = Vec::new();
+        let mut seen_paths: Vec<PathBuf> = Vec::new();
+        let mut next_id = 1_u64;
+        let mut last_tab_by_project = HashMap::new();
+        let mut any_migrated = migrated_projects.any_migrated;
+        let mut outcome = ColdLaunchOutcome::default();
+        let initial_project_scopes = migrated_projects.scopes;
+        let initial_live_project_roots = migrated_projects.live_roots;
 
         for (tab_ix, saved) in state.open_tabs.iter().enumerate() {
             if let Some(remote) = &saved.remote {
@@ -579,13 +682,12 @@ impl Workspace {
                 });
                 continue;
             }
-            let (Some(raw_path), Some(path_ix)) = (saved.path.as_ref(), tab_path_query_ix[tab_ix])
+            let (Some(raw_path), Some(path_ix)) =
+                (saved.path.as_ref(), batch.tab_path_query_ix[tab_ix])
             else {
                 continue;
             };
-            let resolved_file = batch_results[path_ix]
-                .take()
-                .expect("batch result for saved tab path");
+            let resolved_file = batch.take(path_ix, "saved tab path");
             let (path, file_scope) = (resolved_file.resolved, resolved_file.scope);
             if path != *raw_path && crate::bookmarks::has_persisted_bookmark(&path, cx) {
                 any_migrated = true;
@@ -604,11 +706,9 @@ impl Workspace {
             let explicit_project = saved
                 .project
                 .as_ref()
-                .zip(tab_project_query_ix[tab_ix])
+                .zip(batch.tab_project_query_ix[tab_ix])
                 .and_then(|(dir, proj_ix)| {
-                    let entry = batch_results[proj_ix]
-                        .take()
-                        .expect("batch result for saved tab project");
+                    let entry = batch.take(proj_ix, "saved tab project");
                     let (resolved, guard) = (entry.resolved, entry.scope);
                     if resolved != *dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
                         any_migrated = true;
@@ -671,11 +771,9 @@ impl Workspace {
         let resolved_state_active_project = state
             .active_project
             .as_ref()
-            .zip(active_project_query_ix)
+            .zip(batch.active_project_query_ix)
             .and_then(|(dir, ix)| {
-                let entry = batch_results[ix]
-                    .take()
-                    .expect("batch result for active_project");
+                let entry = batch.take(ix, "active_project");
                 let (resolved, guard) = (entry.resolved, entry.scope);
                 if resolved != *dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
                     any_migrated = true;
@@ -684,11 +782,8 @@ impl Workspace {
             });
 
         let resolved_active_tab_path = state.active_tab_path.as_ref().map(|target| {
-            if let Some(ix) = active_tab_query_ix {
-                let remapped = batch_results[ix]
-                    .take()
-                    .expect("batch result for active_tab_path")
-                    .resolved;
+            if let Some(ix) = batch.active_tab_query_ix {
+                let remapped = batch.take(ix, "active_tab_path").resolved;
                 if remapped != *target && crate::bookmarks::has_persisted_bookmark(&remapped, cx) {
                     any_migrated = true;
                 }
@@ -704,9 +799,7 @@ impl Workspace {
             .into_iter()
             .enumerate()
             .map(|(offset, dir)| {
-                let entry = batch_results[collapsed_query_start + offset]
-                    .take()
-                    .expect("batch result for collapsed_projects");
+                let entry = batch.take(batch.collapsed_query_start + offset, "collapsed_projects");
                 let (resolved, guard) = (entry.resolved, entry.scope);
                 if resolved != dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
                     any_migrated = true;
@@ -889,7 +982,7 @@ impl Workspace {
                 .or_insert_with(|| guard.clone());
         }
 
-        let mut this = Self {
+        let workspace = Self {
             tabs,
             active,
             active_project,
@@ -902,13 +995,13 @@ impl Workspace {
             #[cfg(test)]
             offline,
         };
-        let projects_migrated = this.ensure_project_bookmarks(cx);
-        drop(retained_saved_scopes);
-        if (had_launch_paths || any_migrated || projects_migrated) && !offline {
-            this.persist_state(cx);
-        }
-        this.update_window_title(window, cx);
-        (this, outcome)
+        (
+            workspace,
+            outcome,
+            any_migrated,
+            had_launch_paths,
+            retained_saved_scopes,
+        )
     }
 
     fn create_tab_notebook(

@@ -3,6 +3,13 @@
 use super::*;
 use turbobook::protocol::{BlockAction, Cursor, Outcome};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingChord {
+    Delete,
+    Yank,
+    Fold,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Destination {
     Stay,
@@ -39,6 +46,7 @@ pub(crate) struct Controls {
     block: Option<PendingBlock>,
     pub advance: usize,
     pub reading: Option<Pixels>,
+    pub(crate) pending_chord: Option<PendingChord>,
     layout: Option<LayoutAnchor>,
     #[cfg(feature = "scroll-benchmark")]
     pub(super) benchmark_started: bool,
@@ -69,9 +77,7 @@ impl Notebook {
     }
 
     pub(crate) fn cancel_cell_keys(&mut self) {
-        self.pending_delete = false;
-        self.pending_yank = false;
-        self.pending_fold = false;
+        self.clear_pending_chord();
         self.controls.anchor = None;
         self.controls.advance = 0;
     }

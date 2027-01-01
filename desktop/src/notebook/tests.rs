@@ -1368,7 +1368,7 @@ fn failed_and_unconfirmed_saves_keep_the_window_open(cx: &mut TestAppContext) {
             .update(cx, |book, window, cx| {
                 let attempt_id = book.begin_close_attempt();
                 book.saved(outcome, Some(attempt_id), window, cx);
-                assert!(!book.close_after_draft);
+                assert!(!book.close.is_awaiting_draft_clear());
                 assert_eq!(book.message.as_deref(), Some(expected));
             })
             .unwrap();
@@ -1801,19 +1801,21 @@ fn cell_nav_shortcuts_handle_a_b_dd_move_duplicate_and_kind_toggle(cx: &mut Test
     window
         .update(cx, |notebook, window, _| {
             assert!(notebook.focus.is_focused(window));
-            assert!(!notebook.pending_delete);
+            assert!(!notebook.is_pending_chord(PendingChord::Delete));
         })
         .unwrap();
 
     // First 'd' arms pending_delete; a different key cancels it.
     cx.simulate_keystrokes(*window, "d");
     window
-        .update(cx, |notebook, _, _| assert!(notebook.pending_delete))
+        .update(cx, |notebook, _, _| {
+            assert!(notebook.is_pending_chord(PendingChord::Delete))
+        })
         .unwrap();
     cx.simulate_keystrokes(*window, "j");
     window
         .update(cx, |notebook, _, _| {
-            assert!(!notebook.pending_delete);
+            assert!(!notebook.is_pending_chord(PendingChord::Delete));
             assert_eq!(notebook.active, "second");
         })
         .unwrap();
@@ -1822,7 +1824,7 @@ fn cell_nav_shortcuts_handle_a_b_dd_move_duplicate_and_kind_toggle(cx: &mut Test
     cx.simulate_keystrokes(*window, "d d");
     window
         .update(cx, |notebook, _, _| {
-            assert!(!notebook.pending_delete);
+            assert!(!notebook.is_pending_chord(PendingChord::Delete));
             assert!(notebook.message.is_some());
             notebook.message = None;
         })
@@ -2291,7 +2293,7 @@ fn cell_collapse_yank_paste_split_merge_and_export_ergonomics(cx: &mut TestAppCo
     window
         .update(cx, |n, _, _| {
             assert!(n.is_cell_collapsed("cell"));
-            assert!(!n.pending_fold);
+            assert!(!n.is_pending_chord(PendingChord::Fold));
         })
         .unwrap();
     cx.simulate_keystrokes(*window, "z o");
@@ -2315,12 +2317,14 @@ fn cell_collapse_yank_paste_split_merge_and_export_ergonomics(cx: &mut TestAppCo
     // yy yanks active cell into internal clipboard; p & P dispatch paste below/above.
     cx.simulate_keystrokes(*window, "y");
     window
-        .update(cx, |n, _, _| assert!(n.pending_yank))
+        .update(cx, |n, _, _| {
+            assert!(n.is_pending_chord(PendingChord::Yank))
+        })
         .unwrap();
     cx.simulate_keystrokes(*window, "y");
     window
         .update(cx, |n, _, cx| {
-            assert!(!n.pending_yank);
+            assert!(!n.is_pending_chord(PendingChord::Yank));
             assert_eq!(
                 n.yanked_cell(cx),
                 Some(YankedCell {
@@ -2964,17 +2968,16 @@ fn aborted_close_and_save_errors_clear_pending_close_and_quit(cx: &mut TestAppCo
                 w,
                 cx,
             );
-            assert!(!book.close_after_draft);
-            assert!(!book.pending_close);
+            assert!(!book.close.is_awaiting_draft_clear());
+            assert!(!book.close.has_pending_close());
             assert!(!cx.global::<crate::Quitting>().0);
 
             // 3. stream_frame(Err) while close_after_draft/pending_close is armed cancels quit.
             cx.global_mut::<crate::Quitting>().0 = true;
-            book.pending_close = true;
-            book.close_after_draft = true;
+            let _ = book.arm_close_after_draft_for_test();
             book.stream_frame(Err(anyhow::anyhow!("lost connection")), w, cx);
-            assert!(!book.pending_close);
-            assert!(!book.close_after_draft);
+            assert!(!book.close.has_pending_close());
+            assert!(!book.close.is_awaiting_draft_clear());
             assert!(!cx.global::<crate::Quitting>().0);
         })
         .unwrap();
@@ -3137,8 +3140,7 @@ fn output_cache_prunes_orphaned_widgets_and_tracks_bytes(cx: &mut TestAppContext
                 },
             );
             book.widgets
-                .values
-                .insert("w_slider".into(), serde_json::json!(10));
+                .set_value("w_slider", serde_json::json!(10));
             let widget = PresentedOutput::prepare(Output {
                 data: [(
                     "application/vnd.turbobook.widget+json".into(),
@@ -3196,7 +3198,7 @@ fn plot_lightbox_traps_keys_and_restores_focus_on_escape(cx: &mut TestAppContext
         .update(cx, |book, _, _| {
             assert!(book.plot_lightbox.is_some());
             assert_eq!(book.active, "row-0");
-            assert!(!book.pending_delete);
+            assert!(!book.is_pending_chord(PendingChord::Delete));
         })
         .unwrap();
 
@@ -3803,12 +3805,14 @@ fn drive_pull_failure_keeps_drafts_and_success_preserves_typing_during_download(
 
             // 1. Failed pull must NOT discard any local draft.
             book.finish_drive_sync_reply(
-                true,
-                true,
-                None,
-                None,
-                None,
-                &pre_pull,
+                crate::drive_ui::DriveSyncReplyContext {
+                    pull: true,
+                    discard_local: true,
+                    expected_session_id: None,
+                    sync_id: None,
+                    operation_id: None,
+                    pre_pull_drafts: &pre_pull,
+                },
                 Err(anyhow::anyhow!("network timeout")),
                 w,
                 cx,
@@ -3840,7 +3844,8 @@ fn drive_pull_failure_keeps_drafts_and_success_preserves_typing_during_download(
             pulled.cells[1].source = "remote_1".into();
             pulled.cells[2].source = "remote_2".into();
             book.receive(pulled, w, cx);
-            book.last_observed_drive_pull_outcome = Some(("op-pull-2".into(), true, true));
+            book.drive_sync
+                .set_last_observed_pull_outcome(Some(("op-pull-2".into(), true, true)));
 
             let outcome = DriveSyncOutcome {
                 action: "pulled".into(),
@@ -3859,12 +3864,14 @@ fn drive_pull_failure_keeps_drafts_and_success_preserves_typing_during_download(
                 remote: None,
             };
             book.finish_drive_sync_reply(
-                true,
-                true,
-                None,
-                None,
-                Some(pull_id_2),
-                &pre_pull_2,
+                crate::drive_ui::DriveSyncReplyContext {
+                    pull: true,
+                    discard_local: true,
+                    expected_session_id: None,
+                    sync_id: Some(pull_id_2),
+                    operation_id: None,
+                    pre_pull_drafts: &pre_pull_2,
+                },
                 Ok(Reply::DriveSynced(outcome)),
                 w,
                 cx,
@@ -4139,9 +4146,7 @@ fn output_lru_eviction_preserves_live_widget_value_and_pending_ipc(cx: &mut Test
             // Render the slider so its GPUI render cache is populated, then update its live value + pending IPC.
             let _ = book.render_widget_output(&spec, crate::appearance::Colors::from(cx), w, cx);
             assert_eq!(book.widgets.render_cache_count(), 1);
-            book.widgets
-                .values
-                .insert("w_live".into(), serde_json::json!(8));
+            book.widgets.set_value("w_live", serde_json::json!(8));
             book.widgets
                 .pending_updates_for_test_insert("w_live".into(), serde_json::json!(8), cx);
 
@@ -4151,7 +4156,7 @@ fn output_lru_eviction_preserves_live_widget_value_and_pending_ipc(cx: &mut Test
             assert_eq!(book.cached_output_bytes, 0);
             assert_eq!(book.widgets.render_cache_count(), 0);
             assert_eq!(
-                book.widgets.values.get("w_live"),
+                book.widgets.value("w_live"),
                 Some(&serde_json::json!(8))
             );
             assert!(book.widgets.has_pending_update("w_live"));
@@ -4445,9 +4450,9 @@ fn late_save_and_close_and_discard_and_close_replies_preserve_subsequent_typing(
                 w,
                 cx,
             );
-            assert!(!book.close_after_draft);
-            assert!(!book.pending_close);
-            assert!(book.active_close_attempt.is_none());
+            assert!(!book.close.is_awaiting_draft_clear());
+            assert!(!book.close.has_pending_close());
+            assert!(book.close.active_attempt_id().is_none());
         })
         .unwrap();
 
@@ -4456,7 +4461,7 @@ fn late_save_and_close_and_discard_and_close_replies_preserve_subsequent_typing(
     let stale_discard_attempt = window
         .update(cx, |book, w, cx| {
             let attempt = book.begin_close_attempt();
-            book.close_editor_in_flight = true;
+            book.close.begin_closing_editor(attempt);
             assert!(
                 book.source_readonly("cell"),
                 "editors must be read-only while CloseEditor is in flight"
@@ -4485,8 +4490,8 @@ fn late_save_and_close_and_discard_and_close_replies_preserve_subsequent_typing(
                 book.fields["cell"].input.read(cx).value(),
                 "x = typed_during_close"
             );
-            assert!(!book.pending_close);
-            assert!(!book.close_editor_in_flight);
+            assert!(!book.close.has_pending_close());
+            assert!(!book.close.is_closing_editor());
             assert!(
                 book.message
                     .as_deref()
@@ -4495,7 +4500,7 @@ fn late_save_and_close_and_discard_and_close_replies_preserve_subsequent_typing(
 
             // Also verify CloseEditor error re-enables editors.
             let attempt_err = book.begin_close_attempt();
-            book.close_editor_in_flight = true;
+            book.close.begin_closing_editor(attempt_err);
             assert!(book.source_readonly("cell"));
             book.finish_close_editor_reply(
                 attempt_err,
@@ -4504,7 +4509,7 @@ fn late_save_and_close_and_discard_and_close_replies_preserve_subsequent_typing(
                 cx,
             );
             assert!(!book.source_readonly("cell"));
-            assert!(!book.pending_close);
+            assert!(!book.close.has_pending_close());
         })
         .unwrap();
 }
@@ -4919,16 +4924,14 @@ fn same_session_projection_preserves_live_widgets_debounce_and_typed_stdin(
             };
             let _ = book.render_widget_output(&spec_keep, colors, w, cx);
             book.widgets
-                .values
-                .insert("w_keep".into(), serde_json::json!("typed_widget_value"));
+                .set_value("w_keep", serde_json::json!("typed_widget_value"));
             book.widgets.pending_updates_for_test_insert(
                 "w_keep".into(),
                 serde_json::json!("typed_widget_value"),
                 cx,
             );
             book.widgets
-                .values
-                .insert("w_obsolete".into(), serde_json::json!("gone"));
+                .set_value("w_obsolete", serde_json::json!("gone"));
 
             // Type text into active stdin_input for (run-stdin, seq 7).
             let stdin_entity = book.ensure_stdin_input("run-stdin", 7, "Name: ", false, w, cx);
@@ -4950,14 +4953,14 @@ fn same_session_projection_preserves_live_widgets_debounce_and_typed_stdin(
 
             // w_keep live value + cached control + pending 80ms debounce MUST survive!
             assert_eq!(
-                book.widgets.values.get("w_keep"),
+                book.widgets.value("w_keep"),
                 Some(&serde_json::json!("typed_widget_value"))
             );
             assert!(book.widgets.has_pending_update("w_keep"));
             assert!(book.widgets.has_debounce_task("w_keep"));
             assert!(book.widgets.cached_input_value("w_keep", cx).is_some());
             // Obsolete widget w_obsolete MUST be pruned!
-            assert!(!book.widgets.values.contains_key("w_obsolete"));
+            assert!(!book.widgets.value("w_obsolete").is_some());
             // Typed stdin text MUST survive when (run, sequence) is unchanged!
             let (_, _, preserved_stdin) = book
                 .stdin_input
@@ -4980,7 +4983,7 @@ fn same_session_projection_preserves_live_widgets_debounce_and_typed_stdin(
             book.project(next_stdin_proj, w, cx);
             assert!(book.stdin_input.is_none());
             assert_eq!(
-                book.widgets.values.get("w_keep"),
+                book.widgets.value("w_keep"),
                 Some(&serde_json::json!("typed_widget_value"))
             );
 
@@ -5655,10 +5658,7 @@ fn widget_pending_update_survives_generation_bump_and_disconnect_reconnect(
                 "pending 80 ms widget update must survive same-session generation bump"
             );
             assert!(book.widgets.has_debounce_task("w_undo"));
-            assert_eq!(
-                book.widgets.values.get("w_undo"),
-                Some(&serde_json::json!("v2"))
-            );
+            assert_eq!(book.widgets.value("w_undo"), Some(&serde_json::json!("v2")));
 
             // 2. P2 #7: Disconnect BEFORE the 80 ms debounce timer fires!
             book.widgets.test_connected_sink = None;
@@ -6479,7 +6479,7 @@ fn pending_destructive_drive_pull_blocks_publish_on_navigation_and_draft_send(
             let (pull_id, pre_pull) = book
                 .begin_pending_destructive_drive_pull(cx)
                 .expect("start destructive pull");
-            assert!(book.pending_destructive_pull.is_some());
+            assert!(book.has_pending_destructive_pull());
 
             // Navigating from row-0 -> row-1 during the in-flight destructive pull MUST NOT
             // auto-publish row-0's confirmed-for-discard draft or send a Draft RPC!
@@ -6517,12 +6517,14 @@ fn pending_destructive_drive_pull_blocks_publish_on_navigation_and_draft_send(
 
             // Output-only pull completes (source stays "x = 0", only outputs changed on server).
             let op_id = book
-                .pending_destructive_pull
+                .drive_sync
+                .active_destructive_pull()
                 .as_ref()
                 .unwrap()
                 .operation_id
                 .clone();
-            book.last_observed_drive_pull_outcome = Some((op_id, true, true));
+            book.drive_sync
+                .set_last_observed_pull_outcome(Some((op_id, true, true)));
             let outcome = DriveSyncOutcome {
                 action: "pulled".into(),
                 conflict: false,
@@ -6540,17 +6542,19 @@ fn pending_destructive_drive_pull_blocks_publish_on_navigation_and_draft_send(
                 remote: None,
             };
             book.finish_drive_sync_reply(
-                true,
-                true,
-                Some("sess-nav"),
-                None,
-                Some(pull_id),
-                &pre_pull,
+                crate::drive_ui::DriveSyncReplyContext {
+                    pull: true,
+                    discard_local: true,
+                    expected_session_id: Some("sess-nav"),
+                    sync_id: Some(pull_id),
+                    operation_id: None,
+                    pre_pull_drafts: &pre_pull,
+                },
                 Ok(Reply::DriveSynced(outcome)),
                 w,
                 cx,
             );
-            assert!(book.pending_destructive_pull.is_none());
+            assert!(book.drive_sync.active_destructive_pull().is_none());
             assert_eq!(book.fields["row-0"].input.read(cx).value(), "x = 0");
             assert!(
                 book.test_submitted_cells.is_empty(),
@@ -6674,12 +6678,14 @@ fn destructive_drive_pull_aba_edit_preserves_draft_on_normal_and_committed_with_
                 book.state.as_mut().unwrap().cells[2].source = "remote_z = 99".into();
 
                 let op_id = book
-                    .pending_destructive_pull
+                    .drive_sync
+                    .active_destructive_pull()
                     .as_ref()
                     .unwrap()
                     .operation_id
                     .clone();
-                book.last_observed_drive_pull_outcome = Some((op_id, true, true));
+                book.drive_sync
+                    .set_last_observed_pull_outcome(Some((op_id, true, true)));
                 let reply = if use_committed_with_error {
                     Reply::DriveSyncCommittedWithError {
                         outcome: make_outcome(DriveSyncState::Dirty),
@@ -6689,12 +6695,14 @@ fn destructive_drive_pull_aba_edit_preserves_draft_on_normal_and_committed_with_
                     Reply::DriveSynced(make_outcome(DriveSyncState::Synced))
                 };
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-aba"),
-                    None,
-                    Some(pull_id),
-                    &pre_pull,
+                    crate::drive_ui::DriveSyncReplyContext {
+                        pull: true,
+                        discard_local: true,
+                        expected_session_id: Some("sess-aba"),
+                        sync_id: Some(pull_id),
+                        operation_id: None,
+                        pre_pull_drafts: &pre_pull,
+                    },
                     Ok(reply),
                     w,
                     cx,
@@ -6710,7 +6718,7 @@ fn destructive_drive_pull_aba_edit_preserves_draft_on_normal_and_committed_with_
                 assert_eq!(book.fields["row-1"].input.read(cx).value(), "remote_y = 99");
                 // row-2 (active IME composition during pull) MUST be preserved!
                 assert!(book.fields["row-2"].input.read(cx).value().contains('あ'));
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
             })
             .unwrap();
     }
@@ -7244,7 +7252,7 @@ fn destructive_drive_pull_blocked_by_in_flight_publish_replacements_and_draft_se
             // 1. In-flight cell publication blocks destructive pull before prompt AND before dispatch.
             book.publishing = true;
             book.sync_notebook_with_drive(false, true, w, cx);
-            assert!(book.pending_drive_pull_confirm.is_none());
+            assert!(book.drive_sync.pending_pull_confirm().is_none());
             assert!(
                 book.message
                     .as_deref()
@@ -7266,7 +7274,7 @@ fn destructive_drive_pull_blocked_by_in_flight_publish_replacements_and_draft_se
                 run: false,
             });
             book.sync_notebook_with_drive(false, true, w, cx);
-            assert!(book.pending_drive_pull_confirm.is_none());
+            assert!(book.drive_sync.pending_pull_confirm().is_none());
             assert!(
                 book.message
                     .as_deref()
@@ -7295,12 +7303,12 @@ fn destructive_drive_pull_blocked_by_in_flight_publish_replacements_and_draft_se
             book.state.as_mut().unwrap().cells[1].revision = 2;
             book.state.as_mut().unwrap().cells[1].source = "remote_1 = 20".into();
             let op_id = book
-                .pending_destructive_pull
+                .drive_sync.active_destructive_pull()
                 .as_ref()
                 .unwrap()
                 .operation_id
                 .clone();
-            book.last_observed_drive_pull_outcome = Some((op_id, true, true));
+            book.drive_sync.set_last_observed_pull_outcome(Some((op_id, true, true)));
             let outcome = DriveSyncOutcome {
                 action: "pulled".into(),
                 conflict: false,
@@ -7318,17 +7326,19 @@ fn destructive_drive_pull_blocked_by_in_flight_publish_replacements_and_draft_se
                 remote: None,
             };
             book.finish_drive_sync_reply(
-                true,
-                true,
-                Some("sess-repl"),
-                None,
-                Some(pull_id),
-                &pre_pull,
-                Ok(Reply::DriveSynced(outcome)),
-                w,
-                cx,
-            );
-            assert!(book.pending_destructive_pull.is_none());
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-repl"),
+        sync_id: Some(pull_id),
+        operation_id: None,
+        pre_pull_drafts: &pre_pull,
+    },
+    Ok(Reply::DriveSynced(outcome)),
+    w,
+    cx,
+);
+            assert!(book.drive_sync.active_destructive_pull().is_none());
             assert!(book.pending_replacements.is_empty());
             assert!(book.test_submitted_cells.is_empty());
             assert_eq!(book.fields["row-1"].input.read(cx).value(), "remote_1 = 20");
@@ -7337,7 +7347,7 @@ fn destructive_drive_pull_blocked_by_in_flight_publish_replacements_and_draft_se
             // prompt AND before dispatch!
             book.sending_draft = true;
             book.sync_notebook_with_drive(false, true, w, cx);
-            assert!(book.pending_drive_pull_confirm.is_none());
+            assert!(book.drive_sync.pending_pull_confirm().is_none());
             assert!(
                 book.message
                     .as_deref()
@@ -7350,7 +7360,7 @@ fn destructive_drive_pull_blocked_by_in_flight_publish_replacements_and_draft_se
             book.sending_draft = false;
             book.execute_drive_sync(false, true, true, Some(confirm), w, cx);
             assert_eq!(book.test_drive_sync_requests.len(), 1);
-            assert!(book.pending_destructive_pull.is_some());
+            assert!(book.has_pending_destructive_pull());
         })
         .unwrap();
 }
@@ -7940,7 +7950,7 @@ fn destructive_drive_pull_blocks_run_and_subsequent_typing_drafts_until_completi
             let (pull_id, pre_pull) = book
                 .begin_pending_destructive_drive_pull(cx)
                 .expect("start destructive pull");
-            assert!(book.pending_destructive_pull.is_some());
+            assert!(book.has_pending_destructive_pull());
 
             // 1. Clicking Run on the active unchanged confirmed-discard draft MUST NOT publish
             //    or submit any cell, and Run All/Above/Below + keyboard Run must also be blocked!
@@ -8011,12 +8021,12 @@ fn destructive_drive_pull_blocks_run_and_subsequent_typing_drafts_until_completi
             book.state.as_mut().unwrap().cells[1].revision = 2;
             book.state.as_mut().unwrap().cells[1].source = "remote_y = 99".into();
             let op_id = book
-                .pending_destructive_pull
+                .drive_sync.active_destructive_pull()
                 .as_ref()
                 .unwrap()
                 .operation_id
                 .clone();
-            book.last_observed_drive_pull_outcome = Some((op_id, true, true));
+            book.drive_sync.set_last_observed_pull_outcome(Some((op_id, true, true)));
             let outcome = DriveSyncOutcome {
                 action: "pulled".into(),
                 conflict: false,
@@ -8034,17 +8044,19 @@ fn destructive_drive_pull_blocks_run_and_subsequent_typing_drafts_until_completi
                 remote: None,
             };
             book.finish_drive_sync_reply(
-                true,
-                true,
-                Some("sess-pull-run"),
-                None,
-                Some(pull_id),
-                &pre_pull,
-                Ok(Reply::DriveSynced(outcome)),
-                w,
-                cx,
-            );
-            assert!(book.pending_destructive_pull.is_none());
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-pull-run"),
+        sync_id: Some(pull_id),
+        operation_id: None,
+        pre_pull_drafts: &pre_pull,
+    },
+    Ok(Reply::DriveSynced(outcome)),
+    w,
+    cx,
+);
+            assert!(book.drive_sync.active_destructive_pull().is_none());
             assert_eq!(book.fields["row-0"].input.read(cx).value(), "remote_x = 99");
             assert_eq!(
                 book.fields["row-1"].input.read(cx).value(),
@@ -8197,7 +8209,7 @@ fn authoritative_kernel_generation_widget_lifecycle_across_rejected_restart_exte
                 book.widgets.has_pending_update("w_kgen"),
                 "restart_kernel must NOT prematurely clear pending widget updates before server confirmation"
             );
-            assert!(book.widget_owners.contains_key("w_kgen"));
+            assert!(book.widgets.has_widget_owner("w_kgen"));
 
             book.restart_and_run_all(w, cx);
             assert_eq!(
@@ -8220,8 +8232,8 @@ fn authoritative_kernel_generation_widget_lifecycle_across_rejected_restart_exte
                 "external kernel restart snapshot with new kernel_generation must reset widget_client_id"
             );
             assert!(!book.widgets.has_pending_update("w_kgen"));
-            assert!(book.widgets.values.is_empty());
-            assert!(book.widget_owners.is_empty());
+            assert!(book.widgets.values_is_empty());
+            assert!(!book.widgets.has_any_widget_owners());
 
             // Subsequent widget update uses the new kernel_generation (2) and new client_id!
             register_widget(book, w, cx);
@@ -8258,7 +8270,7 @@ fn authoritative_kernel_generation_widget_lifecycle_across_rejected_restart_exte
                 book.widget_client_id, gen2_client_id,
                 "same kernel_generation must NOT double-reset widget_client_id"
             );
-            assert!(book.widget_owners.contains_key("w_kgen"));
+            assert!(book.widgets.has_widget_owner("w_kgen"));
 
             // Scenario C: Worker dies during an active run -> arrives as full Projection snapshot
             // with SAME session.id and NEW kernel_generation = 3 -> resets widgets, owners,
@@ -8276,8 +8288,8 @@ fn authoritative_kernel_generation_widget_lifecycle_across_rejected_restart_exte
                 gen3_client_id, gen2_client_id,
                 "worker loss snapshot with new kernel_generation must reset widget_client_id"
             );
-            assert!(book.widgets.values.is_empty());
-            assert!(book.widget_owners.is_empty());
+            assert!(book.widgets.values_is_empty());
+            assert!(!book.widgets.has_any_widget_owners());
 
             // Scenario D: `SwitchBackend` reply arriving via `receive_with_kernel_generation`
             // with new generation = 4 resets widgets/owners/client_id ONCE, and a subsequent
@@ -8289,7 +8301,7 @@ fn authoritative_kernel_generation_widget_lifecycle_across_rejected_restart_exte
             let gen4_client_id = book.widget_client_id.clone();
             assert_eq!(book.kernel_generation, Some(4));
             assert_ne!(gen4_client_id, gen3_client_id);
-            assert!(book.widget_owners.is_empty());
+            assert!(!book.widgets.has_any_widget_owners());
 
             register_widget(book, w, cx);
             book.apply_change_with_kernel_generation(
@@ -8311,7 +8323,7 @@ fn authoritative_kernel_generation_widget_lifecycle_across_rejected_restart_exte
             );
             assert_eq!(book.kernel_generation, Some(5));
             assert_ne!(book.widget_client_id, gen4_client_id);
-            assert!(book.widget_owners.is_empty());
+            assert!(!book.widgets.has_any_widget_owners());
         })
         .unwrap();
 }
@@ -8641,7 +8653,7 @@ fn automatic_reconnect_full_snapshot_retries_surviving_exhausted_widget_once(
                 cx,
             );
             assert!(
-                !book.widget_owners.contains_key("w_deleted"),
+                !book.widgets.has_widget_owner("w_deleted"),
                 "vanished widget must be pruned before reconnect retry"
             );
             assert!(book.widgets.failed_error("w_deleted").is_none());
@@ -8737,7 +8749,7 @@ fn automatic_reconnect_full_snapshot_retries_surviving_exhausted_widget_once(
                 "reconnect snapshot with changed kernel_generation must reset instead of retrying stale widgets"
             );
             assert!(book.widgets.failed_error("w_survive").is_none());
-            assert!(book.widget_owners.is_empty());
+            assert!(!book.widgets.has_any_widget_owners());
         })
         .unwrap();
 }
@@ -8887,12 +8899,14 @@ fn destructive_drive_pull_blocks_keep_as_cell_and_collapse_controls_and_shortcut
     cx.update_window(window.into(), |_, w, cx| {
         book.update(cx, |book, cx| {
             book.finish_drive_sync_reply(
-                true,
-                true,
-                Some("sess-keep-collapse"),
-                None,
-                Some(pull_id),
-                &pre_pull,
+                crate::drive_ui::DriveSyncReplyContext {
+                    pull: true,
+                    discard_local: true,
+                    expected_session_id: Some("sess-keep-collapse"),
+                    sync_id: Some(pull_id),
+                    operation_id: None,
+                    pre_pull_drafts: &pre_pull,
+                },
                 Err(turbobook::protocol::SessionRefusal {
                     cause: None,
                     code: "conflict".into(),
@@ -8902,7 +8916,7 @@ fn destructive_drive_pull_blocks_keep_as_cell_and_collapse_controls_and_shortcut
                 w,
                 cx,
             );
-            assert!(book.pending_destructive_pull.is_none());
+            assert!(book.drive_sync.active_destructive_pull().is_none());
 
             book.keep_run_as_cell("scratch-1".into(), w, cx);
             book.toggle_cell_collapsed("row-0", cx);
@@ -9000,7 +9014,7 @@ fn older_same_session_projection_rejected_before_mutating_kernel_generation_or_w
             book.send_widget_update("w_gen2".into(), serde_json::json!(true), w, cx);
             let client_id_before = book.widget_client_id.clone();
             assert_eq!(book.kernel_generation, Some(2));
-            assert!(book.widget_owners.contains_key("w_gen2"));
+            assert!(book.widgets.has_widget_owner("w_gen2"));
             assert!(book.widgets.has_pending_update("w_gen2"));
             assert!(book.runs.contains_key("run-gen2"));
 
@@ -9050,17 +9064,14 @@ fn older_same_session_projection_rejected_before_mutating_kernel_generation_or_w
                 "stale older same-session projection must NOT reset widget_client_id"
             );
             assert!(
-                book.widget_owners.contains_key("w_gen2"),
+                book.widgets.has_widget_owner("w_gen2"),
                 "stale older same-session projection must NOT clear widget_owners"
             );
             assert!(
                 book.widgets.has_pending_update("w_gen2"),
                 "stale older same-session projection must NOT clear pending widget updates"
             );
-            assert_eq!(
-                book.widgets.values.get("w_gen2"),
-                Some(&serde_json::json!(true))
-            );
+            assert_eq!(book.widgets.value("w_gen2"), Some(&serde_json::json!(true)));
             assert!(book.runs.contains_key("run-gen2"));
             assert!(book.outputs.contains_key(&owner));
         })
@@ -9200,8 +9211,8 @@ fn pre_restart_widget_renders_statically_and_never_mutates_new_generation_widget
                 cx,
             );
             assert_eq!(book.kernel_generation, Some(1));
-            assert!(book.widgets.values.is_empty());
-            assert!(book.widget_owners.is_empty());
+            assert!(book.widgets.values_is_empty());
+            assert!(!book.widgets.has_any_widget_owners());
             assert_eq!(
                 book.output_owner_interactive_generation(&run_a_owner),
                 None,
@@ -9231,7 +9242,7 @@ fn pre_restart_widget_renders_statically_and_never_mutates_new_generation_widget
                 cx,
             );
             assert!(
-                !book.widget_owners.contains_key("w_1"),
+                !book.widgets.has_widget_owner("w_1"),
                 "re-hydrating pre-restart widget output must NEVER register it in widget_owners"
             );
             assert!(book.widgets.widget_generation("w_1").is_none());
@@ -9330,7 +9341,7 @@ fn pre_restart_widget_renders_statically_and_never_mutates_new_generation_widget
                 book.widgets.test_dispatched_requests.is_empty(),
                 "pre-restart gen-0 widget trigger must dispatch ZERO updates for gen-1 widget B"
             );
-            assert!(!book.widgets.values.contains_key("w_1"));
+            assert!(!book.widgets.value("w_1").is_some());
 
             // Clicking/triggering current-gen B sends producing generation Some(1)!
             book.send_widget_update_for_generation(
@@ -9442,21 +9453,23 @@ fn sql_into_editor_preserves_input_and_blocks_start_during_destructive_drive_pul
 
             // Once pull completes, editing and committing `→ var` succeeds cleanly!
             book.finish_drive_sync_reply(
-                true,
-                true,
-                Some("sess-sql-pull"),
-                None,
-                Some(pull_id),
-                &pre_pull,
-                Err(turbobook::protocol::SessionRefusal {
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-sql-pull"),
+        sync_id: Some(pull_id),
+        operation_id: None,
+        pre_pull_drafts: &pre_pull,
+    },
+    Err(turbobook::protocol::SessionRefusal {
                     cause: None,
                     code: "conflict".into(),
                     message: "pull finished".into(),
                 }
                 .into()),
-                w,
-                cx,
-            );
+    w,
+    cx,
+);
             book.start_edit_sql_into("row-0", None, w, cx);
             let input2 = book.sql_into_edit.as_ref().unwrap().input.clone();
             input2.update(cx, |input, cx| input.set_value("my_df", w, cx));
@@ -9662,7 +9675,7 @@ fn reconnect_full_snapshot_does_not_retry_widget_replaced_with_plain_text(cx: &m
             );
 
             assert!(
-                !book.widget_owners.contains_key("w_replaced"),
+                !book.widgets.has_widget_owner("w_replaced"),
                 "widget replaced by plain text must be pruned after hydration"
             );
             assert!(book.widgets.failed_error("w_replaced").is_none());
@@ -9866,7 +9879,7 @@ fn resumed_stream_defers_widget_retry_until_missed_changes_and_prunes_replaced_w
                 cx,
             );
 
-            assert!(!book.widget_owners.contains_key("w_replaced"));
+            assert!(!book.widgets.has_widget_owner("w_replaced"));
             assert!(!book.widgets.has_pending_update("w_replaced"));
             assert_eq!(
                 book.widgets.test_dispatched_requests.len(),
@@ -9955,9 +9968,9 @@ fn resumed_snapshot_with_disconnected_pull_does_not_skip_missed_changes_or_flush
             book.send_widget_update("w_survive".into(), serde_json::json!(true), w, cx);
             book.disconnect_session();
             assert!(
-                book.pending_destructive_pull
+                book.drive_sync.active_destructive_pull()
                     .as_ref()
-                    .is_some_and(|p| p.disconnected)
+                    .is_some_and(|p| p.is_awaiting_status())
             );
             book.widgets.test_connected_sink = Some(Vec::new());
             book.widgets.test_dispatched_requests.clear();
@@ -9992,7 +10005,7 @@ fn resumed_snapshot_with_disconnected_pull_does_not_skip_missed_changes_or_flush
                 "resumed Snapshot reply with snap.event > current_event must NOT jump state.event ahead of queued Change frames"
             );
             assert!(
-                book.pending_destructive_pull.is_some(),
+                book.has_pending_destructive_pull(),
                 "disconnected pull reconciliation must wait until stream catches up to snap.event"
             );
             assert!(
@@ -10053,7 +10066,7 @@ fn resumed_snapshot_with_disconnected_pull_does_not_skip_missed_changes_or_flush
                     generation: 2
                 }
             );
-            assert!(book.pending_destructive_pull.is_some());
+            assert!(book.has_pending_destructive_pull());
             assert!(book.widgets.test_dispatched_requests.is_empty());
 
             // 3. Replayed Change seq 12 arrives (`drive_sync_failed`, even with `state: None`):
@@ -10078,7 +10091,7 @@ fn resumed_snapshot_with_disconnected_pull_does_not_skip_missed_changes_or_flush
             );
             assert_eq!(book.state.as_ref().unwrap().event, 12);
             assert!(
-                book.pending_destructive_pull.is_none(),
+                book.drive_sync.active_destructive_pull().is_none(),
                 "pending_destructive_pull must reconcile once resumed stream reaches snap.event"
             );
             assert_eq!(
@@ -10114,7 +10127,7 @@ fn resumed_snapshot_with_disconnected_pull_does_not_skip_missed_changes_or_flush
                 w,
                 cx,
             );
-            assert!(!book.widget_owners.contains_key("w_replaced"));
+            assert!(!book.widgets.has_widget_owner("w_replaced"));
             assert_eq!(book.widgets.test_dispatched_requests.len(), 1);
 
             // 4. When `snap_event == current_event` (zero missed events, e.g. dropped DriveSync),
@@ -10123,7 +10136,7 @@ fn resumed_snapshot_with_disconnected_pull_does_not_skip_missed_changes_or_flush
                 .begin_pending_destructive_drive_pull(cx)
                 .expect("start second destructive pull");
             book.disconnect_session();
-            assert!(book.pending_destructive_pull.is_some());
+            assert!(book.has_pending_destructive_pull());
             book.stream_frame(
                 Ok(ReceivedFrame::reconnected(StreamFrame::Resumed(Cursor {
                     session: "sess-resumed-pull".into(),
@@ -10142,7 +10155,7 @@ fn resumed_snapshot_with_disconnected_pull_does_not_skip_missed_changes_or_flush
                 cx,
             );
             assert!(
-                book.pending_destructive_pull.is_none(),
+                book.drive_sync.active_destructive_pull().is_none(),
                 "disconnected pull must reconcile immediately when snap_event == current_event"
             );
 
@@ -10171,7 +10184,7 @@ fn resumed_snapshot_with_disconnected_pull_does_not_skip_missed_changes_or_flush
                 cx,
             );
             assert_eq!(book.state.as_ref().unwrap().event, 12);
-            assert!(book.pending_destructive_pull.is_some());
+            assert!(book.has_pending_destructive_pull());
             book.apply_change_with_kernel_generation(
                 SessionChange {
                     cursor: Cursor {
@@ -10191,7 +10204,7 @@ fn resumed_snapshot_with_disconnected_pull_does_not_skip_missed_changes_or_flush
             );
             assert_eq!(book.state.as_ref().unwrap().event, 13);
             assert!(
-                book.pending_destructive_pull.is_none(),
+                book.drive_sync.active_destructive_pull().is_none(),
                 "deferred disconnected pull with no widget work must reconcile once seq 13 arrives"
             );
         })
@@ -10254,7 +10267,7 @@ fn resumed_snapshot_checks_sequence_before_kernel_change_and_ignores_older_drive
                 "snapshot with snap.event > current_event must NOT jump state.event even when kernel_changed"
             );
             assert_eq!(book.kernel_generation, Some(0));
-            assert!(book.pending_destructive_pull.is_some());
+            assert!(book.has_pending_destructive_pull());
 
             // Queued Projection 11 (kernel_gen 1, pull still in flight) arrives -> MUST be accepted
             // (NOT dropped) AND must preserve deferred pull catchup for event 12!
@@ -10298,7 +10311,7 @@ fn resumed_snapshot_checks_sequence_before_kernel_change_and_ignores_older_drive
             assert_eq!(book.kernel_generation, Some(1));
             assert_eq!(book.state.as_ref().unwrap().cells[0].source, "x = 11");
             assert!(
-                book.pending_destructive_pull.is_some(),
+                book.has_pending_destructive_pull(),
                 "pull still in flight at event 11 must wait for event 12 catchup"
             );
 
@@ -10326,14 +10339,14 @@ fn resumed_snapshot_checks_sequence_before_kernel_change_and_ignores_older_drive
             assert_eq!(book.state.as_ref().unwrap().event, 12);
             assert!(book.runs.contains_key("run-12"));
             assert!(
-                book.pending_destructive_pull.is_none(),
+                book.drive_sync.active_destructive_pull().is_none(),
                 "deferred pull catchup must survive kernel_changed at event 11 and reconcile at event 12"
             );
 
             // Repro B: Delayed reconnect Snapshot at event 11 with `drive_sync_in_flight: true`
             // and stale `kernel_generation: 0` arrives AFTER event 12 completed with
             // `drive_sync_in_flight: false` and `kernel_generation: 1`!
-            assert!(!book.server_drive_sync_in_flight);
+            assert!(!book.drive_sync.server_in_flight());
             let mut delayed_snap_11 = book.state.clone().unwrap();
             delayed_snap_11.event = 11;
             delayed_snap_11.kernel_generation = 0;
@@ -10347,7 +10360,7 @@ fn resumed_snapshot_checks_sequence_before_kernel_change_and_ignores_older_drive
                 cx,
             );
             assert!(
-                !book.server_drive_sync_in_flight,
+                !book.drive_sync.server_in_flight(),
                 "older same-session snapshot (event 11 < 12) must NOT overwrite drive_sync_in_flight back to true"
             );
             assert_eq!(
@@ -10456,7 +10469,7 @@ fn live_run_widget_stays_interactive_while_cell_has_previous_session_and_unprove
                 cx,
             );
             assert!(
-                !book.widget_owners.contains_key("w_unproven"),
+                !book.widgets.has_widget_owner("w_unproven"),
                 "unproven cell widget must be downgraded statically and never registered"
             );
 
@@ -10527,7 +10540,7 @@ fn live_run_widget_stays_interactive_while_cell_has_previous_session_and_unprove
                 cx,
             );
             assert!(
-                book.widget_owners.contains_key("w_live_run"),
+                book.widgets.has_widget_owner("w_live_run"),
                 "live widget emitted before run finishes must be registered interactively"
             );
             assert_eq!(book.widgets.widget_generation("w_live_run"), Some(Some(2)));
@@ -10729,7 +10742,7 @@ fn widget_dispatch_guards_against_debounce_and_retry_timers_during_replay_and_un
                 id: "row-0".into(),
                 generation: 1,
             };
-            book.pending_reconnect_widget_owners.insert(owner0.clone());
+            book.widgets.mark_owner_pending_hydration(owner0.clone());
             let snap_5 = book.state.clone().unwrap();
             book.finish_resumed_snapshot_reply(
                 "sess-timers",
@@ -10889,7 +10902,7 @@ fn cell_delete_prunes_run_widget_owners_and_projection_keeps_only_latest_complet
                 w,
                 cx,
             );
-            assert!(book.widget_owners.contains_key("w_del_run"));
+            assert!(book.widgets.has_widget_owner("w_del_run"));
 
             // Also set up Case B runs: `row-1` ran `run-old` (widget `w_superseded`), plus an
             // active run `run-active` on `row-2` (`w_active`) and an independent scratch run
@@ -10969,7 +10982,7 @@ fn cell_delete_prunes_run_widget_owners_and_projection_keeps_only_latest_complet
                 cx,
             );
             assert!(
-                !book.widget_owners.contains_key("w_del_run"),
+                !book.widgets.has_widget_owner("w_del_run"),
                 "CellChange::Delete must prune OutputOwner::Run widget owners belonging to deleted cell"
             );
             assert!(!book.widgets.has_pending_update("w_del_run"));
@@ -11114,11 +11127,11 @@ fn cell_delete_prunes_run_widget_owners_and_projection_keeps_only_latest_complet
 
             // Superseded `run-old` (and deleted `run-del`) MUST NOT qualify as live -> ZERO retries!
             assert!(
-                !book.widget_owners.contains_key("w_superseded"),
+                !book.widgets.has_widget_owner("w_superseded"),
                 "older completed run-old must NOT qualify when newer run-new exists at same revision & actor"
             );
             assert!(!book.widgets.has_pending_update("w_superseded"));
-            assert!(!book.widget_owners.contains_key("w_del_run"));
+            assert!(!book.widgets.has_widget_owner("w_del_run"));
 
             // Unchanged scratch run `w_scratch` retries immediately; changed active run `w_active`
             // (count 1 -> 2) waits for hydration verification before retrying!
@@ -11127,7 +11140,7 @@ fn cell_delete_prunes_run_widget_owners_and_projection_keeps_only_latest_complet
                 Some(&[("w_scratch".to_owned(), serde_json::json!(true))][..]),
                 "only unchanged scratch widget may retry immediately; changed active run must verify first"
             );
-            assert!(book.widget_owners.contains_key("w_active"));
+            assert!(book.widgets.has_widget_owner("w_active"));
             assert!(book.widgets.has_pending_update("w_active"));
 
             // Hydrate `run-active` (count 2) confirming `w_active` still exists -> flushes ONCE!
@@ -11334,7 +11347,7 @@ fn failed_output_read_keeps_widget_in_unverified_state_when_sibling_output_succe
                 cx,
             );
             assert!(
-                book.unverified_widget_owners.contains(&owner0_gen2),
+                book.widgets.is_owner_failed(&owner0_gen2),
                 "failed output read must move owner into explicit unverified_widget_owners set"
             );
             assert!(book.is_widget_awaiting_reconnect_verification("w_1"));
@@ -11362,7 +11375,7 @@ fn failed_output_read_keeps_widget_in_unverified_state_when_sibling_output_succe
                 Some(&[("w_2".to_owned(), serde_json::json!(true))][..]),
                 "sibling output succeeding must flush ONLY verified w_2 and keep failed w_1 blocked"
             );
-            assert!(book.unverified_widget_owners.contains(&owner0_gen2));
+            assert!(book.widgets.is_owner_failed(&owner0_gen2));
             assert!(book.widgets.has_pending_update("w_1"));
 
             // Even triggering another update on `w_1` while unverified keeps it blocked!
@@ -11389,7 +11402,7 @@ fn failed_output_read_keeps_widget_in_unverified_state_when_sibling_output_succe
                 },
             );
             book.complete_output(&owner0_gen2, &tok0_ok, Ok(vec![widget_out("w_1")]), w, cx);
-            assert!(!book.unverified_widget_owners.contains(&owner0_gen2));
+            assert!(!book.widgets.is_owner_failed(&owner0_gen2));
             assert!(!book.is_widget_awaiting_reconnect_verification("w_1"));
             assert_eq!(
                 book.widgets.test_connected_sink.as_deref(),
@@ -11484,7 +11497,7 @@ fn resume_generation_rejects_stale_status_probe_and_mirrors_higher_target_guard_
                 w,
                 cx,
             );
-            let gen_1 = book.resume_generation;
+            let gen_1 = book.reconnect.probe_generation();
             assert_eq!(book.generation, conn_gen_before);
 
             // Event 11 arrives advancing state.event -> 11.
@@ -11517,7 +11530,7 @@ fn resume_generation_rejects_stale_status_probe_and_mirrors_higher_target_guard_
                 w,
                 cx,
             );
-            let gen_2 = book.resume_generation;
+            let gen_2 = book.reconnect.probe_generation();
             assert!(gen_2 > gen_1);
             assert_eq!(book.generation, conn_gen_before);
 
@@ -11583,7 +11596,7 @@ fn resume_generation_rejects_stale_status_probe_and_mirrors_higher_target_guard_
                 cx,
             );
             assert!(!book.is_resumed_widget_replay_pending());
-            assert!(!book.widget_owners.contains_key("w_del"));
+            assert!(!book.widgets.has_widget_owner("w_del"));
             assert!(book.widgets.test_dispatched_requests.is_empty());
 
             // 5. `#278` symmetry note: `status_event == current_event && kernel_changed` MUST
@@ -11600,7 +11613,7 @@ fn resume_generation_rejects_stale_status_probe_and_mirrors_higher_target_guard_
                 w,
                 cx,
             );
-            let gen_3 = book.resume_generation;
+            let gen_3 = book.reconnect.probe_generation();
             // Higher-sequence status probe arms target 14 with deferred pull reconciliation.
             book.finish_resumed_status_reply(
                 "sess-resume-gen",
@@ -11617,7 +11630,7 @@ fn resume_generation_rejects_stale_status_probe_and_mirrors_higher_target_guard_
                 cx,
             );
             assert!(book.is_resumed_widget_replay_pending());
-            assert!(book.pending_destructive_pull.is_some());
+            assert!(book.has_pending_destructive_pull());
 
             // Now a same-generation reply at `event == current_event (12)` with `kernel_changed`
             // arrives while target 14 is already armed -> MUST NOT clear replay or reconcile pull early!
@@ -11640,7 +11653,7 @@ fn resume_generation_rejects_stale_status_probe_and_mirrors_higher_target_guard_
                 "status_event == current_event with kernel_changed must respect higher_target_armed"
             );
             assert_eq!(book.kernel_generation, Some(0));
-            assert!(book.pending_destructive_pull.is_some());
+            assert!(book.has_pending_destructive_pull());
         })
         .unwrap();
 }
@@ -11785,7 +11798,7 @@ fn resumed_subscription_with_live_widgets_and_zero_pending_updates_blocks_intera
                 cx,
             );
             assert!(!book.is_resumed_widget_replay_pending());
-            assert!(!book.widget_owners.contains_key("w_cb"));
+            assert!(!book.widgets.has_widget_owner("w_cb"));
             assert_eq!(
                 book.widgets.test_connected_sink.as_deref(),
                 Some(&[("w_in".to_owned(), serde_json::json!("edited"))][..]),
@@ -11884,7 +11897,7 @@ fn four_consecutive_status_probe_failures_trigger_fresh_subscription_recovery_an
                 assert!(book.is_resumed_widget_replay_pending());
                 assert_eq!(book.test_status_probe_requests.len(), 1);
                 assert_eq!(book.test_status_probe_requests[0].2, 0);
-                book.resume_generation
+                book.reconnect.probe_generation()
             })
         })
         .unwrap();
@@ -11937,7 +11950,7 @@ fn four_consecutive_status_probe_failures_trigger_fresh_subscription_recovery_an
                 w,
                 cx,
             );
-            assert!(book.status_probe_recovery_error.is_some());
+            assert!(book.reconnect.recovery_error().is_some());
             assert!(book.widgets.test_dispatched_requests.is_empty());
         });
 
@@ -11946,11 +11959,11 @@ fn four_consecutive_status_probe_failures_trigger_fresh_subscription_recovery_an
         assert_eq!(retry_btn.label(), Some("Retry"));
 
         // Clicking Retry clears the error, bumps resume_generation, and issues a fresh status probe!
-        let gen_before_retry = book.read(cx).resume_generation;
+        let gen_before_retry = book.read(cx).reconnect.probe_generation();
         w.click("retry-status-recovery", cx);
         book.update(cx, |book, cx| {
-            assert!(book.status_probe_recovery_error.is_none());
-            assert!(book.resume_generation > gen_before_retry);
+            assert!(book.reconnect.recovery_error().is_none());
+            assert!(book.reconnect.probe_generation() > gen_before_retry);
             assert_eq!(book.test_status_probe_requests.len(), 5);
             assert_eq!(book.test_status_probe_requests[4].2, 0);
 
@@ -11995,7 +12008,7 @@ fn four_consecutive_status_probe_failures_trigger_fresh_subscription_recovery_an
                 cx,
             );
             assert!(!book.is_resumed_widget_replay_pending());
-            assert!(book.status_probe_recovery_error.is_none());
+            assert!(book.reconnect.recovery_error().is_none());
             assert_eq!(
                 book.widgets.test_connected_sink.as_deref(),
                 Some(&[("w_big".to_owned(), serde_json::json!(true))][..])
@@ -12330,12 +12343,10 @@ fn multi_owner_widget_exposes_verification_error_and_retry_directly_on_visible_w
 
             // Both hidden cell outputs ALSO own `"w_multi"` and failed verification!
             for hidden_owner in [&owner_cell0, &owner_cell1] {
-                book.widget_owners
-                    .entry("w_multi".into())
-                    .or_default()
-                    .insert(hidden_owner.clone());
-                book.pending_reconnect_widget_owners
-                    .insert(hidden_owner.clone());
+                book.widgets
+                    .record_widget_owner("w_multi".into(), hidden_owner.clone());
+                book.widgets
+                    .mark_owner_pending_hydration(hidden_owner.clone());
                 let tok_fail = Arc::new(());
                 book.outputs.insert(
                     hidden_owner.clone(),
@@ -12353,8 +12364,8 @@ fn multi_owner_widget_exposes_verification_error_and_retry_directly_on_visible_w
                     cx,
                 );
             }
-            assert!(book.unverified_widget_owners.contains(&owner_cell0));
-            assert!(book.unverified_widget_owners.contains(&owner_cell1));
+            assert!(book.widgets.is_owner_failed(&owner_cell0));
+            assert!(book.widgets.is_owner_failed(&owner_cell1));
             assert!(book.widget_verification_error("w_multi").is_some());
 
             // User clicks the visible widget -> stays blocked while hidden owners are unverified!
@@ -12532,8 +12543,8 @@ fn result_inspector_space_matches_cell_current_output_after_clear_and_drive_pull
                 );
                 assert_eq!(book.result_range(cell_id), book.current_cell_output_range(cell_id));
             }
-            assert!(book.widget_owners.contains_key("w_cleared"));
-            assert!(book.widget_owners.contains_key("w_pre_pull"));
+            assert!(book.widgets.has_widget_owner("w_cleared"));
+            assert!(book.widgets.has_widget_owner("w_pre_pull"));
 
             // 2. Repro A: Clear cell output on row-0 -> `cell.outputs.count = 0`,
             //    `result_revision = None`, `result_actor = None` while historical `run-0` stays in Activity!
@@ -12579,7 +12590,7 @@ fn result_inspector_space_matches_cell_current_output_after_clear_and_drive_pull
                 w,
                 cx,
             );
-            assert!(!book.widget_owners.contains_key("w_cleared"));
+            assert!(!book.widgets.has_widget_owner("w_cleared"));
             assert!(
                 book.runs.contains_key("run-0"),
                 "historical run must remain accessible in Activity"
@@ -12602,7 +12613,7 @@ fn result_inspector_space_matches_cell_current_output_after_clear_and_drive_pull
         w.render_frame(cx);
         book.update(cx, |book, cx| {
             assert!(
-                !book.widget_owners.contains_key("w_cleared"),
+                !book.widgets.has_widget_owner("w_cleared"),
                 "opening Space result inspector after Clear Output must NOT re-register cleared widget"
             );
             assert!(!book.outputs.contains_key(&OutputOwner::Run { id: "run-0".into() }));
@@ -12703,7 +12714,7 @@ fn result_inspector_space_matches_cell_current_output_after_clear_and_drive_pull
                 w,
                 cx,
             );
-            assert!(!book.widget_owners.contains_key("w_pre_pull"));
+            assert!(!book.widgets.has_widget_owner("w_pre_pull"));
             assert_eq!(book.result_range("row-0"), None);
             assert_eq!(
                 book.current_cell_output_range("row-1"),
@@ -12721,7 +12732,7 @@ fn result_inspector_space_matches_cell_current_output_after_clear_and_drive_pull
         });
         w.render_frame(cx);
         book.update(cx, |book, cx| {
-            assert!(!book.widget_owners.contains_key("w_pre_pull"));
+            assert!(!book.widgets.has_widget_owner("w_pre_pull"));
             assert!(!book.outputs.contains_key(&OutputOwner::Run { id: "run-1".into() }));
             book.dismiss_inspector(w, cx);
         });
@@ -12930,8 +12941,8 @@ fn fresh_subscription_recovery_checks_both_generations_and_preserves_actor_and_i
 
             // 1. P2-4: Stale `resume_generation` MUST reject BOTH `Err` and `Ok` outcomes!
             let stale_gen = book.generation;
-            let stale_probe_gen = book.resume_generation;
-            book.resume_generation = book.resume_generation.wrapping_add(1);
+            let stale_probe_gen = book.reconnect.probe_generation();
+            book.reconnect.bump_probe_generation();
             book.finish_fresh_subscription_recovery(
                 session_id,
                 stale_gen,
@@ -12941,7 +12952,7 @@ fn fresh_subscription_recovery_checks_both_generations_and_preserves_actor_and_i
                 cx,
             );
             assert!(
-                book.status_probe_recovery_error.is_none(),
+                book.reconnect.recovery_error().is_none(),
                 "stale resume_generation must reject Err outcome"
             );
             let (_, dummy_rx) = async_channel::bounded(1);
@@ -12976,22 +12987,22 @@ fn fresh_subscription_recovery_checks_both_generations_and_preserves_actor_and_i
             assert!(book.sending_draft);
 
             // Also queue an in-flight Drive RPC callback via `request_remote` (like `execute_drive_sync`):
-            let drive_sync_id = book
-                .begin_drive_sync_with_operation_id("op-inflight-drive".into())
+            let (drive_sync_id, _) = book
+                .begin_remote_drive_sync("op-inflight-drive".into(), false, cx)
                 .expect("start drive sync");
             book.request_remote(
                 |_client| Ok(Reply::Ok),
                 move |this, result, _, _| {
                     assert!(result.is_ok());
-                    this.clear_drive_sync(Some(drive_sync_id));
+                    this.clear_remote_drive_sync(Some(drive_sync_id));
                 },
                 w,
                 cx,
             );
-            assert_eq!(book.active_drive_sync_id, Some(drive_sync_id));
+            assert_eq!(book.drive_sync.active_sync_id(), Some(drive_sync_id));
 
             let conn_gen_before = book.generation;
-            let sub_gen_before = book.subscription_generation;
+            let sub_gen_before = book.reconnect.subscription_generation();
 
             // 3. Perform real fresh subscription recovery (`open_fresh_subscription` +
             //    `finish_fresh_subscription_recovery`) while Draft & Drive RPCs are STILL in flight!
@@ -13002,7 +13013,7 @@ fn fresh_subscription_recovery_checks_both_generations_and_preserves_actor_and_i
                 .open_fresh_subscription()
                 .unwrap();
             let gen_now = book.generation;
-            let probe_now = book.resume_generation;
+            let probe_now = book.reconnect.probe_generation();
             book.finish_fresh_subscription_recovery(
                 session_id,
                 gen_now,
@@ -13016,7 +13027,7 @@ fn fresh_subscription_recovery_checks_both_generations_and_preserves_actor_and_i
                 "fresh subscription recovery MUST keep self.generation unchanged so in-flight replies complete"
             );
             assert!(
-                book.subscription_generation > sub_gen_before,
+                book.reconnect.subscription_generation() > sub_gen_before,
                 "fresh subscription recovery must advance subscription_generation to ignore retired reader frames"
             );
             assert_eq!(
@@ -13035,7 +13046,7 @@ fn fresh_subscription_recovery_checks_both_generations_and_preserves_actor_and_i
                 "first complete Projection from fresh subscription must be applied immediately"
             );
             assert!(book.sending_draft);
-            assert_eq!(book.active_drive_sync_id, Some(drive_sync_id));
+            assert_eq!(book.drive_sync.active_sync_id(), Some(drive_sync_id));
         })
         .unwrap();
 
@@ -13051,7 +13062,7 @@ fn fresh_subscription_recovery_checks_both_generations_and_preserves_actor_and_i
             );
             assert!(book.draft_saved.is_some());
             assert!(
-                book.active_drive_sync_id.is_none(),
+                book.drive_sync.active_sync_id().is_none(),
                 "in-flight Drive command reply arriving after fresh subscription recovery must complete cleanly"
             );
 
@@ -13182,11 +13193,9 @@ fn removing_last_unverified_widget_owner_via_delete_or_clear_flushes_pending_upd
             book.complete_output(&owner0, &tok0, Ok(vec![checkbox_out("w_multi")]), w, cx);
 
             for hidden in [&owner1, &owner2] {
-                book.widget_owners
-                    .entry("w_multi".into())
-                    .or_default()
-                    .insert(hidden.clone());
-                book.pending_reconnect_widget_owners.insert(hidden.clone());
+                book.widgets
+                    .record_widget_owner("w_multi".into(), hidden.clone());
+                book.widgets.mark_owner_pending_hydration(hidden.clone());
                 let tok = Arc::new(());
                 book.outputs.insert(
                     hidden.clone(),
@@ -13301,11 +13310,9 @@ fn removing_last_unverified_widget_owner_via_delete_or_clear_flushes_pending_upd
                     count: 1,
                 },
             );
-            book.widget_owners
-                .entry("w_multi".into())
-                .or_default()
-                .insert(owner1_new.clone());
-            book.unverified_widget_owners.insert(owner1_new);
+            book.widgets
+                .record_widget_owner("w_multi".into(), owner1_new.clone());
+            book.widgets.mark_owner_failed(owner1_new);
             book.widgets.test_connected_sink.as_mut().unwrap().clear();
             book.widgets.test_dispatched_requests.clear();
 
@@ -13737,7 +13744,7 @@ fn fresh_subscription_obsolete_initial_projection_does_not_retire_reader_and_ret
             );
             assert!(book.is_resumed_widget_replay_pending());
             book.send_widget_update("w_f3".into(), serde_json::json!(true), w, cx);
-            let probe_gen = book.resume_generation;
+            let probe_gen = book.reconnect.probe_generation();
             let conn_gen = book.generation;
 
             // Exhaust status probes -> triggers fresh subscription recovery attempt #1!
@@ -13772,7 +13779,7 @@ fn fresh_subscription_obsolete_initial_projection_does_not_retire_reader_and_ret
             assert_eq!(book.state.as_ref().unwrap().event, 11);
 
             // 3. Fresh subscription returns obsolete initial Projection(event=10 < 11)!
-            let sub_gen_before = book.subscription_generation;
+            let sub_gen_before = book.reconnect.subscription_generation();
             let (_, rx_obsolete) = async_channel::bounded(1);
             book.finish_fresh_subscription_recovery(
                 "sess-f3",
@@ -13790,7 +13797,8 @@ fn fresh_subscription_obsolete_initial_projection_does_not_retire_reader_and_ret
 
             // Existing reader MUST NOT be retired, replay MUST stay pending, and recovery retries!
             assert_eq!(
-                book.subscription_generation, sub_gen_before,
+                book.reconnect.subscription_generation(),
+                sub_gen_before,
                 "obsolete fresh Projection(10 < 11) MUST NOT retire existing subscription reader"
             );
             assert!(
@@ -13801,7 +13809,7 @@ fn fresh_subscription_obsolete_initial_projection_does_not_retire_reader_and_ret
                 book.test_subscription_recovery_attempts, 2,
                 "obsolete fresh Projection must trigger bounded retry"
             );
-            assert!(book.status_probe_recovery_error.is_none());
+            assert!(book.reconnect.recovery_error().is_none());
 
             // 4. Retry succeeds with fresh Projection(event=11 >= 11) -> retires old reader,
             //    completes widget replay, and flushes queued widget update!
@@ -13820,14 +13828,14 @@ fn fresh_subscription_obsolete_initial_projection_does_not_retire_reader_and_ret
                 cx,
             );
             assert!(
-                book.subscription_generation > sub_gen_before,
+                book.reconnect.subscription_generation() > sub_gen_before,
                 "valid fresh Projection(11 >= 11) must install new subscription reader"
             );
             assert!(
                 !book.is_resumed_widget_replay_pending(),
                 "valid fresh Projection must complete resumed widget replay"
             );
-            assert!(book.status_probe_recovery_error.is_none());
+            assert!(book.reconnect.recovery_error().is_none());
             assert_eq!(
                 book.widgets.test_connected_sink.as_deref(),
                 Some(&[("w_f3".to_owned(), serde_json::json!(true))][..]),
@@ -13846,7 +13854,7 @@ fn fresh_subscription_obsolete_initial_projection_does_not_retire_reader_and_ret
                 w,
                 cx,
             );
-            let probe_gen_2 = book.resume_generation;
+            let probe_gen_2 = book.reconnect.probe_generation();
             let conn_gen_2 = book.generation;
             book.handle_resumed_status_probe_failure(
                 "sess-f3".into(),
@@ -13856,7 +13864,7 @@ fn fresh_subscription_obsolete_initial_projection_does_not_retire_reader_and_ret
                 w,
                 cx,
             );
-            let sub_gen_stable = book.subscription_generation;
+            let sub_gen_stable = book.reconnect.subscription_generation();
             let attempts_start = book.test_subscription_recovery_attempts;
             for _ in 0..4 {
                 let (_, rx_stale) = async_channel::bounded(1);
@@ -13874,11 +13882,11 @@ fn fresh_subscription_obsolete_initial_projection_does_not_retire_reader_and_ret
                     cx,
                 );
             }
-            assert_eq!(book.subscription_generation, sub_gen_stable);
+            assert_eq!(book.reconnect.subscription_generation(), sub_gen_stable);
             assert_eq!(book.test_subscription_recovery_attempts, attempts_start + 3);
             assert!(
-                book.status_probe_recovery_error
-                    .as_deref()
+                book.reconnect
+                    .recovery_error()
                     .is_some_and(|msg| msg.contains("obsolete snapshot")),
                 "exhausted obsolete fresh-subscription retries must surface visible Retry error"
             );

@@ -1,4 +1,4 @@
-//! Sharp 0px Google Drive picker modal, Drive sync badge, and Colab file download modal.
+//! Google Drive picker modal, Drive sync badge, and Colab file download modal.
 
 use std::path::PathBuf;
 
@@ -14,14 +14,24 @@ use gpui_kit::{
     },
     div, px,
 };
+#[cfg(test)]
+use turbobook::protocol::Request;
 use turbobook::{
     drive::{
         DriveFileMeta, DriveSyncMeta, DriveSyncState, parse_drive_file_id, sanitize_web_view_link,
     },
-    protocol::{Reply, Request},
+    protocol::Reply,
 };
 
-use crate::{appearance::Colors, notebook::Notebook};
+#[cfg(test)]
+use crate::notebook::planned_drive_sync_expected_file_id;
+use crate::{
+    appearance::Colors,
+    notebook::{
+        DrivePullDiscardConfirmation, DriveSyncRequestSpec, FieldSnapshot, Notebook,
+        PendingDrivePullConfirm, build_drive_sync_request,
+    },
+};
 
 pub(crate) struct DriveModalState {
     pub url_input: Entity<InputState>,
@@ -41,64 +51,13 @@ pub(crate) struct ColabDownloadModalState {
     pub return_focus: Option<FocusHandle>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PendingDrivePullConfirm {
-    pub path: PathBuf,
-    pub session_id: String,
-    pub revision: u64,
-    pub server_draft_generation: u64,
-    pub local_draft_generation: u64,
-    pub file_id: Option<String>,
-}
-
-pub(crate) fn planned_drive_sync_expected_file_id(
-    pull: bool,
-    confirm: Option<&PendingDrivePullConfirm>,
-    fallback_file_id: Option<&str>,
-) -> Option<String> {
-    confirm
-        .and_then(|c| c.file_id.clone())
-        .or_else(|| pull.then(|| fallback_file_id.map(str::to_owned)).flatten())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_drive_sync_request(
-    force: bool,
-    pull: bool,
-    discard_local: bool,
-    confirm: Option<&PendingDrivePullConfirm>,
-    fallback_path: Option<&std::path::Path>,
-    fallback_session_id: Option<&str>,
-    fallback_file_id: Option<&str>,
-    operation_id: Option<String>,
-) -> Request {
-    let expected_revision = confirm.map(|c| c.revision);
-    let expected_draft_generation = confirm.map(|c| c.server_draft_generation);
-    let expected_file_id = planned_drive_sync_expected_file_id(pull, confirm, fallback_file_id);
-    let sync = Request::DriveSync {
-        force,
-        pull,
-        discard_local,
-        expected_revision,
-        expected_draft_generation,
-        expected_file_id,
-        operation_id,
-    };
-    if let Some(confirm) = confirm {
-        Request::AtNotebook {
-            path: confirm.path.clone(),
-            expected_session: Some(confirm.session_id.clone()),
-            request: Box::new(sync),
-        }
-    } else if pull && let Some(path) = fallback_path {
-        Request::AtNotebook {
-            path: path.to_path_buf(),
-            expected_session: fallback_session_id.map(str::to_owned),
-            request: Box::new(sync),
-        }
-    } else {
-        sync
-    }
+pub(crate) struct DriveSyncReplyContext<'a> {
+    pub pull: bool,
+    pub discard_local: bool,
+    pub expected_session_id: Option<&'a str>,
+    pub sync_id: Option<u64>,
+    pub operation_id: Option<&'a str>,
+    pub pre_pull_drafts: &'a std::collections::HashMap<String, FieldSnapshot>,
 }
 
 pub(crate) fn drive_badge_label(meta: &DriveSyncMeta) -> (&'static str, &'static str) {
@@ -381,8 +340,8 @@ impl Notebook {
             cx.notify();
             return;
         }
-        if self.active_local_drive_push_id != Some(local_push_id)
-            || self.pending_destructive_pull.is_some()
+        if self.drive_sync.active_local_push_id() != Some(local_push_id)
+            || self.has_pending_destructive_pull()
         {
             self.clear_local_drive_push(Some(local_push_id));
             self.message = Some(
@@ -410,8 +369,8 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_local_drive_push_id != Some(local_push_id)
-            || self.pending_destructive_pull.is_some()
+        if self.drive_sync.active_local_push_id() != Some(local_push_id)
+            || self.has_pending_destructive_pull()
         {
             self.clear_local_drive_push(Some(local_push_id));
             self.message = Some(
@@ -460,7 +419,7 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         if let Some(expected_id) = local_push_id
-            && self.active_local_drive_push_id != Some(expected_id)
+            && self.drive_sync.active_local_push_id() != Some(expected_id)
         {
             return;
         }
@@ -478,7 +437,8 @@ impl Notebook {
                     if let Some(state) = &mut self.state {
                         state.drive = Some(refreshed.clone());
                     }
-                    self.pending_local_drive_meta = Some((report.local_path.clone(), refreshed));
+                    self.drive_sync
+                        .set_pending_local_meta(report.local_path.clone(), refreshed);
                     self.message = Some(format!("Pushed to Google Drive: {}", report.file.name));
                 } else {
                     self.message = Some(format!(
@@ -496,10 +456,7 @@ impl Notebook {
     }
 
     pub(crate) fn drive_sync_in_flight(&self) -> bool {
-        self.active_drive_sync_id.is_some()
-            || self.active_local_drive_push_id.is_some()
-            || self.pending_destructive_pull.is_some()
-            || self.server_drive_sync_in_flight
+        self.drive_sync.is_in_flight()
     }
 
     pub(crate) fn drive_sync_actions_disabled(&self) -> bool {
@@ -579,7 +536,7 @@ impl Notebook {
         &mut self,
         expected: &PendingDrivePullConfirm,
     ) -> Result<(), &'static str> {
-        let stored = self.pending_drive_pull_confirm.take();
+        let stored = self.drive_sync.take_pending_pull_confirm();
         if stored.as_ref() != Some(expected) {
             return Err("Drive pull confirmation was superseded. Try pulling again.");
         }
@@ -636,7 +593,7 @@ impl Notebook {
                 cx.notify();
                 return;
             };
-            self.pending_drive_pull_confirm = Some(confirm.clone());
+            self.drive_sync.set_pending_pull_confirm(confirm.clone());
             let detail = if has_unsaved {
                 "This notebook has unsaved local edits. Pulling from Google Drive will discard your unsaved changes and replace them with the remote version."
             } else {
@@ -652,23 +609,17 @@ impl Notebook {
             cx.spawn_in(window, async move |weak, cx| {
                 let Ok(choice) = answer.await else {
                     let _ = weak.update_in(cx, |this, _, _| {
-                        if this.pending_drive_pull_confirm.as_ref() == Some(&confirm) {
-                            this.pending_drive_pull_confirm = None;
-                        }
+                        this.drive_sync.clear_pending_pull_confirm_if(&confirm);
                     });
                     return;
                 };
                 let _ = weak.update_in(cx, |this, window, cx| {
                     if choice != 0 {
-                        if this.pending_drive_pull_confirm.as_ref() == Some(&confirm) {
-                            this.pending_drive_pull_confirm = None;
-                        }
+                        this.drive_sync.clear_pending_pull_confirm_if(&confirm);
                         return;
                     }
                     if let Some(reason) = this.drive_sync_preflight_error(true) {
-                        if this.pending_drive_pull_confirm.as_ref() == Some(&confirm) {
-                            this.pending_drive_pull_confirm = None;
-                        }
+                        this.drive_sync.clear_pending_pull_confirm_if(&confirm);
                         this.message = Some(reason.into());
                         cx.notify();
                         return;
@@ -730,39 +681,24 @@ impl Notebook {
             .map(|c| c.session_id.clone())
             .or_else(|| fallback_session_id.clone());
         let operation_id = uuid::Uuid::new_v4().to_string();
-        let drive_request = build_drive_sync_request(
+        let drive_request = build_drive_sync_request(DriveSyncRequestSpec {
             force,
             pull,
             discard_local,
-            confirm.as_ref(),
-            fallback_path.as_deref(),
-            fallback_session_id.as_deref(),
-            fallback_file_id.as_deref(),
-            Some(operation_id.clone()),
-        );
-        let Some(drive_sync_id) = self.begin_drive_sync_with_operation_id(operation_id.clone())
+            confirm: confirm.as_ref(),
+            fallback_path: fallback_path.as_deref(),
+            fallback_session_id: fallback_session_id.as_deref(),
+            fallback_file_id: fallback_file_id.as_deref(),
+            operation_id: Some(operation_id.clone()),
+        });
+        let Some((sync_id, pre_pull_drafts)) =
+            self.begin_remote_drive_sync(operation_id.clone(), pull && discard_local, cx)
         else {
             self.message = Some(
                 "A Google Drive sync is already in progress. Try again after it finishes.".into(),
             );
             cx.notify();
             return;
-        };
-        let (destructive_pull_id, pre_pull_drafts) = if pull && discard_local {
-            let Some((pull_id, drafts)) = self
-                .begin_pending_destructive_drive_pull_with_operation_id(operation_id.clone(), cx)
-            else {
-                self.clear_drive_sync(Some(drive_sync_id));
-                self.message = Some(
-                    "A Google Drive sync is already in progress. Try again after it finishes."
-                        .into(),
-                );
-                cx.notify();
-                return;
-            };
-            (Some(pull_id), drafts)
-        } else {
-            (None, std::collections::HashMap::new())
         };
         self.message = Some(if pull {
             "Pulling from Google Drive…".into()
@@ -780,12 +716,14 @@ impl Notebook {
             move |client| check_drive_sync_reply(client.call(drive_request)?),
             move |this, result, window, cx| {
                 this.finish_drive_sync_reply(
-                    pull,
-                    discard_local,
-                    expected_session_id.as_deref(),
-                    Some(drive_sync_id),
-                    destructive_pull_id,
-                    &pre_pull_drafts,
+                    DriveSyncReplyContext {
+                        pull,
+                        discard_local,
+                        expected_session_id: expected_session_id.as_deref(),
+                        sync_id: Some(sync_id),
+                        operation_id: None,
+                        pre_pull_drafts: &pre_pull_drafts,
+                    },
                     result,
                     window,
                     cx,
@@ -796,114 +734,44 @@ impl Notebook {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_drive_sync_reply(
         &mut self,
-        pull: bool,
-        discard_local: bool,
-        expected_session_id: Option<&str>,
-        drive_sync_id: Option<u64>,
-        destructive_pull_id: Option<u64>,
-        pre_pull_drafts: &std::collections::HashMap<String, crate::notebook::FieldSnapshot>,
+        ctx: DriveSyncReplyContext<'_>,
         result: anyhow::Result<Reply>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let operation_id = self
-            .pending_destructive_pull
-            .as_ref()
-            .filter(|pending| Some(pending.id) == destructive_pull_id)
-            .map(|pending| pending.operation_id.clone())
-            .or_else(|| {
-                (self.active_drive_sync_id == drive_sync_id)
-                    .then(|| self.active_drive_sync_operation_id.clone())
-                    .flatten()
-            });
         match result {
             Ok(Reply::DriveSynced(outcome)) => {
-                if !crate::workspace::same_notebook_path(self.path.as_deref(), &outcome.local_path)
-                {
-                    self.clear_drive_sync(drive_sync_id);
-                    if self.clear_pending_destructive_drive_pull(destructive_pull_id) {
-                        self.note_draft_sync(window, cx);
-                        self.drain_pending_replacements(window, cx);
-                    }
-                    self.message = Some(
-                        "Google Drive sync finished for a previous notebook path; current notebook metadata was left unchanged."
-                            .into(),
-                    );
-                    cx.notify();
-                    return;
-                }
-                let current_session = self
-                    .connection_session_id()
-                    .or_else(|| self.state.as_ref().map(|s| s.id.as_str()));
-                if let Some(expected) = expected_session_id
-                    && current_session != Some(expected)
-                {
-                    self.clear_drive_sync(drive_sync_id);
-                    if self.clear_pending_destructive_drive_pull(destructive_pull_id) {
-                        self.note_draft_sync(window, cx);
-                        self.drain_pending_replacements(window, cx);
-                    }
-                    self.message = Some(
-                        "Google Drive sync finished for a previous session; current notebook metadata was left unchanged."
-                            .into(),
-                    );
-                    cx.notify();
-                    return;
-                }
-                if let Some(state) = &mut self.state {
-                    state.drive = Some(outcome.drive.clone());
-                }
-                self.pending_local_drive_meta = None;
-                let default_message = if outcome.conflict {
+                let status_message = if outcome.conflict {
                     "Google Drive conflict: use Drive menu to Pull or Force Push.".into()
                 } else {
                     format!("Google Drive: {} {}", outcome.action, outcome.drive.name)
                 };
-                self.finish_drive_pull_confirmation_or_clear(
-                    pull && discard_local,
-                    outcome.conflict,
-                    operation_id.as_deref(),
-                    expected_session_id,
-                    drive_sync_id,
-                    destructive_pull_id,
-                    pre_pull_drafts,
-                    default_message,
-                    false,
-                    window,
-                    cx,
-                );
+                self.finish_drive_sync_outcome(&ctx, outcome, status_message, false, window, cx);
             }
             Ok(Reply::DriveSyncCommittedWithError { outcome, message }) => {
-                self.finish_drive_sync_committed_with_error(
-                    outcome,
-                    message,
-                    pull && discard_local,
-                    expected_session_id,
-                    drive_sync_id,
-                    destructive_pull_id,
-                    operation_id.as_deref(),
-                    pre_pull_drafts,
-                    window,
-                    cx,
-                );
-                return;
+                let warning_message = if message.trim().is_empty() {
+                    format!(
+                        "Google Drive pull saved {}, but sync metadata could not be finalized.",
+                        outcome.drive.name
+                    )
+                } else {
+                    message
+                };
+                self.finish_drive_sync_outcome(&ctx, outcome, warning_message, true, window, cx);
             }
             Ok(_) => {
-                self.clear_drive_sync(drive_sync_id);
-                let cleared_guard = self.clear_pending_destructive_drive_pull(destructive_pull_id);
-                if cleared_guard {
+                let (_, was_destructive) = self.clear_remote_drive_sync(ctx.sync_id);
+                if was_destructive {
                     self.note_draft_sync(window, cx);
                     self.drain_pending_replacements(window, cx);
                 }
                 self.message = Some("Unexpected Drive sync response.".into());
             }
             Err(err) if is_confirmed_drive_sync_refusal(&err) => {
-                self.clear_drive_sync(drive_sync_id);
-                let cleared_guard = self.clear_pending_destructive_drive_pull(destructive_pull_id);
-                if cleared_guard {
+                let (_, was_destructive) = self.clear_remote_drive_sync(ctx.sync_id);
+                if was_destructive {
                     self.note_draft_sync(window, cx);
                     self.drain_pending_replacements(window, cx);
                 }
@@ -913,15 +781,12 @@ impl Notebook {
                 // Transport error (connection closed/EOF/timeout) — outcome on the server is
                 // unknown! Retain active Drive sync & destructive pull protection and query
                 // authoritative session state before releasing protection or discarding drafts.
-                let matched_sync = self.mark_drive_sync_transport_lost(drive_sync_id);
-                let matched_pull =
-                    self.mark_pending_destructive_drive_pull_disconnected(destructive_pull_id);
-                if matched_sync || matched_pull {
-                    self.request_drive_sync_status_snapshot(expected_session_id, window, cx);
+                if self.mark_drive_sync_awaiting_status(ctx.sync_id) {
+                    self.request_drive_sync_status_snapshot(ctx.expected_session_id, window, cx);
                     self.message = Some(format!(
                         "Google Drive sync connection interrupted ({err:#}); checking session status…"
                     ));
-                } else if drive_sync_id.is_none() && destructive_pull_id.is_none() {
+                } else if ctx.sync_id.is_none() {
                     self.message = Some(format!("Google Drive sync failed: {err:#}"));
                 }
             }
@@ -929,61 +794,87 @@ impl Notebook {
         cx.notify();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn finish_drive_pull_confirmation_or_clear(
+    fn finish_drive_sync_outcome(
         &mut self,
-        destructive_pull: bool,
-        outcome_conflict: bool,
-        operation_id: Option<&str>,
-        expected_session_id: Option<&str>,
-        drive_sync_id: Option<u64>,
-        destructive_pull_id: Option<u64>,
-        pre_pull_drafts: &std::collections::HashMap<String, crate::notebook::FieldSnapshot>,
+        ctx: &DriveSyncReplyContext<'_>,
+        outcome: turbobook::drive::DriveSyncOutcome,
         status_message: String,
         preserve_error_message_on_unconfirmed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !destructive_pull {
-            self.clear_drive_sync(drive_sync_id);
-            let cleared_guard = self.clear_pending_destructive_drive_pull(destructive_pull_id);
-            if cleared_guard {
+        let resolved_operation_id = ctx
+            .operation_id
+            .map(str::to_owned)
+            .or_else(|| self.drive_sync.operation_id_for_sync(ctx.sync_id));
+        let operation_id = resolved_operation_id.as_deref();
+        if !crate::workspace::same_notebook_path(self.path.as_deref(), &outcome.local_path) {
+            let (_, was_destructive) = self.clear_remote_drive_sync(ctx.sync_id);
+            if was_destructive {
+                self.note_draft_sync(window, cx);
+                self.drain_pending_replacements(window, cx);
+            }
+            self.message = Some(
+                "Google Drive sync finished for a previous notebook path; current notebook metadata was left unchanged."
+                    .into(),
+            );
+            return;
+        }
+        let current_session = self
+            .connection_session_id()
+            .or_else(|| self.state.as_ref().map(|s| s.id.as_str()));
+        if let Some(expected) = ctx.expected_session_id
+            && current_session != Some(expected)
+        {
+            let (_, was_destructive) = self.clear_remote_drive_sync(ctx.sync_id);
+            if was_destructive {
+                self.note_draft_sync(window, cx);
+                self.drain_pending_replacements(window, cx);
+            }
+            self.message = Some(
+                "Google Drive sync finished for a previous session; current notebook metadata was left unchanged."
+                    .into(),
+            );
+            return;
+        }
+        if let Some(state) = &mut self.state {
+            state.drive = Some(outcome.drive.clone());
+        }
+        self.drive_sync.clear_pending_local_meta();
+        if !(ctx.pull && ctx.discard_local) {
+            let (_, was_destructive) = self.clear_remote_drive_sync(ctx.sync_id);
+            if was_destructive {
                 self.note_draft_sync(window, cx);
                 self.drain_pending_replacements(window, cx);
             }
             self.message = Some(status_message);
             return;
         }
-        match self.drive_pull_direct_reply_confirmation(operation_id, outcome_conflict) {
-            crate::notebook::DrivePullDiscardConfirmation::ConfirmedDiscard => {
-                self.clear_drive_sync(drive_sync_id);
-                let cleared_guard = self.clear_pending_destructive_drive_pull(destructive_pull_id);
-                if destructive_pull_id.is_none() || cleared_guard {
-                    self.discard_local_drafts_after_pull(pre_pull_drafts, window, cx);
+        match self.drive_pull_direct_reply_confirmation(operation_id, outcome.conflict) {
+            DrivePullDiscardConfirmation::ConfirmedDiscard => {
+                let (_, was_destructive) = self.clear_remote_drive_sync(ctx.sync_id);
+                if ctx.sync_id.is_none() || was_destructive {
+                    self.discard_local_drafts_after_pull(ctx.pre_pull_drafts, window, cx);
                 }
-                if cleared_guard {
+                if was_destructive {
                     self.drain_pending_replacements(window, cx);
                 }
                 self.message = Some(status_message);
             }
-            crate::notebook::DrivePullDiscardConfirmation::ConfirmedPreserve => {
-                self.clear_drive_sync(drive_sync_id);
-                let cleared_guard = self.clear_pending_destructive_drive_pull(destructive_pull_id);
-                if cleared_guard {
+            DrivePullDiscardConfirmation::ConfirmedPreserve => {
+                let (_, was_destructive) = self.clear_remote_drive_sync(ctx.sync_id);
+                if was_destructive {
                     self.note_draft_sync(window, cx);
                     self.drain_pending_replacements(window, cx);
                 }
                 self.message = Some(status_message);
             }
-            crate::notebook::DrivePullDiscardConfirmation::Unconfirmed => {
+            DrivePullDiscardConfirmation::Unconfirmed => {
                 // Direct reply arrived before server confirmation of `(op_id, committed, discard_drafts)`:
-                // RETAIN the pending destructive pull guard, NEVER discard drafts yet, and
-                // immediately probe authoritative `Request::Status`!
-                self.clear_drive_sync(drive_sync_id);
-                let retained = self
-                    .mark_pending_destructive_drive_pull_awaiting_confirmation(destructive_pull_id);
-                if retained || self.pending_destructive_pull.is_some() {
-                    self.request_drive_sync_status_snapshot(expected_session_id, window, cx);
+                // retain the active destructive pull guard, preserve drafts, and probe `Request::Status`.
+                let retained = self.mark_drive_sync_awaiting_status(ctx.sync_id);
+                if retained || self.has_pending_destructive_pull() {
+                    self.request_drive_sync_status_snapshot(ctx.expected_session_id, window, cx);
                 }
                 self.message = Some(if preserve_error_message_on_unconfirmed {
                     status_message
@@ -992,87 +883,6 @@ impl Notebook {
                 });
             }
         }
-    }
-
-    /// Reconcile a Drive pull that committed and reloaded on disk while manifest persistence
-    /// or post-replace directory fsync failed (`Reply::DriveSyncCommittedWithError`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish_drive_sync_committed_with_error(
-        &mut self,
-        outcome: turbobook::drive::DriveSyncOutcome,
-        message: String,
-        destructive_pull: bool,
-        expected_session_id: Option<&str>,
-        drive_sync_id: Option<u64>,
-        destructive_pull_id: Option<u64>,
-        operation_id: Option<&str>,
-        pre_pull_drafts: &std::collections::HashMap<String, crate::notebook::FieldSnapshot>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let resolved_operation_id = operation_id.map(str::to_owned).or_else(|| {
-            self.pending_destructive_pull
-                .as_ref()
-                .filter(|pending| Some(pending.id) == destructive_pull_id)
-                .map(|pending| pending.operation_id.clone())
-        });
-        if !crate::workspace::same_notebook_path(self.path.as_deref(), &outcome.local_path) {
-            self.clear_drive_sync(drive_sync_id);
-            if self.clear_pending_destructive_drive_pull(destructive_pull_id) {
-                self.note_draft_sync(window, cx);
-                self.drain_pending_replacements(window, cx);
-            }
-            self.message = Some(
-                "Google Drive sync finished for a previous notebook path; current notebook metadata was left unchanged."
-                    .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let current_session = self
-            .connection_session_id()
-            .or_else(|| self.state.as_ref().map(|s| s.id.as_str()));
-        if let Some(expected) = expected_session_id
-            && current_session != Some(expected)
-        {
-            self.clear_drive_sync(drive_sync_id);
-            if self.clear_pending_destructive_drive_pull(destructive_pull_id) {
-                self.note_draft_sync(window, cx);
-                self.drain_pending_replacements(window, cx);
-            }
-            self.message = Some(
-                "Google Drive sync finished for a previous session; current notebook metadata was left unchanged."
-                    .into(),
-            );
-            cx.notify();
-            return;
-        }
-        if let Some(state) = &mut self.state {
-            state.drive = Some(outcome.drive.clone());
-        }
-        self.pending_local_drive_meta = None;
-        let warning_message = if message.trim().is_empty() {
-            format!(
-                "Google Drive pull saved {}, but sync metadata could not be finalized.",
-                outcome.drive.name
-            )
-        } else {
-            message
-        };
-        self.finish_drive_pull_confirmation_or_clear(
-            destructive_pull,
-            outcome.conflict,
-            resolved_operation_id.as_deref(),
-            expected_session_id,
-            drive_sync_id,
-            destructive_pull_id,
-            pre_pull_drafts,
-            warning_message,
-            true,
-            window,
-            cx,
-        );
-        cx.notify();
     }
 
     pub(crate) fn open_colab_download_modal(
@@ -1891,12 +1701,14 @@ mod tests {
                     remote: None,
                 };
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    None,
-                    None,
-                    None,
-                    &pre_pull,
+                    crate::drive_ui::DriveSyncReplyContext {
+                        pull: true,
+                        discard_local: true,
+                        expected_session_id: None,
+                        sync_id: None,
+                        operation_id: None,
+                        pre_pull_drafts: &pre_pull,
+                    },
                     Ok(Reply::DriveSynced(outcome)),
                     w,
                     cx,
@@ -1962,12 +1774,13 @@ mod tests {
                 let confirm = book.capture_drive_pull_confirm().unwrap();
                 assert_eq!(confirm.path, path_a);
                 assert_eq!(confirm.revision, 3);
-                book.pending_drive_pull_confirm = Some(confirm.clone());
+                book.drive_sync.set_pending_pull_confirm(confirm.clone());
                 assert!(book.verify_and_consume_drive_pull_confirm(&confirm).is_ok());
 
                 // 2. Revision bump while prompt is open rejects pull.
                 let confirm_rev = book.capture_drive_pull_confirm().unwrap();
-                book.pending_drive_pull_confirm = Some(confirm_rev.clone());
+                book.drive_sync
+                    .set_pending_pull_confirm(confirm_rev.clone());
                 book.state.as_mut().unwrap().revision = 4;
                 assert!(
                     book.verify_and_consume_drive_pull_confirm(&confirm_rev)
@@ -1976,7 +1789,8 @@ mod tests {
 
                 // 3. Path change (Save As) while prompt is open rejects pull.
                 let confirm_path = book.capture_drive_pull_confirm().unwrap();
-                book.pending_drive_pull_confirm = Some(confirm_path.clone());
+                book.drive_sync
+                    .set_pending_pull_confirm(confirm_path.clone());
                 book.path = Some(path_b.clone());
                 assert!(
                     book.verify_and_consume_drive_pull_confirm(&confirm_path)
@@ -1986,7 +1800,8 @@ mod tests {
                 // 4. Server draft_generation change (e.g. another editor's draft_changed event) while prompt is open rejects pull.
                 let confirm_server_draft = book.capture_drive_pull_confirm().unwrap();
                 assert_eq!(confirm_server_draft.server_draft_generation, 0);
-                book.pending_drive_pull_confirm = Some(confirm_server_draft.clone());
+                book.drive_sync
+                    .set_pending_pull_confirm(confirm_server_draft.clone());
                 book.state.as_mut().unwrap().draft_generation = 1;
                 assert!(
                     book.verify_and_consume_drive_pull_confirm(&confirm_server_draft)
@@ -1996,7 +1811,8 @@ mod tests {
                 // 5. Local draft change while prompt is open rejects pull.
                 let confirm_draft = book.capture_drive_pull_confirm().unwrap();
                 assert_eq!(confirm_draft.server_draft_generation, 1);
-                book.pending_drive_pull_confirm = Some(confirm_draft.clone());
+                book.drive_sync
+                    .set_pending_pull_confirm(confirm_draft.clone());
                 book.fields["cell"].input.update(cx, |i, cx| {
                     i.set_value("x = 999", w, cx);
                     cx.emit(InputEvent::Change);
@@ -2045,16 +1861,16 @@ mod tests {
 
                 // Confirmed pull MUST wrap DriveSync inside Request::AtNotebook with both
                 // confirmed path and expected_session, while preserving both server counters.
-                let req = build_drive_sync_request(
-                    false,
-                    true,
-                    true,
-                    Some(&confirm),
-                    Some(&path_a),
-                    Some("sess-a"),
-                    None,
-                    Some("op-confirm-1".into()),
-                );
+                let req = build_drive_sync_request(DriveSyncRequestSpec {
+                    force: false,
+                    pull: true,
+                    discard_local: true,
+                    confirm: Some(&confirm),
+                    fallback_path: Some(&path_a),
+                    fallback_session_id: Some("sess-a"),
+                    fallback_file_id: None,
+                    operation_id: Some("op-confirm-1".into()),
+                });
                 match req {
                     Request::AtNotebook {
                         path,
@@ -2090,7 +1906,7 @@ mod tests {
                 }
 
                 // Session change while confirmation dialog is open MUST also be rejected.
-                book.pending_drive_pull_confirm = Some(confirm.clone());
+                book.drive_sync.set_pending_pull_confirm(confirm.clone());
                 book.state.as_mut().unwrap().id = "sess-b".into();
                 assert!(
                     book.verify_and_consume_drive_pull_confirm(&confirm)
@@ -2176,22 +1992,30 @@ mod tests {
                 book.state.as_mut().unwrap().cells[1].source = "pulled_row_1 = 20".into();
 
                 // 1. Wrong notebook path is ignored without discarding drafts or updating Drive meta.
-                book.last_observed_drive_pull_outcome = Some(("op-cwe-1".into(), true, true));
-                book.finish_drive_sync_committed_with_error(
-                    DriveSyncOutcome {
-                        action: "pulled".into(),
-                        conflict: false,
-                        local_path: path_b.clone(),
-                        drive: unsynced_drive.clone(),
-                        remote: None,
-                    },
-                    "manifest failed".into(),
+                book.drive_sync.set_last_observed_pull_outcome(Some((
+                    "op-cwe-1".into(),
                     true,
-                    Some("sess-a"),
-                    None,
-                    None,
-                    Some("op-cwe-1"),
-                    &pre_pull,
+                    true,
+                )));
+                book.finish_drive_sync_reply(
+                    crate::drive_ui::DriveSyncReplyContext {
+                        pull: true,
+                        discard_local: true,
+                        expected_session_id: Some("sess-a"),
+                        sync_id: None,
+                        operation_id: Some("op-cwe-1"),
+                        pre_pull_drafts: &pre_pull,
+                    },
+                    Ok(Reply::DriveSyncCommittedWithError {
+                        outcome: DriveSyncOutcome {
+                            action: "pulled".into(),
+                            conflict: false,
+                            local_path: path_b.clone(),
+                            drive: unsynced_drive.clone(),
+                            remote: None,
+                        },
+                        message: "manifest failed".into(),
+                    }),
                     w,
                     cx,
                 );
@@ -2202,21 +2026,25 @@ mod tests {
                 );
 
                 // 2. Wrong session identity is ignored without discarding drafts or updating Drive meta.
-                book.finish_drive_sync_committed_with_error(
-                    DriveSyncOutcome {
-                        action: "pulled".into(),
-                        conflict: false,
-                        local_path: path_a.clone(),
-                        drive: unsynced_drive.clone(),
-                        remote: None,
+                book.finish_drive_sync_reply(
+                    crate::drive_ui::DriveSyncReplyContext {
+                        pull: true,
+                        discard_local: true,
+                        expected_session_id: Some("sess-stale"),
+                        sync_id: None,
+                        operation_id: Some("op-cwe-1"),
+                        pre_pull_drafts: &pre_pull,
                     },
-                    "manifest failed".into(),
-                    true,
-                    Some("sess-stale"),
-                    None,
-                    None,
-                    Some("op-cwe-1"),
-                    &pre_pull,
+                    Ok(Reply::DriveSyncCommittedWithError {
+                        outcome: DriveSyncOutcome {
+                            action: "pulled".into(),
+                            conflict: false,
+                            local_path: path_a.clone(),
+                            drive: unsynced_drive.clone(),
+                            remote: None,
+                        },
+                        message: "manifest failed".into(),
+                    }),
                     w,
                     cx,
                 );
@@ -2229,21 +2057,25 @@ mod tests {
                 // 3. Matching path + session + server confirmation discards pre-confirmation row-0
                 // draft, preserves post-confirmation row-1 edits, applies unsynced Drive status,
                 // and shows warning!
-                book.finish_drive_sync_committed_with_error(
-                    DriveSyncOutcome {
-                        action: "pulled".into(),
-                        conflict: false,
-                        local_path: path_a.clone(),
-                        drive: unsynced_drive.clone(),
-                        remote: None,
+                book.finish_drive_sync_reply(
+                    crate::drive_ui::DriveSyncReplyContext {
+                        pull: true,
+                        discard_local: true,
+                        expected_session_id: Some("sess-a"),
+                        sync_id: None,
+                        operation_id: Some("op-cwe-1"),
+                        pre_pull_drafts: &pre_pull,
                     },
-                    "Drive pull saved on disk, but manifest update failed.".into(),
-                    true,
-                    Some("sess-a"),
-                    None,
-                    None,
-                    Some("op-cwe-1"),
-                    &pre_pull,
+                    Ok(Reply::DriveSyncCommittedWithError {
+                        outcome: DriveSyncOutcome {
+                            action: "pulled".into(),
+                            conflict: false,
+                            local_path: path_a.clone(),
+                            drive: unsynced_drive.clone(),
+                            remote: None,
+                        },
+                        message: "Drive pull saved on disk, but manifest update failed.".into(),
+                    }),
                     w,
                     cx,
                 );
@@ -2356,15 +2188,21 @@ mod tests {
                 book.state.as_mut().unwrap().cells[0].source = "pulled_0 = 1".into();
                 book.state.as_mut().unwrap().cells[1].revision = 2;
                 book.state.as_mut().unwrap().cells[1].source = "pulled_1 = 2".into();
-                book.last_observed_drive_pull_outcome = Some(("op-route-cwe".into(), true, true));
+                book.drive_sync.set_last_observed_pull_outcome(Some((
+                    "op-route-cwe".into(),
+                    true,
+                    true,
+                )));
 
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-a"),
-                    None,
-                    Some(pull_id),
-                    &pre_pull,
+                    crate::drive_ui::DriveSyncReplyContext {
+                        pull: true,
+                        discard_local: true,
+                        expected_session_id: Some("sess-a"),
+                        sync_id: Some(pull_id),
+                        operation_id: None,
+                        pre_pull_drafts: &pre_pull,
+                    },
                     Ok(preserved),
                     w,
                     cx,
@@ -2437,16 +2275,17 @@ mod tests {
                     book.drive_sync_actions_disabled(),
                     "Drive pull menu action must be disabled while pull #1 is in flight"
                 );
-                let sync_id_1 = book.active_drive_sync_id.expect("sync #1 active");
+                let sync_id_1 = book.drive_sync.active_sync_id().expect("sync #1 active");
                 let pull_1 = book
-                    .pending_destructive_pull
-                    .clone()
+                    .drive_sync
+                    .active_destructive_pull()
+                    .cloned()
                     .expect("destructive pull #1 active");
 
                 // 2. Starting a second pull MUST be rejected BEFORE opening its confirmation prompt.
                 book.sync_notebook_with_drive(false, true, w, cx);
                 assert!(
-                    book.pending_drive_pull_confirm.is_none(),
+                    book.drive_sync.pending_pull_confirm().is_none(),
                     "second pull must not open a confirmation prompt while pull #1 is in flight"
                 );
                 assert!(
@@ -2462,8 +2301,8 @@ mod tests {
                 // rejected without overwriting pull #1's protection!
                 book.execute_drive_sync(false, true, true, Some(confirm1), w, cx);
                 assert_eq!(book.test_drive_sync_requests.len(), 1);
-                assert_eq!(book.active_drive_sync_id, Some(sync_id_1));
-                assert_eq!(book.pending_destructive_pull.as_ref(), Some(&pull_1));
+                assert_eq!(book.drive_sync.active_sync_id(), Some(sync_id_1));
+                assert_eq!(book.drive_sync.active_destructive_pull(), Some(&pull_1));
                 assert!(
                     book.begin_pending_destructive_drive_pull(cx).is_none(),
                     "begin_pending_destructive_drive_pull must never overwrite an existing pull"
@@ -2471,18 +2310,20 @@ mod tests {
 
                 // 4. A rejected/mismatched pull #2 reply MUST NOT clear pull #1's protection.
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-1"),
-                    Some(sync_id_1 + 99),
-                    Some(pull_1.id + 99),
-                    &pull_1.drafts,
+                    crate::drive_ui::DriveSyncReplyContext {
+                        pull: true,
+                        discard_local: true,
+                        expected_session_id: Some("sess-1"),
+                        sync_id: Some(sync_id_1 + 99),
+                        operation_id: None,
+                        pre_pull_drafts: pull_1.drafts().unwrap(),
+                    },
                     Err(anyhow::anyhow!("rejected concurrent pull")),
                     w,
                     cx,
                 );
-                assert_eq!(book.active_drive_sync_id, Some(sync_id_1));
-                assert_eq!(book.pending_destructive_pull.as_ref(), Some(&pull_1));
+                assert_eq!(book.drive_sync.active_sync_id(), Some(sync_id_1));
+                assert_eq!(book.drive_sync.active_destructive_pull(), Some(&pull_1));
                 assert!(book.drive_sync_actions_disabled());
 
                 // 5. Navigating away while pull #1 is still in flight MUST NOT publish the draft
@@ -2519,8 +2360,11 @@ mod tests {
                 // re-enables Drive menu actions, and discards the confirmed draft.
                 book.state.as_mut().unwrap().cells[0].revision = 2;
                 book.state.as_mut().unwrap().cells[0].source = "pulled_remote = 99".into();
-                book.last_observed_drive_pull_outcome =
-                    Some((pull_1.operation_id.clone(), true, true));
+                book.drive_sync.set_last_observed_pull_outcome(Some((
+                    pull_1.operation_id.clone(),
+                    true,
+                    true,
+                )));
                 let outcome = DriveSyncOutcome {
                     action: "pulled".into(),
                     conflict: false,
@@ -2538,18 +2382,20 @@ mod tests {
                     remote: None,
                 };
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-1"),
-                    Some(sync_id_1),
-                    Some(pull_1.id),
-                    &pull_1.drafts,
+                    crate::drive_ui::DriveSyncReplyContext {
+                        pull: true,
+                        discard_local: true,
+                        expected_session_id: Some("sess-1"),
+                        sync_id: Some(sync_id_1),
+                        operation_id: None,
+                        pre_pull_drafts: pull_1.drafts().unwrap(),
+                    },
                     Ok(Reply::DriveSynced(outcome)),
                     w,
                     cx,
                 );
-                assert!(book.active_drive_sync_id.is_none());
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_sync_id().is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert!(!book.drive_sync_actions_disabled());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
@@ -2615,7 +2461,7 @@ mod tests {
                 // 1. Start "Sync to Google Drive" (file A) -> Push as New Drive Copy MUST be
                 //    disabled in menu AND rejected before starting!
                 book.execute_drive_sync(false, false, false, None, w, cx);
-                let sync_a_id = book.active_drive_sync_id.expect("sync A active");
+                let sync_a_id = book.drive_sync.active_sync_id().expect("sync A active");
                 assert_eq!(book.test_drive_sync_requests.len(), 1);
                 assert!(book.drive_sync_actions_disabled());
                 assert!(
@@ -2635,7 +2481,7 @@ mod tests {
                     "unexpected status: {:?}",
                     book.message
                 );
-                assert_eq!(book.active_drive_sync_id, Some(sync_a_id));
+                assert_eq!(book.drive_sync.active_sync_id(), Some(sync_a_id));
 
                 // Complete Sync A -> guard releases, actions re-enable.
                 let outcome_a = DriveSyncOutcome {
@@ -2646,17 +2492,19 @@ mod tests {
                     remote: None,
                 };
                 book.finish_drive_sync_reply(
-                    false,
-                    false,
-                    Some("sess-push-copy"),
-                    Some(sync_a_id),
-                    None,
-                    &std::collections::HashMap::new(),
-                    Ok(Reply::DriveSynced(outcome_a)),
-                    w,
-                    cx,
-                );
-                assert!(book.active_drive_sync_id.is_none());
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: false,
+        discard_local: false,
+        expected_session_id: Some("sess-push-copy"),
+        sync_id: Some(sync_a_id),
+        operation_id: None,
+        pre_pull_drafts: &std::collections::HashMap::new(),
+    },
+    Ok(Reply::DriveSynced(outcome_a)),
+    w,
+    cx,
+);
+                assert!(book.drive_sync.active_sync_id().is_none());
                 assert!(!book.push_notebook_to_drive_disabled());
 
                 // 2. Start "Push as New Drive Copy" (clean local notebook) -> holds
@@ -2664,7 +2512,7 @@ mod tests {
                 //    are ALL disabled and rejected!
                 book.push_notebook_to_drive(w, cx);
                 let copy_sync_id = book
-                    .active_local_drive_push_id
+                    .drive_sync.active_local_push_id()
                     .expect("Push as New Drive Copy must hold active_local_drive_push_id");
                 assert_eq!(book.test_push_new_copy_paths, vec![path.clone()]);
                 assert!(book.drive_sync_in_flight());
@@ -2693,7 +2541,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert_eq!(book.active_local_drive_push_id, Some(copy_sync_id));
+                assert_eq!(book.drive_sync.active_local_push_id(), Some(copy_sync_id));
                 assert_eq!(book.test_push_new_copy_paths.len(), 1);
 
                 // Stale completion from an old push_id MUST NOT overwrite Drive metadata or clear
@@ -2715,7 +2563,7 @@ mod tests {
                     Some(copy_sync_id + 99),
                     cx,
                 );
-                assert_eq!(book.active_local_drive_push_id, Some(copy_sync_id));
+                assert_eq!(book.drive_sync.active_local_push_id(), Some(copy_sync_id));
                 assert_eq!(
                     book.state
                         .as_ref()
@@ -2743,7 +2591,7 @@ mod tests {
                     Some(copy_sync_id),
                     cx,
                 );
-                assert!(book.active_local_drive_push_id.is_none());
+                assert!(book.drive_sync.active_local_push_id().is_none());
                 assert!(!book.drive_sync_in_flight());
                 assert_eq!(
                     book.state
@@ -2780,7 +2628,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.active_local_drive_push_id.is_none());
+                assert!(book.drive_sync.active_local_push_id().is_none());
                 assert_eq!(book.test_push_new_copy_paths.len(), 1);
 
                 // 5. Dirty notebook Push as New Drive Copy acquires `active_local_drive_push_id` BEFORE
@@ -2796,7 +2644,7 @@ mod tests {
 
                 book.push_notebook_to_drive(w, cx);
                 let dirty_sync_id = book
-                    .active_local_drive_push_id
+                    .drive_sync.active_local_push_id()
                     .expect("dirty Push as New Drive Copy must hold active_local_drive_push_id across async save");
                 assert!(book.drive_sync_in_flight());
                 assert!(book.push_notebook_to_drive_disabled());
@@ -2816,7 +2664,7 @@ mod tests {
         window
             .update(cx, |book, _, _| {
                 assert!(
-                    book.active_local_drive_push_id.is_none(),
+                    book.drive_sync.active_local_push_id().is_none(),
                     "aborted async save during Push as New Drive Copy must release active_local_drive_push_id"
                 );
                 assert!(!book.drive_sync_in_flight());
@@ -2959,7 +2807,7 @@ mod tests {
                         .as_deref(),
                     Some("file-a")
                 );
-                book.pending_drive_pull_confirm = Some(confirm.clone());
+                book.drive_sync.set_pending_pull_confirm(confirm.clone());
                 book.state.as_mut().unwrap().drive = Some(drive_b.clone());
                 assert!(
                     book.verify_and_consume_drive_pull_confirm(&confirm)
@@ -2974,21 +2822,27 @@ mod tests {
                 book.test_sent_drafts.clear();
                 book.test_drive_sync_requests.clear();
                 book.execute_drive_sync(false, true, true, Some(confirm), w, cx);
-                assert!(book.pending_destructive_pull.is_some());
+                assert!(book.has_pending_destructive_pull());
                 assert!(book.drive_sync_in_flight());
 
                 book.disconnect_session();
                 assert!(
-                    book.pending_destructive_pull.is_some(),
+                    book.has_pending_destructive_pull(),
                     "disconnect_session must retain pending_destructive_pull across disconnect"
                 );
-                assert!(book.pending_destructive_pull.as_ref().unwrap().disconnected);
+                assert!(
+                    book.drive_sync
+                        .active_destructive_pull()
+                        .unwrap()
+                        .is_awaiting_status()
+                );
                 assert!(book.drive_sync_in_flight());
 
                 // 3. Reconnect to SAME session & path while server STILL reports
                 //    `drive_sync_in_flight == true` -> pull guard, draft & Run suppression STAY active!
                 let pull_op_id = book
-                    .pending_destructive_pull
+                    .drive_sync
+                    .active_destructive_pull()
                     .as_ref()
                     .unwrap()
                     .operation_id
@@ -3013,7 +2867,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull.is_some(),
+                    book.has_pending_destructive_pull(),
                     "same-session reconnect while drive_sync_in_flight==true must retain pull guard"
                 );
                 assert!(book.drive_sync_in_flight());
@@ -3049,7 +2903,8 @@ mod tests {
                 // 4. Server completes the pull and reports `drive_sync_in_flight == false` with
                 //    matching `last_drive_pull_outcome: (pull_op_id, true)` -> guard clears & pre-pull draft discards!
                 let pull_op_id = book
-                    .pending_destructive_pull
+                    .drive_sync
+                    .active_destructive_pull()
                     .as_ref()
                     .unwrap()
                     .operation_id
@@ -3102,7 +2957,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull.is_none(),
+                    book.drive_sync.active_destructive_pull().is_none(),
                     "pull guard must clear once server confirms drive_sync_in_flight == false"
                 );
                 assert!(!book.drive_sync_in_flight());
@@ -3116,7 +2971,7 @@ mod tests {
                 let confirm2 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
                 book.disconnect_session();
-                assert!(book.pending_destructive_pull.is_some());
+                assert!(book.has_pending_destructive_pull());
                 book.apply_projection_with_state_flags(
                     make_proj(
                         "sess-slow-pull",
@@ -3133,7 +2988,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull.is_none(),
+                    book.drive_sync.active_destructive_pull().is_none(),
                     "different path on reconnect must clear previous path's destructive pull guard"
                 );
             })
@@ -3247,7 +3102,7 @@ mod tests {
                 // 1. Start local Push as New Drive Copy -> acquires independent local reservation.
                 book.push_notebook_to_drive(w, cx);
                 let push_id = book
-                    .active_local_drive_push_id
+                    .drive_sync.active_local_push_id()
                     .expect("local new-copy push reservation must be acquired");
                 assert_eq!(book.test_push_new_copy_paths.len(), 1);
                 assert!(book.drive_sync_in_flight());
@@ -3257,7 +3112,7 @@ mod tests {
                 //    block any second concurrent upload or DriveSync!
                 book.disconnect_session();
                 assert_eq!(
-                    book.active_local_drive_push_id,
+                    book.drive_sync.active_local_push_id(),
                     Some(push_id),
                     "disconnect_session must NOT clear active_local_drive_push_id"
                 );
@@ -3271,7 +3126,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert_eq!(book.active_local_drive_push_id, Some(push_id));
+                assert_eq!(book.drive_sync.active_local_push_id(), Some(push_id));
                 assert!(book.push_notebook_to_drive_disabled());
                 book.push_notebook_to_drive(w, cx);
                 book.sync_notebook_with_drive(false, false, w, cx);
@@ -3294,7 +3149,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert_eq!(book.active_local_drive_push_id, Some(push_id));
+                assert_eq!(book.drive_sync.active_local_push_id(), Some(push_id));
                 book.push_notebook_to_drive(w, cx);
                 assert_eq!(book.test_push_new_copy_paths.len(), 1);
 
@@ -3309,7 +3164,7 @@ mod tests {
                     drive: drive_b.clone(),
                 };
                 book.finish_push_local_notebook_result_for_sync(Ok(report_b), Some(push_id), cx);
-                assert!(book.active_local_drive_push_id.is_none());
+                assert!(book.drive_sync.active_local_push_id().is_none());
                 assert!(!book.drive_sync_in_flight());
                 assert_eq!(
                     book.state
@@ -3435,7 +3290,7 @@ mod tests {
                     Some(push_id),
                     cx,
                 );
-                assert!(book.pending_local_drive_meta.is_some());
+                assert!(book.drive_sync.pending_local_meta().is_some());
                 assert_eq!(
                     book.state
                         .as_ref()
@@ -3456,7 +3311,7 @@ mod tests {
                         cx,
                     );
                     assert!(
-                        book.pending_local_drive_meta.is_some(),
+                        book.drive_sync.pending_local_meta().is_some(),
                         "delayed `{kind}` event with conflicting file A must NOT clear pending_local_drive_meta"
                     );
                     assert_eq!(
@@ -3479,7 +3334,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_local_drive_meta.is_none(),
+                    book.drive_sync.pending_local_meta().is_none(),
                     "matching file-b event must clear pending_local_drive_meta"
                 );
                 assert_eq!(
@@ -3494,7 +3349,8 @@ mod tests {
 
                 // 3. Re-arm pending_local_drive_meta for B, then update disk manifest to C ->
                 //    disk manifest verification clears pending_local_drive_meta and accepts C!
-                book.pending_local_drive_meta = Some((path.clone(), drive_b.clone()));
+                book.drive_sync
+                    .set_pending_local_meta(path.clone(), drive_b.clone());
                 save_manifest(
                     &path,
                     &DriveSyncManifest {
@@ -3517,7 +3373,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_local_drive_meta.is_none(),
+                    book.drive_sync.pending_local_meta().is_none(),
                     "disk manifest pointing to C must clear pending_local_drive_meta for B"
                 );
                 assert_eq!(
@@ -3618,7 +3474,7 @@ mod tests {
                 let confirm1 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm1), w, cx);
                 let op_id_1 = book
-                    .pending_destructive_pull
+                    .drive_sync.active_destructive_pull()
                     .as_ref()
                     .unwrap()
                     .operation_id
@@ -3656,7 +3512,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_some());
+                assert!(book.has_pending_destructive_pull());
 
                 // 2. Editor B edited another cell (advancing revision 3 -> 4!) -> server cancels
                 //    pull and sends `drive_sync_failed` with `committed: false`!
@@ -3684,7 +3540,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "editor_a_unsaved_draft = 1",
@@ -3697,7 +3553,7 @@ mod tests {
                 let confirm2 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
                 let op_id_2 = book
-                    .pending_destructive_pull
+                    .drive_sync.active_destructive_pull()
                     .as_ref()
                     .unwrap()
                     .operation_id
@@ -3730,7 +3586,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull.is_some(),
+                    book.has_pending_destructive_pull(),
                     "intermediate stream event with mismatched operation_id must NOT release pending pull"
                 );
                 let snap_13 = book.state.clone().unwrap();
@@ -3746,7 +3602,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "editor_a_unsaved_draft = 1",
@@ -3780,7 +3636,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull.is_some(),
+                    book.has_pending_destructive_pull(),
                     "intermediate stream event with unknown outcome must NOT release pending pull"
                 );
                 let snap_14 = book.state.clone().unwrap();
@@ -3796,7 +3652,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "editor_a_unsaved_draft = 1",
@@ -3807,7 +3663,7 @@ mod tests {
                 let confirm4 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm4), w, cx);
                 let op_id_4 = book
-                    .pending_destructive_pull
+                    .drive_sync.active_destructive_pull()
                     .as_ref()
                     .unwrap()
                     .operation_id
@@ -3837,7 +3693,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "pulled_from_drive = 42",
@@ -3932,20 +3788,26 @@ mod tests {
                 //    subscription stays connected!
                 let confirm = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm), w, cx);
-                let sync_id = book.active_drive_sync_id.expect("active_drive_sync_id");
+                let sync_id = book
+                    .drive_sync
+                    .active_sync_id()
+                    .expect("active_drive_sync_id");
                 let pull = book
-                    .pending_destructive_pull
-                    .clone()
+                    .drive_sync
+                    .active_destructive_pull()
+                    .cloned()
                     .expect("pending_destructive_pull");
                 assert_eq!(book.test_drive_sync_status_requests, 0);
 
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-transport"),
-                    Some(sync_id),
-                    Some(pull.id),
-                    &pull.drafts,
+                    crate::drive_ui::DriveSyncReplyContext {
+                        pull: true,
+                        discard_local: true,
+                        expected_session_id: Some("sess-transport"),
+                        sync_id: Some(sync_id),
+                        operation_id: None,
+                        pre_pull_drafts: pull.drafts().unwrap(),
+                    },
                     Err(anyhow::Error::new(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "session ended before sending a reply",
@@ -3958,15 +3820,15 @@ mod tests {
                 // `pending_destructive_pull` (marked disconnected) and immediately request
                 // authoritative `Request::Snapshot`!
                 assert_eq!(
-                    book.active_drive_sync_id,
+                    book.drive_sync.active_sync_id(),
                     Some(sync_id),
                     "transport error must NOT clear active_drive_sync_id"
                 );
-                assert!(book.active_drive_sync_transport_lost);
+                assert!(book.drive_sync.is_awaiting_authoritative_status());
                 assert!(
-                    book.pending_destructive_pull
-                        .as_ref()
-                        .is_some_and(|p| p.id == pull.id && p.disconnected),
+                    book.drive_sync
+                        .active_destructive_pull()
+                        .is_some_and(|p| p.id == pull.id && p.is_awaiting_status()),
                     "transport error must retain pending_destructive_pull with disconnected=true"
                 );
                 assert_eq!(
@@ -3999,8 +3861,8 @@ mod tests {
                     w,
                     cx,
                 );
-                assert_eq!(book.active_drive_sync_id, Some(sync_id));
-                assert!(book.pending_destructive_pull.is_some());
+                assert_eq!(book.drive_sync.active_sync_id(), Some(sync_id));
+                assert!(book.has_pending_destructive_pull());
                 assert!(book.drive_sync_in_flight());
 
                 // 3. Subscription delivers completion confirming our operation failed (`committed: false`) ->
@@ -4027,9 +3889,9 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.active_drive_sync_id.is_none());
-                assert!(!book.active_drive_sync_transport_lost);
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_sync_id().is_none());
+                assert!(!book.drive_sync.is_awaiting_authoritative_status());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert!(!book.drive_sync_in_flight());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
@@ -4040,15 +3902,21 @@ mod tests {
                 //    guards immediately without probing Snapshot and preserves local draft!
                 let confirm2 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
-                let sync_id_2 = book.active_drive_sync_id.expect("sync 2");
-                let pull_2 = book.pending_destructive_pull.clone().expect("pull 2");
+                let sync_id_2 = book.drive_sync.active_sync_id().expect("sync 2");
+                let pull_2 = book
+                    .drive_sync
+                    .active_destructive_pull()
+                    .cloned()
+                    .expect("pull 2");
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-transport"),
-                    Some(sync_id_2),
-                    Some(pull_2.id),
-                    &pull_2.drafts,
+                    crate::drive_ui::DriveSyncReplyContext {
+                        pull: true,
+                        discard_local: true,
+                        expected_session_id: Some("sess-transport"),
+                        sync_id: Some(sync_id_2),
+                        operation_id: None,
+                        pre_pull_drafts: pull_2.drafts().unwrap(),
+                    },
                     Err(SessionRefusal {
                         cause: Some(ErrorCause::FileChanged),
                         code: "conflict".into(),
@@ -4058,8 +3926,8 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.active_drive_sync_id.is_none());
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_sync_id().is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert!(!book.drive_sync_in_flight());
                 assert_eq!(
                     book.test_drive_sync_status_requests, 1,
@@ -4157,18 +4025,20 @@ mod tests {
                 //    MUST preserve pre-pull local draft!
                 let confirm1 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm1), w, cx);
-                let sync1 = book.active_drive_sync_id.expect("sync 1");
-                let pull1 = book.pending_destructive_pull.clone().expect("pull 1");
+                let sync1 = book.drive_sync.active_sync_id().expect("sync 1");
+                let pull1 = book.drive_sync.active_destructive_pull().cloned().expect("pull 1");
                 book.state.as_mut().unwrap().cells[0].source = "x = 'external_conflict'".into();
                 book.state.as_mut().unwrap().cells[0].revision = 4;
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-conflict"),
-                    Some(sync1),
-                    Some(pull1.id),
-                    &pull1.drafts,
-                    Ok(Reply::DriveSyncCommittedWithError {
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-conflict"),
+        sync_id: Some(sync1),
+        operation_id: None,
+        pre_pull_drafts: pull1.drafts().unwrap(),
+    },
+    Ok(Reply::DriveSyncCommittedWithError {
                         outcome: DriveSyncOutcome {
                             action: "pulled".into(),
                             conflict: true,
@@ -4179,10 +4049,10 @@ mod tests {
                         message: "post-replace dir fsync failed after concurrent external write"
                             .into(),
                     }),
-                    w,
-                    cx,
-                );
-                assert!(book.pending_destructive_pull.is_none());
+    w,
+    cx,
+);
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "important_local_draft = 1",
@@ -4193,8 +4063,8 @@ mod tests {
                 //    matching `operation_id` MUST ALSO preserve pre-pull local draft!
                 let confirm2 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
-                let sync2 = book.active_drive_sync_id.expect("sync 2");
-                let pull2 = book.pending_destructive_pull.clone().expect("pull 2");
+                let sync2 = book.drive_sync.active_sync_id().expect("sync 2");
+                let pull2 = book.drive_sync.active_destructive_pull().cloned().expect("pull 2");
                 book.apply_change_with_state_flags(
                     SessionChange {
                         cursor: Cursor {
@@ -4218,22 +4088,24 @@ mod tests {
                     cx,
                 );
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-conflict"),
-                    Some(sync2),
-                    Some(pull2.id),
-                    &pull2.drafts,
-                    Ok(Reply::DriveSynced(DriveSyncOutcome {
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-conflict"),
+        sync_id: Some(sync2),
+        operation_id: None,
+        pre_pull_drafts: pull2.drafts().unwrap(),
+    },
+    Ok(Reply::DriveSynced(DriveSyncOutcome {
                         action: "pulled".into(),
                         conflict: false,
                         local_path: path.clone(),
                         drive: drive_conflict.clone(),
                         remote: None,
                     })),
-                    w,
-                    cx,
-                );
+    w,
+    cx,
+);
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "important_local_draft = 1",
@@ -4245,23 +4117,25 @@ mod tests {
                 //    MUST release protection and PRESERVE captured local draft!
                 let confirm3 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm3), w, cx);
-                let sync3 = book.active_drive_sync_id.expect("sync 3");
-                let pull3 = book.pending_destructive_pull.clone().expect("pull 3");
+                let sync3 = book.drive_sync.active_sync_id().expect("sync 3");
+                let pull3 = book.drive_sync.active_destructive_pull().cloned().expect("pull 3");
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-conflict"),
-                    Some(sync3),
-                    Some(pull3.id),
-                    &pull3.drafts,
-                    Err(anyhow::Error::new(std::io::Error::new(
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-conflict"),
+        sync_id: Some(sync3),
+        operation_id: None,
+        pre_pull_drafts: pull3.drafts().unwrap(),
+    },
+    Err(anyhow::Error::new(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "reply lost during dir-fsync conflict",
                     ))),
-                    w,
-                    cx,
-                );
-                assert!(book.pending_destructive_pull.is_some());
+    w,
+    cx,
+);
+                assert!(book.has_pending_destructive_pull());
                 let mut status_12 = book.state.clone().unwrap();
                 status_12.event = 12;
                 book.state.as_mut().unwrap().event = 12;
@@ -4277,8 +4151,8 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
-                assert!(book.active_drive_sync_id.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
+                assert!(book.drive_sync.active_sync_id().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "important_local_draft = 1",
@@ -4288,7 +4162,7 @@ mod tests {
                 // 4. Control: matching `(op_id, committed == true, discard_drafts == true)` DOES discard!
                 let confirm4 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm4), w, cx);
-                let pull4 = book.pending_destructive_pull.clone().expect("pull 4");
+                let pull4 = book.drive_sync.active_destructive_pull().cloned().expect("pull 4");
                 book.disconnect_session();
                 book.state.as_mut().unwrap().cells[0].source = "x = 'clean_pulled'".into();
                 book.state.as_mut().unwrap().cells[0].revision = 5;
@@ -4314,7 +4188,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "x = 'clean_pulled'",
@@ -4408,23 +4282,25 @@ mod tests {
                 // destructive pull starts at event 12 -> request transport drops!
                 let confirm1 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm1), w, cx);
-                let sync1 = book.active_drive_sync_id.expect("sync 1");
-                let pull1 = book.pending_destructive_pull.clone().expect("pull 1");
+                let sync1 = book.drive_sync.active_sync_id().expect("sync 1");
+                let pull1 = book.drive_sync.active_destructive_pull().cloned().expect("pull 1");
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-queued-idle"),
-                    Some(sync1),
-                    Some(pull1.id),
-                    &pull1.drafts,
-                    Err(anyhow::Error::new(std::io::Error::new(
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-queued-idle"),
+        sync_id: Some(sync1),
+        operation_id: None,
+        pre_pull_drafts: pull1.drafts().unwrap(),
+    },
+    Err(anyhow::Error::new(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "transport dropped mid-pull",
                     ))),
-                    w,
-                    cx,
-                );
-                let probe_gen_1 = book.resume_generation;
+    w,
+    cx,
+);
+                let probe_gen_1 = book.reconnect.probe_generation();
 
                 // Event 11 (`editor_attached`, idle Drive state) arrives BEFORE status probe!
                 book.apply_change_with_state_flags(
@@ -4450,11 +4326,11 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull.is_some(),
+                    book.has_pending_destructive_pull(),
                     "earlier queued idle event 11 MUST NOT release pending_destructive_pull before status probe"
                 );
                 assert_eq!(
-                    book.active_drive_sync_id,
+                    book.drive_sync.active_sync_id(),
                     Some(sync1),
                     "earlier queued idle event 11 MUST NOT clear active_drive_sync_id before status probe"
                 );
@@ -4487,8 +4363,8 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_some());
-                assert_eq!(book.active_drive_sync_id, Some(sync1));
+                assert!(book.has_pending_destructive_pull());
+                assert_eq!(book.drive_sync.active_sync_id(), Some(sync1));
 
                 // Event 12 (`drive_sync_started`) arrives -> STILL protected!
                 book.apply_change_with_state_flags(
@@ -4513,8 +4389,8 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_some());
-                assert_eq!(book.active_drive_sync_id, Some(sync1));
+                assert!(book.has_pending_destructive_pull());
+                assert_eq!(book.drive_sync.active_sync_id(), Some(sync1));
 
                 // Event 13 delivers matching completion (`committed: false, discard_drafts: false`) ->
                 // releases BOTH guards and preserves draft!
@@ -4540,8 +4416,8 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
-                assert!(book.active_drive_sync_id.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
+                assert!(book.drive_sync.active_sync_id().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "unsaved_during_pull = 1"
@@ -4551,23 +4427,25 @@ mod tests {
                 //     idle event 14 arrives AFTER status probe! ===
                 let confirm2 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
-                let sync2 = book.active_drive_sync_id.expect("sync 2");
-                let pull2 = book.pending_destructive_pull.clone().expect("pull 2");
+                let sync2 = book.drive_sync.active_sync_id().expect("sync 2");
+                let pull2 = book.drive_sync.active_destructive_pull().cloned().expect("pull 2");
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-queued-idle"),
-                    Some(sync2),
-                    Some(pull2.id),
-                    &pull2.drafts,
-                    Err(anyhow::Error::new(std::io::Error::new(
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-queued-idle"),
+        sync_id: Some(sync2),
+        operation_id: None,
+        pre_pull_drafts: pull2.drafts().unwrap(),
+    },
+    Err(anyhow::Error::new(std::io::Error::new(
                         std::io::ErrorKind::ConnectionReset,
                         "transport reset mid-pull",
                     ))),
-                    w,
-                    cx,
-                );
-                let probe_gen_2 = book.resume_generation;
+    w,
+    cx,
+);
+                let probe_gen_2 = book.reconnect.probe_generation();
 
                 // Status probe returns FIRST: pull2 IS active at event 15 (desktop still at event 13)!
                 book.finish_resumed_status_reply(
@@ -4588,8 +4466,8 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_some());
-                assert!(book.server_drive_sync_in_flight);
+                assert!(book.has_pending_destructive_pull());
+                assert!(book.drive_sync.server_in_flight());
 
                 // Queued idle event 14 (`editor_attached`, `< status.event = 15`) arrives AFTER status probe!
                 book.apply_change_with_state_flags(
@@ -4615,16 +4493,16 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull.is_some(),
+                    book.has_pending_destructive_pull(),
                     "earlier queued idle event 14 (< status.event 15) MUST NOT release pending_destructive_pull after status probe"
                 );
                 assert_eq!(
-                    book.active_drive_sync_id,
+                    book.drive_sync.active_sync_id(),
                     Some(sync2),
                     "earlier queued idle event 14 (< status.event 15) MUST NOT clear active_drive_sync_id"
                 );
                 assert!(
-                    book.server_drive_sync_in_flight,
+                    book.drive_sync.server_in_flight(),
                     "earlier event < confirmed active event must NOT clobber server_drive_sync_in_flight"
                 );
                 book.test_sent_drafts.clear();
@@ -4654,7 +4532,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_some());
+                assert!(book.has_pending_destructive_pull());
 
                 // Event 16 delivers matching completion (`committed: true, discard_drafts: true`) ->
                 // releases BOTH guards and discards pre-pull draft!
@@ -4682,8 +4560,8 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
-                assert!(book.active_drive_sync_id.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
+                assert!(book.drive_sync.active_sync_id().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "pulled_after_16 = 99"
@@ -4766,25 +4644,27 @@ mod tests {
                     //    MUST retain guard, MUST NOT discard draft, and MUST request Request::Status!
                     let confirm1 = book.capture_drive_pull_confirm().unwrap();
                     book.execute_drive_sync(false, true, true, Some(confirm1), w, cx);
-                    let sync1 = book.active_drive_sync_id.expect("sync 1");
-                    let pull1 = book.pending_destructive_pull.clone().expect("pull 1");
+                    let sync1 = book.drive_sync.active_sync_id().expect("sync 1");
+                    let pull1 = book.drive_sync.active_destructive_pull().cloned().expect("pull 1");
                     book.state.as_mut().unwrap().cells[0].source = "x = 'pulled_1'".into();
                     book.state.as_mut().unwrap().cells[0].revision = 4;
                     book.test_drive_sync_status_requests = 0;
 
                     book.finish_drive_sync_reply(
-                        true,
-                        true,
-                        Some("sess-direct-confirm"),
-                        Some(sync1),
-                        Some(pull1.id),
-                        &pull1.drafts,
-                        Ok(make_reply(false)),
-                        w,
-                        cx,
-                    );
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-direct-confirm"),
+        sync_id: Some(sync1),
+        operation_id: None,
+        pre_pull_drafts: pull1.drafts().unwrap(),
+    },
+    Ok(make_reply(false)),
+    w,
+    cx,
+);
                     assert!(
-                        book.pending_destructive_pull.is_some(),
+                        book.has_pending_destructive_pull(),
                         "unconfirmed direct reply (None outcome, cwe={use_committed_with_error}) must retain guard"
                     );
                     assert_eq!(
@@ -4799,7 +4679,7 @@ mod tests {
 
                     // Status confirms `(op_id, committed: true, discard_drafts: false)` ->
                     // releases guard and PRESERVES draft!
-                    let probe_gen_1 = book.resume_generation;
+                    let probe_gen_1 = book.reconnect.probe_generation();
                     book.finish_resumed_status_reply(
                         "sess-direct-confirm",
                         probe_gen_1,
@@ -4818,7 +4698,7 @@ mod tests {
                         w,
                         cx,
                     );
-                    assert!(book.pending_destructive_pull.is_none());
+                    assert!(book.drive_sync.active_destructive_pull().is_none());
                     assert_eq!(
                         book.fields["row-0"].input.read(cx).value(),
                         "keep_until_confirmed = 1",
@@ -4827,28 +4707,29 @@ mod tests {
 
                     // 2. Direct reply while `last_observed_drive_pull_outcome` belongs to ANOTHER
                     //    operation ID -> MUST ALSO treat as Unconfirmed, retain guard, and probe!
-                    book.last_observed_drive_pull_outcome =
-                        Some(("older-unrelated-op".into(), true, true));
+                    book.drive_sync.set_last_observed_pull_outcome(Some(("older-unrelated-op".into(), true, true)));
                     let confirm2 = book.capture_drive_pull_confirm().unwrap();
                     book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
-                    let sync2 = book.active_drive_sync_id.expect("sync 2");
-                    let pull2 = book.pending_destructive_pull.clone().expect("pull 2");
+                    let sync2 = book.drive_sync.active_sync_id().expect("sync 2");
+                    let pull2 = book.drive_sync.active_destructive_pull().cloned().expect("pull 2");
                     book.state.as_mut().unwrap().cells[0].source = "x = 'pulled_2'".into();
                     book.state.as_mut().unwrap().cells[0].revision = 5;
 
                     book.finish_drive_sync_reply(
-                        true,
-                        true,
-                        Some("sess-direct-confirm"),
-                        Some(sync2),
-                        Some(pull2.id),
-                        &pull2.drafts,
-                        Ok(make_reply(false)),
-                        w,
-                        cx,
-                    );
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-direct-confirm"),
+        sync_id: Some(sync2),
+        operation_id: None,
+        pre_pull_drafts: pull2.drafts().unwrap(),
+    },
+    Ok(make_reply(false)),
+    w,
+    cx,
+);
                     assert!(
-                        book.pending_destructive_pull.is_some(),
+                        book.has_pending_destructive_pull(),
                         "mismatched operation_id outcome (cwe={use_committed_with_error}) must retain guard"
                     );
                     assert_eq!(
@@ -4859,7 +4740,7 @@ mod tests {
 
                     // Status confirms `(pull2.operation_id, committed: true, discard_drafts: true)` ->
                     // NOW releases guard and discards draft!
-                    let probe_gen_2 = book.resume_generation;
+                    let probe_gen_2 = book.reconnect.probe_generation();
                     book.finish_resumed_status_reply(
                         "sess-direct-confirm",
                         probe_gen_2,
@@ -4878,7 +4759,7 @@ mod tests {
                         w,
                         cx,
                     );
-                    assert!(book.pending_destructive_pull.is_none());
+                    assert!(book.drive_sync.active_destructive_pull().is_none());
                     assert_eq!(book.fields["row-0"].input.read(cx).value(), "x = 'pulled_2'");
                 })
                 .unwrap();
@@ -5007,37 +4888,39 @@ mod tests {
 
                 let confirm1 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm1), w, cx);
-                let sync1 = book.active_drive_sync_id.expect("sync 1");
-                let pull1 = book.pending_destructive_pull.clone().expect("pull 1");
+                let sync1 = book.drive_sync.active_sync_id().expect("sync 1");
+                let pull1 = book.drive_sync.active_destructive_pull().cloned().expect("pull 1");
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-queued-recon"),
-                    Some(sync1),
-                    Some(pull1.id),
-                    &pull1.drafts,
-                    Err(anyhow::Error::new(std::io::Error::new(
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-queued-recon"),
+        sync_id: Some(sync1),
+        operation_id: None,
+        pre_pull_drafts: pull1.drafts().unwrap(),
+    },
+    Err(anyhow::Error::new(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "transport dropped mid-pull",
                     ))),
-                    w,
-                    cx,
-                );
-                let probe_gen_1 = book.resume_generation;
+    w,
+    cx,
+);
+                let probe_gen_1 = book.reconnect.probe_generation();
 
                 // Queued reconnect Projection arrives AFTER transport failure!
                 book.stream_frame(Ok(queued_recon_frame), w, cx);
                 assert!(
-                    book.pending_destructive_pull.is_some(),
+                    book.has_pending_destructive_pull(),
                     "earlier queued reconnect Projection MUST NOT release newer transport-lost pull"
                 );
                 assert_eq!(
-                    book.active_drive_sync_id,
+                    book.drive_sync.active_sync_id(),
                     Some(sync1),
                     "earlier queued reconnect Projection MUST NOT clear active_drive_sync_id"
                 );
                 assert_eq!(
-                    book.resume_generation, probe_gen_1,
+                    book.reconnect.probe_generation(), probe_gen_1,
                     "earlier queued reconnect Projection MUST NOT bump resume_generation and invalidate the pull's status probe"
                 );
 
@@ -5061,8 +4944,8 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
-                assert!(book.active_drive_sync_id.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
+                assert!(book.drive_sync.active_sync_id().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "draft_under_pull = 1"
@@ -5077,35 +4960,37 @@ mod tests {
 
                 let confirm2 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
-                let sync2 = book.active_drive_sync_id.expect("sync 2");
-                let pull2 = book.pending_destructive_pull.clone().expect("pull 2");
+                let sync2 = book.drive_sync.active_sync_id().expect("sync 2");
+                let pull2 = book.drive_sync.active_destructive_pull().cloned().expect("pull 2");
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-queued-recon"),
-                    Some(sync2),
-                    Some(pull2.id),
-                    &pull2.drafts,
-                    Ok(Reply::DriveSynced(DriveSyncOutcome {
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-queued-recon"),
+        sync_id: Some(sync2),
+        operation_id: None,
+        pre_pull_drafts: pull2.drafts().unwrap(),
+    },
+    Ok(Reply::DriveSynced(DriveSyncOutcome {
                         action: "pulled".into(),
                         conflict: false,
                         local_path: path.clone(),
                         drive: drive_a.clone(),
                         remote: None,
                     })),
-                    w,
-                    cx,
-                );
-                let probe_gen_2 = book.resume_generation;
-                assert!(book.pending_destructive_pull.is_some());
+    w,
+    cx,
+);
+                let probe_gen_2 = book.reconnect.probe_generation();
+                assert!(book.has_pending_destructive_pull());
 
                 book.stream_frame(Ok(queued_recon_b), w, cx);
                 assert!(
-                    book.pending_destructive_pull.is_some(),
+                    book.has_pending_destructive_pull(),
                     "pre-initiation queued reconnect Projection must NOT release unconfirmed direct pull"
                 );
                 assert_eq!(
-                    book.resume_generation, probe_gen_2,
+                    book.reconnect.probe_generation(), probe_gen_2,
                     "pre-initiation queued reconnect Projection must NOT invalidate unconfirmed direct pull's status probe"
                 );
 
@@ -5115,7 +5000,7 @@ mod tests {
                 );
                 book.stream_frame(Ok(fresh_recon), w, cx);
                 assert!(
-                    book.pending_destructive_pull.is_none(),
+                    book.drive_sync.active_destructive_pull().is_none(),
                     "fresh post-failure reconnect Projection must release unresolved pull cleanly"
                 );
                 assert_eq!(
@@ -5209,26 +5094,28 @@ mod tests {
                 // === Case A: Editor B is syncing; Editor A's pull refusal reply is lost ===
                 let confirm1 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm1), w, cx);
-                let sync1 = book.active_drive_sync_id.expect("sync 1");
-                let pull1 = book.pending_destructive_pull.clone().expect("pull 1");
+                let sync1 = book.drive_sync.active_sync_id().expect("sync 1");
+                let pull1 = book.drive_sync.active_destructive_pull().cloned().expect("pull 1");
                 book.test_drive_sync_status_requests = 0;
 
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-competing"),
-                    Some(sync1),
-                    Some(pull1.id),
-                    &pull1.drafts,
-                    Err(anyhow::Error::new(std::io::Error::new(
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-competing"),
+        sync_id: Some(sync1),
+        operation_id: None,
+        pre_pull_drafts: pull1.drafts().unwrap(),
+    },
+    Err(anyhow::Error::new(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "refusal reply lost while B was syncing",
                     ))),
-                    w,
-                    cx,
-                );
+    w,
+    cx,
+);
                 assert_eq!(book.test_drive_sync_status_requests, 1);
-                let probe_gen_1 = book.resume_generation;
+                let probe_gen_1 = book.reconnect.probe_generation();
 
                 // Status probe #1 observes competing editor B (`op-editor-B`) active!
                 book.finish_resumed_status_reply(
@@ -5249,9 +5136,9 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_some());
+                assert!(book.has_pending_destructive_pull());
                 assert!(
-                    book.pending_destructive_pull
+                    book.drive_sync.active_destructive_pull()
                         .as_ref()
                         .unwrap()
                         .observed_competing_sync
@@ -5281,12 +5168,12 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_some());
+                assert!(book.has_pending_destructive_pull());
                 assert_eq!(
                     book.test_drive_sync_status_requests, 2,
                     "finishing competing editor sync must trigger a follow-up Request::Status probe"
                 );
-                let probe_gen_2 = book.resume_generation;
+                let probe_gen_2 = book.reconnect.probe_generation();
 
                 // Second idle StreamEvent while probe #2 is in flight must NOT spam another probe!
                 book.apply_change_with_state_flags(
@@ -5336,8 +5223,8 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
-                assert!(book.active_drive_sync_id.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
+                assert!(book.drive_sync.active_sync_id().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "my_local_edit = 42",
@@ -5358,9 +5245,9 @@ mod tests {
                 book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
                 book.disconnect_session();
                 assert!(
-                    book.pending_destructive_pull
+                    book.drive_sync.active_destructive_pull()
                         .as_ref()
-                        .is_some_and(|p| p.disconnected)
+                        .is_some_and(|p| p.is_awaiting_status())
                 );
                 let probes_before_manual = book.test_drive_sync_status_requests;
 
@@ -5371,7 +5258,7 @@ mod tests {
                     probes_before_manual + 1,
                     "manual reconnect retaining an unresolved pull must schedule a compact Request::Status probe"
                 );
-                let probe_gen_manual = book.resume_generation;
+                let probe_gen_manual = book.reconnect.probe_generation();
 
                 // Authoritative status confirms idle with no matching op -> releases guard & preserves draft!
                 book.finish_resumed_status_reply(
@@ -5392,7 +5279,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "my_local_edit = 42"
@@ -5455,8 +5342,8 @@ mod tests {
                         cx,
                     )
                     .expect("start pull");
-                book.mark_pending_destructive_drive_pull_disconnected(Some(pull_id));
-                let probe_gen = book.resume_generation;
+                book.mark_drive_sync_awaiting_status(Some(pull_id));
+                let probe_gen = book.reconnect.probe_generation();
 
                 // While in_flight == true with matching canonical path_digest -> retains guard!
                 book.finish_resumed_status_reply(
@@ -5478,7 +5365,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull.is_some(),
+                    book.has_pending_destructive_pull(),
                     "matching canonical path_digest must retain in-flight pull guard"
                 );
 
@@ -5503,7 +5390,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "x = 'from_drive'"
@@ -5530,14 +5417,15 @@ mod tests {
                     )
                     .expect("start remote pull");
                 assert_eq!(
-                    book.pending_destructive_pull
+                    book.drive_sync
+                        .active_destructive_pull()
                         .as_ref()
                         .unwrap()
                         .server_path
                         .as_deref(),
                     Some(remote_server_path.as_path())
                 );
-                book.mark_pending_destructive_drive_pull_disconnected(Some(pull_remote));
+                book.mark_drive_sync_awaiting_status(Some(pull_remote));
 
                 // Matching remote `server_path` digest retains in-flight pull guard!
                 book.finish_resumed_status_reply(
@@ -5560,7 +5448,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_some());
+                assert!(book.has_pending_destructive_pull());
 
                 // Mismatched `path_digest` (session switched notebook path!) clears guard WITHOUT
                 // discarding local draft!
@@ -5583,7 +5471,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull.is_none(),
+                    book.drive_sync.active_destructive_pull().is_none(),
                     "mismatched path_digest must release guard"
                 );
                 assert_eq!(
@@ -5680,23 +5568,25 @@ mod tests {
                 // Step 1: Pull A starts at event 10 and loses its reply!
                 let confirm_a = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm_a), w, cx);
-                let sync_a = book.active_drive_sync_id.expect("sync A");
-                let pull_a = book.pending_destructive_pull.clone().expect("pull A");
+                let sync_a = book.drive_sync.active_sync_id().expect("sync A");
+                let pull_a = book.drive_sync.active_destructive_pull().cloned().expect("pull A");
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-f1"),
-                    Some(sync_a),
-                    Some(pull_a.id),
-                    &pull_a.drafts,
-                    Err(anyhow::Error::new(std::io::Error::new(
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-f1"),
+        sync_id: Some(sync_a),
+        operation_id: None,
+        pre_pull_drafts: pull_a.drafts().unwrap(),
+    },
+    Err(anyhow::Error::new(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "pull A reply lost at ev 10",
                     ))),
-                    w,
-                    cx,
-                );
-                let probe_gen_a = book.resume_generation;
+    w,
+    cx,
+);
+                let probe_gen_a = book.reconnect.probe_generation();
 
                 // Step 2: Deferred idle status for event 12 arrives for Pull A!
                 book.finish_resumed_status_reply(
@@ -5717,7 +5607,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_some());
+                assert!(book.has_pending_destructive_pull());
 
                 // Step 3: Event 11 arrives confirming Pull A failed -> releases Pull A!
                 book.apply_change_with_state_flags(
@@ -5743,20 +5633,20 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull.is_none(),
+                    book.drive_sync.active_destructive_pull().is_none(),
                     "event 11 confirming Pull A failed must release Pull A"
                 );
 
                 // Step 4: Pull B starts at event 11 and loses its reply BEFORE event 12!
                 let confirm_b = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm_b), w, cx);
-                let sync_b = book.active_drive_sync_id.expect("sync B");
-                let pull_b = book.pending_destructive_pull.clone().expect("pull B");
+                let sync_b = book.drive_sync.active_sync_id().expect("sync B");
+                let pull_b = book.drive_sync.active_destructive_pull().cloned().expect("pull B");
                 assert_ne!(pull_a.operation_id, pull_b.operation_id);
                 // Mark Pull B disconnected directly (even BEFORE a new status probe bumps
                 // resume_generation, verifying operation_id + recovery_epoch binding alone!).
-                book.mark_drive_sync_transport_lost(Some(sync_b));
-                book.mark_pending_destructive_drive_pull_disconnected(Some(pull_b.id));
+                book.mark_drive_sync_awaiting_status(Some(sync_b));
+                book.mark_drive_sync_awaiting_status(Some(pull_b.id));
 
                 // Step 5: Event 12 arrives on the stream (non-authoritative idle StreamEvent)!
                 book.apply_change_with_state_flags(
@@ -5778,19 +5668,19 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull
+                    book.drive_sync.active_destructive_pull()
                         .as_ref()
                         .is_some_and(|p| p.operation_id == pull_b.operation_id),
                     "Pull A's deferred idle status at ev 12 MUST NOT prematurely release Pull B!"
                 );
                 assert!(
-                    book.active_drive_sync_transport_lost,
+                    book.drive_sync.is_awaiting_authoritative_status(),
                     "Pull B's transport-lost Drive sync guard must stay active"
                 );
 
                 // Cleanly resolve Pull B via Pull B's own authoritative status probe!
                 book.request_drive_sync_status_snapshot(Some("sess-f1"), w, cx);
-                let probe_gen_b = book.resume_generation;
+                let probe_gen_b = book.reconnect.probe_generation();
                 book.finish_resumed_status_reply(
                     "sess-f1",
                     probe_gen_b,
@@ -5809,7 +5699,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
 
                 // === Part B: Complete Projection at event 14 while Pull C's deferred status
                 //     is superseded by Pull D (even while a widget replay stays active!) ===
@@ -5827,23 +5717,25 @@ mod tests {
                 );
                 let confirm_c = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm_c), w, cx);
-                let sync_c = book.active_drive_sync_id.expect("sync C");
-                let pull_c = book.pending_destructive_pull.clone().expect("pull C");
+                let sync_c = book.drive_sync.active_sync_id().expect("sync C");
+                let pull_c = book.drive_sync.active_destructive_pull().cloned().expect("pull C");
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-f1"),
-                    Some(sync_c),
-                    Some(pull_c.id),
-                    &pull_c.drafts,
-                    Err(anyhow::Error::new(std::io::Error::new(
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-f1"),
+        sync_id: Some(sync_c),
+        operation_id: None,
+        pre_pull_drafts: pull_c.drafts().unwrap(),
+    },
+    Err(anyhow::Error::new(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "pull C reply lost",
                     ))),
-                    w,
-                    cx,
-                );
-                let probe_gen_c = book.resume_generation;
+    w,
+    cx,
+);
+                let probe_gen_c = book.reconnect.probe_generation();
                 book.finish_resumed_status_reply(
                     "sess-f1",
                     probe_gen_c,
@@ -5881,15 +5773,15 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
 
                 // Pull D starts at event 13 and loses reply before Projection(14)!
                 let confirm_d = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm_d), w, cx);
-                let sync_d = book.active_drive_sync_id.expect("sync D");
-                let pull_d = book.pending_destructive_pull.clone().expect("pull D");
-                book.mark_drive_sync_transport_lost(Some(sync_d));
-                book.mark_pending_destructive_drive_pull_disconnected(Some(pull_d.id));
+                let sync_d = book.drive_sync.active_sync_id().expect("sync D");
+                let pull_d = book.drive_sync.active_destructive_pull().cloned().expect("pull D");
+                book.mark_drive_sync_awaiting_status(Some(sync_d));
+                book.mark_drive_sync_awaiting_status(Some(pull_d.id));
 
                 // Complete non-reconnected Projection at event 14 arrives!
                 book.apply_projection_with_state_flags(
@@ -5931,7 +5823,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull
+                    book.drive_sync.active_destructive_pull()
                         .as_ref()
                         .is_some_and(|p| p.operation_id == pull_d.operation_id),
                     "Pull C's deferred idle status MUST NOT promote event-14 Projection to release Pull D!"
@@ -6022,26 +5914,28 @@ mod tests {
                 //     changing the Drive link ===
                 let confirm_a = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm_a), w, cx);
-                let sync_a = book.active_drive_sync_id.expect("sync a");
-                let pull_a = book.pending_destructive_pull.clone().expect("pull a");
+                let sync_a = book.drive_sync.active_sync_id().expect("sync a");
+                let pull_a = book.drive_sync.active_destructive_pull().cloned().expect("pull a");
                 book.test_drive_sync_status_requests = 0;
 
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-f2"),
-                    Some(sync_a),
-                    Some(pull_a.id),
-                    &pull_a.drafts,
-                    Err(anyhow::Error::new(std::io::Error::new(
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-f2"),
+        sync_id: Some(sync_a),
+        operation_id: None,
+        pre_pull_drafts: pull_a.drafts().unwrap(),
+    },
+    Err(anyhow::Error::new(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "reply lost while CLI op with operation_id: None was running",
                     ))),
-                    w,
-                    cx,
-                );
+    w,
+    cx,
+);
                 assert_eq!(book.test_drive_sync_status_requests, 1);
-                let probe_gen_1 = book.resume_generation;
+                let probe_gen_1 = book.reconnect.probe_generation();
 
                 // Status probe #1 observes `in_flight: true, operation_id: None` (unidentified CLI op)!
                 book.finish_resumed_status_reply(
@@ -6062,7 +5956,7 @@ mod tests {
                     w,
                     cx,
                 );
-                let pending_a = book.pending_destructive_pull.as_ref().unwrap();
+                let pending_a = book.drive_sync.active_destructive_pull().unwrap();
                 assert_eq!(
                     pending_a.confirmed_started_at_event, None,
                     "operation_id: None MUST NEVER confirm our own pull started"
@@ -6099,7 +5993,7 @@ mod tests {
                     book.test_drive_sync_status_requests, 2,
                     "failing unidentified competing op must schedule follow-up Request::Status probe"
                 );
-                let probe_gen_2 = book.resume_generation;
+                let probe_gen_2 = book.reconnect.probe_generation();
 
                 // Follow-up status confirms idle -> releases guard without discarding drafts!
                 book.finish_resumed_status_reply(
@@ -6116,8 +6010,8 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
-                assert!(book.active_drive_sync_id.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
+                assert!(book.drive_sync.active_sync_id().is_none());
                 assert_eq!(book.fields["row-0"].input.read(cx).value(), "draft_f2 = 77");
                 book.test_submitted_cells.clear();
                 book.run_cell("row-0", w, cx);
@@ -6130,9 +6024,9 @@ mod tests {
                 //     delayed busy status reply arrives for an earlier event ===
                 let confirm_b = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm_b), w, cx);
-                let sync_b = book.active_drive_sync_id.expect("sync b");
-                let pull_b = book.pending_destructive_pull.clone().expect("pull b");
-                assert!(!pull_b.disconnected);
+                let sync_b = book.drive_sync.active_sync_id().expect("sync b");
+                let pull_b = book.drive_sync.active_destructive_pull().cloned().expect("pull b");
+                assert!(!pull_b.is_awaiting_status());
 
                 // Competing op (`op-competing-pre`) busy event arrives BEFORE transport failure!
                 book.apply_change_with_state_flags(
@@ -6158,7 +6052,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull
+                    book.drive_sync.active_destructive_pull()
                         .as_ref()
                         .unwrap()
                         .observed_competing_sync,
@@ -6168,21 +6062,23 @@ mod tests {
                 // Now transport failure is detected -> schedules probe #1!
                 book.test_drive_sync_status_requests = 0;
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-f2"),
-                    Some(sync_b),
-                    Some(pull_b.id),
-                    &pull_b.drafts,
-                    Err(anyhow::Error::new(std::io::Error::new(
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-f2"),
+        sync_id: Some(sync_b),
+        operation_id: None,
+        pre_pull_drafts: pull_b.drafts().unwrap(),
+    },
+    Err(anyhow::Error::new(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "transport failed after pre-failure competing op started",
                     ))),
-                    w,
-                    cx,
-                );
+    w,
+    cx,
+);
                 assert_eq!(book.test_drive_sync_status_requests, 1);
-                let probe_gen_b1 = book.resume_generation;
+                let probe_gen_b1 = book.reconnect.probe_generation();
 
                 // Competing op fails at event 13 BEFORE probe #1's delayed busy reply arrives!
                 book.apply_change_with_state_flags(
@@ -6230,7 +6126,7 @@ mod tests {
                     book.test_drive_sync_status_requests, 2,
                     "delayed busy status reply after newer idle event must schedule ONE current status probe"
                 );
-                let probe_gen_b2 = book.resume_generation;
+                let probe_gen_b2 = book.reconnect.probe_generation();
 
                 // Current status probe #2 returns idle at event 13 -> releases cleanly!
                 book.finish_resumed_status_reply(
@@ -6247,8 +6143,8 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
-                assert!(book.active_drive_sync_id.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
+                assert!(book.drive_sync.active_sync_id().is_none());
                 assert_eq!(book.fields["row-0"].input.read(cx).value(), "draft_f2 = 77");
                 book.test_submitted_cells.clear();
                 book.run_cell("row-0", w, cx);
@@ -6261,26 +6157,28 @@ mod tests {
                 //     transport failure -> finishes cleanly -> follow-up status probe unblocks) ===
                 let confirm_c = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm_c), w, cx);
-                let sync_c = book.active_drive_sync_id.expect("sync c");
-                let pull_c = book.pending_destructive_pull.clone().expect("pull c");
+                let sync_c = book.drive_sync.active_sync_id().expect("sync c");
+                let pull_c = book.drive_sync.active_destructive_pull().cloned().expect("pull c");
                 book.test_drive_sync_status_requests = 0;
 
                 book.finish_drive_sync_reply(
-                    true,
-                    true,
-                    Some("sess-f2"),
-                    Some(sync_c),
-                    Some(pull_c.id),
-                    &pull_c.drafts,
-                    Err(anyhow::Error::new(std::io::Error::new(
+    crate::drive_ui::DriveSyncReplyContext {
+        pull: true,
+        discard_local: true,
+        expected_session_id: Some("sess-f2"),
+        sync_id: Some(sync_c),
+        operation_id: None,
+        pre_pull_drafts: pull_c.drafts().unwrap(),
+    },
+    Err(anyhow::Error::new(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "transport failed during competing op",
                     ))),
-                    w,
-                    cx,
-                );
+    w,
+    cx,
+);
                 assert_eq!(book.test_drive_sync_status_requests, 1);
-                let probe_gen_c1 = book.resume_generation;
+                let probe_gen_c1 = book.reconnect.probe_generation();
 
                 // Status probe #1 observes competing explicit ID active at current event 13.
                 book.finish_resumed_status_reply(
@@ -6301,7 +6199,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_some());
+                assert!(book.has_pending_destructive_pull());
 
                 // Normal competing op finishes at event 14 -> schedules follow-up probe #2!
                 book.apply_change_with_state_flags(
@@ -6327,7 +6225,7 @@ mod tests {
                     cx,
                 );
                 assert_eq!(book.test_drive_sync_status_requests, 2);
-                let probe_gen_c2 = book.resume_generation;
+                let probe_gen_c2 = book.reconnect.probe_generation();
 
                 book.finish_resumed_status_reply(
                     "sess-f2",
@@ -6347,7 +6245,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert_eq!(book.fields["row-0"].input.read(cx).value(), "draft_f2 = 77");
             })
             .unwrap();
@@ -6460,7 +6358,7 @@ mod tests {
                     cx,
                 );
                 assert!(
-                    book.pending_destructive_pull
+                    book.drive_sync.active_destructive_pull()
                         .as_ref()
                         .unwrap()
                         .observed_competing_sync
@@ -6474,7 +6372,7 @@ mod tests {
                     book.test_drive_sync_status_requests, 1,
                     "manual reconnect must send exactly one Request::Status probe"
                 );
-                let first_probe_gen = book.resume_generation;
+                let first_probe_gen = book.reconnect.probe_generation();
 
                 // BEFORE the first status reply arrives, the new subscription delivers an initial
                 // non-reconnected idle Projection AND a subsequent idle StreamEvent!
@@ -6541,7 +6439,7 @@ mod tests {
                     "initial idle notebook state before first manual-reconnect status reply must NOT trigger a duplicate probe"
                 );
                 assert_eq!(
-                    book.resume_generation, first_probe_gen,
+                    book.reconnect.probe_generation(), first_probe_gen,
                     "first manual-reconnect status probe generation must NOT be invalidated"
                 );
 
@@ -6560,7 +6458,7 @@ mod tests {
                     w,
                     cx,
                 );
-                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.drive_sync.active_destructive_pull().is_none());
                 assert_eq!(book.fields["row-0"].input.read(cx).value(), "draft_f8 = 1");
             })
             .unwrap();
