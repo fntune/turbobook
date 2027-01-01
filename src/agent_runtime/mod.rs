@@ -10,9 +10,8 @@ pub(crate) mod host;
 mod real;
 mod recovery;
 mod storage;
-#[cfg(any(test, feature = "agent-test-support"))]
-#[cfg_attr(not(test), allow(dead_code, unused_imports))]
-pub mod tests;
+#[cfg(test)]
+mod tests;
 mod transport;
 
 use anyhow::{Context, Result, ensure};

@@ -121,16 +121,6 @@ pub(crate) struct CatalogLedger {
 }
 
 impl CatalogLedger {
-    #[cfg(test)]
-    pub(super) fn from_threads(threads: Vec<AgentThread>) -> Self {
-        let mut ledger = Self {
-            threads,
-            ..Self::default()
-        };
-        ledger.rebuild_indices();
-        ledger
-    }
-
     pub(crate) fn threads(&self) -> &[AgentThread] {
         &self.threads
     }
@@ -153,11 +143,6 @@ impl CatalogLedger {
 
     pub(super) fn bump_revision(&mut self) {
         self.revision += 1;
-    }
-
-    #[cfg(test)]
-    pub(super) fn mutation_generation(&self) -> u64 {
-        self.mutation_generation
     }
 
     pub(super) fn bump_mutation_generation(&mut self) -> u64 {
@@ -184,12 +169,6 @@ impl CatalogLedger {
             catalog_mutation_generation: self.mutation_generation,
             observer_generations,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn advance_applied_refresh_unconditionally(&mut self) {
-        self.next_refresh_generation += 1;
-        self.applied_refresh_generation = self.next_refresh_generation;
     }
 
     pub(super) fn is_token_stale_refresh(&self, token: &ListRefreshToken) -> bool {
@@ -340,30 +319,136 @@ impl CatalogLedger {
             self.deleted_threads.remove(&oldest_id);
         }
     }
+}
 
-    #[cfg(test)]
-    pub(super) fn threads_mut(&mut self) -> &mut Vec<AgentThread> {
-        &mut self.threads
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_runtime::TurnContext;
+
+    fn make_row(
+        id: &str,
+        title: &str,
+        title_custom: bool,
+        updated: u128,
+        turns: Vec<(&str, TurnStatus, &str)>,
+    ) -> AgentThread {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": title,
+            "title_custom": title_custom,
+            "agent": { "executable": "/usr/bin/false", "arguments": [] },
+            "updated": updated,
+            "turns": turns.into_iter().map(|(tid, status, resp)| serde_json::json!({
+                "id": tid,
+                "actor": "agent",
+                "prompt": "P",
+                "response": resp,
+                "activity": [],
+                "links": [],
+                "context": { "attachments": [] },
+                "status": status
+            })).collect::<Vec<_>>()
+        }))
+        .unwrap()
     }
 
-    #[cfg(test)]
-    pub(super) fn rename_in_place(&mut self, id: &str, title: &str) -> bool {
-        let Some(&ix) = self.indices.get(id) else {
-            return false;
-        };
-        self.threads[ix].title = title.to_owned();
-        self.threads[ix].title_custom = true;
-        self.mutation_generation += 1;
-        true
+    #[test]
+    fn thread_freshness_ranks_turns_terminal_status_updated_and_custom_title() {
+        let running = make_row(
+            "t1",
+            "Auto",
+            false,
+            10,
+            vec![("u1", TurnStatus::Running, "")],
+        );
+        let done = make_row(
+            "t1",
+            "Auto",
+            false,
+            10,
+            vec![("u1", TurnStatus::Complete, "ok")],
+        );
+        let two_turns = make_row(
+            "t1",
+            "Auto",
+            false,
+            5,
+            vec![
+                ("u1", TurnStatus::Complete, "ok"),
+                ("u2", TurnStatus::Running, ""),
+            ],
+        );
+        let renamed = make_row(
+            "t1",
+            "Custom",
+            true,
+            10,
+            vec![("u1", TurnStatus::Complete, "ok")],
+        );
+
+        assert_eq!(
+            ThreadFreshness::compare(&done, &running),
+            ThreadFreshness::Newer
+        );
+        assert_eq!(
+            ThreadFreshness::compare(&running, &done),
+            ThreadFreshness::Older
+        );
+        assert_eq!(
+            ThreadFreshness::compare(&two_turns, &done),
+            ThreadFreshness::Newer
+        );
+        assert_eq!(
+            ThreadFreshness::compare(&renamed, &done),
+            ThreadFreshness::Newer
+        );
+        assert!(ThreadFreshness::has_additional_or_newer_turns(
+            &two_turns, &done
+        ));
+        assert!(!ThreadFreshness::has_additional_or_newer_turns(
+            &done, &two_turns
+        ));
     }
 
-    #[cfg(test)]
-    pub(super) fn active_operation_count(&self) -> usize {
-        self.active_operations.len()
+    #[test]
+    fn deleted_tombstones_stay_pinned_past_256_cap_while_operation_is_active_then_prune() {
+        let mut ledger = CatalogLedger::default();
+        let (op_id, op_start_gen) = ledger.begin_tracked_operation();
+
+        let target_del_gen = ledger.bump_mutation_generation();
+        ledger.record_deleted("target-thread".into(), target_del_gen);
+        for i in 0..(MAX_DELETED_THREAD_IDS + 10) {
+            let del_gen = ledger.bump_mutation_generation();
+            ledger.record_deleted(format!("extra-{i}"), del_gen);
+        }
+
+        assert!(ledger.deleted_threads.len() > MAX_DELETED_THREAD_IDS);
+        assert!(ledger.was_deleted_since("target-thread", op_start_gen));
+
+        ledger.finish_tracked_operation(op_id);
+        assert!(ledger.deleted_threads.len() <= MAX_DELETED_THREAD_IDS);
     }
 
-    #[cfg(test)]
-    pub(super) fn deleted_thread_count(&self) -> usize {
-        self.deleted_threads.len()
+    #[test]
+    fn apply_full_list_preserves_newer_live_observer_and_records_remote_deletions() {
+        let mut ledger = CatalogLedger::default();
+        let t1 = make_row("t1", "One", false, 1, vec![]);
+        let t2 = make_row("t2", "Two", false, 2, vec![]);
+        ledger.set_initial_threads(vec![t1.clone(), t2.clone()]);
+
+        let mut live = HashMap::new();
+        let token = ledger.begin_list_refresh(&live);
+
+        // After token was minted, a fresh observer attaches to t2 while t1 is remotely deleted.
+        live.insert(
+            ThreadId("t2".into()),
+            LiveTurn::new("u2".into(), "Ask".into(), TurnContext::default()),
+        );
+        let removed = ledger.apply_full_list(vec![], Some(&token), &live);
+        assert_eq!(removed, vec!["t1".to_owned()]);
+        assert!(ledger.is_deleted("t1"));
+        assert!(ledger.contains("t2"));
+        assert!(ledger.is_token_stale_mutation(&token));
     }
 }

@@ -78,7 +78,7 @@ pub(crate) struct LiveTurn {
 }
 
 impl LiveTurn {
-    pub(super) fn new(id: String, prompt: String, context: TurnContext) -> Self {
+    pub(crate) fn new(id: String, prompt: String, context: TurnContext) -> Self {
         Self::with_state(
             id,
             prompt,
@@ -114,7 +114,7 @@ impl LiveTurn {
         )
     }
 
-    pub(super) fn with_state(
+    pub(crate) fn with_state(
         id: String,
         prompt: String,
         context: TurnContext,
@@ -290,126 +290,85 @@ impl LiveTurn {
     pub(crate) fn live_revision(&self) -> (u64, u64) {
         (self.stream, self.revision)
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn fixture(id: &str, prompt: &str) -> Self {
-        Self::new(id.to_owned(), prompt.to_owned(), TurnContext::default())
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    #[cfg(test)]
-    pub(crate) fn finished_fixture(id: &str, prompt: &str, status: TurnStatus) -> Self {
-        Self::with_state(
-            id.to_owned(),
-            prompt.to_owned(),
+    #[test]
+    fn hosted_turn_state_scopes_reload_error_reconnect_policy_and_permissions() {
+        let mut live = LiveTurn::new("turn-1".into(), "Ask".into(), TurnContext::default());
+        assert!(live.is_running());
+        assert!(!live.is_disconnected());
+        assert_eq!(live.reconnect_attempts(), 0);
+        assert!(live.reload_error().is_none());
+
+        live.state = HostedTurnState::Running {
+            connection: ObserverConnection::Disconnected {
+                reason: "SSH dropped".into(),
+                recovery: ReconnectPolicy::AutoRetry {
+                    attempts: 2,
+                    reload_in_flight: true,
+                },
+                reload_error: Some("Could not reload thread history.".into()),
+            },
+            permissions: vec![Permission {
+                id: "p1".into(),
+                title: "Allow?".into(),
+                choices: vec![],
+            }],
+            cancel_requested: false,
+            handle: None,
+        };
+        assert!(live.is_disconnected());
+        assert!(!live.needs_manual_reconnect());
+        assert!(live.reload_in_flight());
+        assert_eq!(live.reconnect_attempts(), 2);
+        assert_eq!(
+            live.reload_error(),
+            Some("Could not reload thread history.")
+        );
+        assert_eq!(live.permissions().len(), 1);
+
+        // Replacing observer or transitioning to Connected automatically drops stale reload_error.
+        let replacement = LiveTurn::new_reconnecting(
+            "turn-1".into(),
+            "Ask".into(),
+            TurnContext::default(),
+            2,
+            false,
+        );
+        assert!(replacement.observer_generation > live.observer_generation);
+        assert!(replacement.is_reconnecting());
+        assert!(replacement.reload_error().is_none());
+
+        // ManualRequired reports MAX_AUTO_RECONNECT_ATTEMPTS and Finished carries no permissions.
+        live.state = HostedTurnState::Running {
+            connection: ObserverConnection::Disconnected {
+                reason: "dead host".into(),
+                recovery: ReconnectPolicy::ManualRequired,
+                reload_error: None,
+            },
+            permissions: vec![],
+            cancel_requested: false,
+            handle: None,
+        };
+        assert!(live.needs_manual_reconnect());
+        assert_eq!(live.reconnect_attempts(), MAX_AUTO_RECONNECT_ATTEMPTS);
+
+        let finished = LiveTurn::with_state(
+            "turn-1".into(),
+            "Ask".into(),
             TurnContext::default(),
             HostedTurnState::Finished {
-                status,
+                status: TurnStatus::Complete,
                 reload_in_flight: false,
                 reload_error: None,
             },
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_disconnected(
-        &mut self,
-        reason: impl Into<String>,
-        manual_required: bool,
-    ) {
-        let attempts = self.reconnect_attempts();
-        if let HostedTurnState::Running { connection, .. } = &mut self.state {
-            *connection = ObserverConnection::Disconnected {
-                reason: reason.into(),
-                recovery: if manual_required {
-                    ReconnectPolicy::ManualRequired
-                } else {
-                    ReconnectPolicy::AutoRetry {
-                        attempts,
-                        reload_in_flight: false,
-                    }
-                },
-                reload_error: None,
-            };
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_reconnecting(&mut self, attempts: u32) {
-        if let HostedTurnState::Running { connection, .. } = &mut self.state {
-            *connection = ObserverConnection::Reconnecting { attempts };
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_status(&mut self, status: TurnStatus) {
-        match status {
-            TurnStatus::Running => {
-                if !self.is_running() {
-                    self.state = HostedTurnState::Running {
-                        connection: ObserverConnection::Connected {
-                            reconnect_attempts: 0,
-                        },
-                        permissions: Vec::new(),
-                        cancel_requested: false,
-                        handle: None,
-                    };
-                }
-            }
-            terminal => {
-                self.state = HostedTurnState::Finished {
-                    status: terminal,
-                    reload_in_flight: false,
-                    reload_error: None,
-                };
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_cancel_requested(&mut self, requested: bool) {
-        if let HostedTurnState::Running {
-            cancel_requested, ..
-        } = &mut self.state
-        {
-            *cancel_requested = requested;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_handle(&mut self, new_handle: Option<RunningTurn>) {
-        if let HostedTurnState::Running { handle, .. } = &mut self.state {
-            *handle = new_handle.map(Box::new);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_manual_reconnect(&mut self) {
-        if let HostedTurnState::Running {
-            connection: ObserverConnection::Disconnected { recovery, .. },
-            ..
-        } = &mut self.state
-        {
-            *recovery = ReconnectPolicy::ManualRequired;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_connected_preserving_attempts(&mut self) {
-        let attempts = self.reconnect_attempts();
-        if let HostedTurnState::Running { connection, .. } = &mut self.state {
-            *connection = ObserverConnection::Connected {
-                reconnect_attempts: attempts,
-            };
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn permissions_mut(&mut self) -> &mut Vec<Permission> {
-        match &mut self.state {
-            HostedTurnState::Running { permissions, .. } => permissions,
-            HostedTurnState::Finished { .. } => {
-                panic!("finished turns cannot hold permission requests")
-            }
-        }
+        );
+        assert!(!finished.is_running());
+        assert_eq!(*finished.status(), TurnStatus::Complete);
+        assert!(finished.permissions().is_empty());
     }
 }

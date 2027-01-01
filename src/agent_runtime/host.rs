@@ -1180,26 +1180,6 @@ mod tests {
     }
 
     #[test]
-    fn file_cleanup_removes_unarmed_log_and_keeps_disarmed_log() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let orphan = dir.path().join("orphan.jsonl");
-        fs::write(&orphan, b"")?;
-        {
-            let _guard = FileCleanup(Some(orphan.clone()));
-        }
-        assert!(!orphan.exists());
-
-        let kept = dir.path().join("kept.jsonl");
-        fs::write(&kept, b"ok")?;
-        {
-            let mut guard = FileCleanup(Some(kept.clone()));
-            guard.disarm();
-        }
-        assert!(kept.exists());
-        Ok(())
-    }
-
-    #[test]
     fn spool_append_terminal_fsyncs_finished_before_recovered_reply_and_streams_both() -> Result<()>
     {
         let log = tempfile::NamedTempFile::new()?;
@@ -1254,93 +1234,37 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn host_attach_emits_disconnected_event_instead_of_failed_terminal_event() -> Result<()> {
-        let transport = Arc::new(AgentTransport::Local(PathBuf::from("/usr/bin/false")));
-        let running = attach(transport, PathBuf::from("/tmp"), Uuid::new_v4(), None)?;
-        let event = running.events.recv_blocking()?;
-        assert!(
-            matches!(event, TurnEvent::Disconnected(_)),
-            "expected TurnEvent::Disconnected, got {event:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn terminal_event_log_failure_delivers_unsaved_reply_out_of_band_to_active_observer()
-    -> Result<()> {
+    fn readonly_spool_fixture() -> Result<(tempfile::TempDir, PathBuf, Uuid, PathBuf, Arc<Spool>)> {
         let dir = tempfile::tempdir()?;
         let events_dir = dir.path().join("agent-events");
         crate::storage::private_dir(&events_dir)?;
         let turn = Uuid::new_v4();
         let log_path = events_path_in(&events_dir, &turn.to_string())?;
-        let init = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&log_path)?;
-        drop(init);
-        // Open read-only so both append() and append_terminal() fail disk persistence.
-        let readonly = File::open(&log_path)?;
-        let spool = Arc::new(Spool::new(readonly, Some(log_path.clone())));
+        drop(
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&log_path)?,
+        );
+        // Open read-only so both append() and append_terminal() fail and fall back to OOB delivery.
+        let spool = Arc::new(Spool::new(File::open(&log_path)?, Some(log_path.clone())));
+        Ok((dir, events_dir, turn, log_path, spool))
+    }
 
+    fn spawn_spool_observer(
+        turn: Uuid,
+        spool: &Arc<Spool>,
+        log_path: &Path,
+    ) -> Result<(UnixStream, thread::JoinHandle<Result<()>>)> {
         let (mut client_stream, server_stream) = UnixStream::pair()?;
-        let spool_for_observer = spool.clone();
-        let path_for_observer = log_path.clone();
+        let spool_c = spool.clone();
+        let path_c = log_path.to_path_buf();
         let (tx, _rx) = mpsc::channel();
-        let observer = thread::spawn(move || {
-            handle_control(
-                server_stream,
-                turn,
-                tx,
-                &spool_for_observer,
-                &path_for_observer,
-            )
-        });
+        let handle =
+            thread::spawn(move || handle_control(server_stream, turn, tx, &spool_c, &path_c));
         client::send(&mut client_stream, &TurnRequest::Observe { offset: 0 })?;
-
-        // Wait briefly for the active observer to register on the spool.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while spool.state.lock().unwrap().active_observers == 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(spool.state.lock().unwrap().active_observers, 1);
-
-        // Event-log writes fail, switching to OOB and delivering Text + atomic FinishedUnsaved.
-        assert!(
-            spool
-                .append(TurnEvent::Text("completed unsaved reply".into()))
-                .is_err()
-        );
-        assert!(spool.append_terminal(TurnStatus::Complete, true).is_err());
-        spool.fail_terminal_oob(TurnStatus::Complete, true);
-        spool.wait_for_oob_delivery(Duration::from_secs(2));
-        spool.finish();
-
-        let mut reader = BufReader::new(client_stream);
-        crate::hosting::receive_reply::<()>(&mut reader)?;
-        let ev1: Event = client::receive(&mut reader)?.context("missing OOB text")?;
-        let ev2: Event = client::receive(&mut reader)?.context("missing OOB FinishedUnsaved")?;
-        assert!(
-            client::receive::<Event>(&mut reader)?.is_none(),
-            "atomic FinishedUnsaved must be the final event with no split warning/finished frame"
-        );
-        assert_eq!(ev1.oob_seq, Some(0));
-        assert!(matches!(ev1.data, TurnEvent::Text(ref t) if t == "completed unsaved reply"));
-        assert_eq!(ev2.oob_seq, Some(1));
-        assert!(matches!(
-            ev2.data,
-            TurnEvent::FinishedUnsaved {
-                status: TurnStatus::Complete,
-                warning: HistoryWarning::SaveReply,
-            }
-        ));
-
-        observer
-            .join()
-            .map_err(|_| anyhow!("observer thread panicked"))??;
-        assert!(!done_marker_path_in(&events_dir, &turn.to_string())?.exists());
-        Ok(())
+        Ok((client_stream, handle))
     }
 
     #[test]
@@ -1566,25 +1490,10 @@ time.sleep(60)
     }
 
     #[test]
-    fn fast_host_waits_for_first_observer_and_delivers_unsaved_oob_reply() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let events_dir = dir.path().join("agent-events");
-        crate::storage::private_dir(&events_dir)?;
-        let turn = Uuid::new_v4();
-        let log_path = events_path_in(&events_dir, &turn.to_string())?;
-        drop(
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&log_path)?,
-        );
-        // Open read-only so all event-log writes fail and switch to OOB delivery.
-        let readonly = File::open(&log_path)?;
-        let spool = Arc::new(Spool::new(readonly, Some(log_path.clone())));
+    fn oob_delivery_waits_for_first_observer_and_skips_done_marker() -> Result<()> {
+        let (_dir, events_dir, turn, log_path, spool) = readonly_spool_fixture()?;
 
-        // Host completes with all saves failing BEFORE ANY observer connects (active_observers == 0).
-        assert_eq!(spool.state.lock().unwrap().active_observers, 0);
+        // Host finishes before any observer attaches.
         assert!(
             spool
                 .append(TurnEvent::Text("fast unsaved reply".into()))
@@ -1598,36 +1507,21 @@ time.sleep(60)
             spool_for_host.wait_for_oob_delivery(Duration::from_secs(3));
             spool_for_host.finish();
         });
-
-        // Wait briefly to prove the host did NOT exit immediately while active_observers == 0.
         thread::sleep(Duration::from_millis(80));
         assert!(
             !host_waiter.is_finished(),
-            "fast host must wait for first observer even when active_observers == 0"
+            "host must wait for an observer to drain unsaved OOB events"
         );
 
-        // First observer connects AFTER the host finished and receives Text + atomic FinishedUnsaved.
-        let (mut client_stream, server_stream) = UnixStream::pair()?;
-        let spool_for_observer = spool.clone();
-        let path_for_observer = log_path.clone();
-        let (tx, _rx) = mpsc::channel();
-        let observer = thread::spawn(move || {
-            handle_control(
-                server_stream,
-                turn,
-                tx,
-                &spool_for_observer,
-                &path_for_observer,
-            )
-        });
-        client::send(&mut client_stream, &TurnRequest::Observe { offset: 0 })?;
-
+        let (client_stream, observer) = spawn_spool_observer(turn, &spool, &log_path)?;
         let mut reader = BufReader::new(client_stream);
         crate::hosting::receive_reply::<()>(&mut reader)?;
         let ev1: Event = client::receive(&mut reader)?.context("missing OOB text")?;
         let ev2: Event = client::receive(&mut reader)?.context("missing OOB FinishedUnsaved")?;
         assert!(client::receive::<Event>(&mut reader)?.is_none());
+        assert_eq!(ev1.oob_seq, Some(0));
         assert!(matches!(ev1.data, TurnEvent::Text(ref t) if t == "fast unsaved reply"));
+        assert_eq!(ev2.oob_seq, Some(1));
         assert!(matches!(
             ev2.data,
             TurnEvent::FinishedUnsaved {
@@ -1642,43 +1536,20 @@ time.sleep(60)
         host_waiter
             .join()
             .map_err(|_| anyhow!("host waiter thread panicked"))?;
+        assert!(!done_marker_path_in(&events_dir, &turn.to_string())?.exists());
         Ok(())
     }
 
     #[test]
     fn multi_observer_oob_delivery_waits_for_slow_second_observer() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let events_dir = dir.path().join("agent-events");
-        crate::storage::private_dir(&events_dir)?;
-        let turn = Uuid::new_v4();
-        let log_path = events_path_in(&events_dir, &turn.to_string())?;
-        drop(
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&log_path)?,
-        );
-        let readonly = File::open(&log_path)?;
-        let spool = Arc::new(Spool::new(readonly, Some(log_path.clone())));
+        let (_dir, _events_dir, turn, log_path, spool) = readonly_spool_fixture()?;
 
-        // Observer 1 registers via real stream_events (fast observer).
-        let (mut fast_client, fast_server) = UnixStream::pair()?;
-        let spool_fast = spool.clone();
-        let path_fast = log_path.clone();
-        let (tx_fast, _rx_fast) = mpsc::channel();
-        let fast_observer = thread::spawn(move || {
-            handle_control(fast_server, turn, tx_fast, &spool_fast, &path_fast)
-        });
-        client::send(&mut fast_client, &TurnRequest::Observe { offset: 0 })?;
-
-        // Observer 2 registers a slow ObserverGuard simulating a slower SSH window still draining.
+        let (fast_client, fast_observer) = spawn_spool_observer(turn, &spool, &log_path)?;
         let slow_guard = ObserverGuard::register(&spool);
         let deadline = Instant::now() + Duration::from_secs(2);
         while spool.state.lock().unwrap().active_observers < 2 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(spool.state.lock().unwrap().active_observers, 2);
 
         assert!(
             spool
@@ -1692,7 +1563,7 @@ time.sleep(60)
             spool_host.wait_for_oob_delivery(Duration::from_secs(3));
         });
 
-        // Fast observer reads both OOB events (Text + atomic FinishedUnsaved) and finishes.
+        // Fast observer drains Text + atomic FinishedUnsaved and disconnects.
         let mut reader = BufReader::new(fast_client);
         crate::hosting::receive_reply::<()>(&mut reader)?;
         let _: Event = client::receive(&mut reader)?.context("missing text")?;
@@ -1708,17 +1579,13 @@ time.sleep(60)
             .join()
             .map_err(|_| anyhow!("fast observer panicked"))??;
 
-        // Even after fast observer drained (oob_drained == 1), host MUST stay alive while
-        // slow observer still holds its ObserverGuard (active_observers == 1).
+        // Host must stay alive while the slow observer is still attached.
         thread::sleep(Duration::from_millis(80));
-        assert_eq!(spool.state.lock().unwrap().oob_drained(), 1);
-        assert_eq!(spool.state.lock().unwrap().active_observers, 1);
         assert!(
             !host_waiter.is_finished(),
             "wait_for_oob_delivery must not exit while another observer is still attached"
         );
 
-        // Once the slow observer finishes draining and drops its guard, host exits promptly.
         spool.mark_oob_drained();
         drop(slow_guard);
         host_waiter

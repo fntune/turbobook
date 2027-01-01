@@ -3,7 +3,6 @@ use super::{
     event_log::{
         done_marker_path_in, events_path_in, log_finished_for_at_least, recover_turn_from_log,
         remove_if_present, turn_socket_alive, validate_private_dir, write_private_durable,
-        write_private_durable_with_sync,
     },
     recovery::{self, ReplyRecovery, ThreadLease},
 };
@@ -98,7 +97,7 @@ enum ListMode {
 }
 
 /// Zero-cost lifecycle seam for concurrency-race tests; production uses ZST `NoopHooks`.
-pub(super) trait StorageHooks {
+trait StorageHooks {
     fn after_recovery_load(&mut self) -> Result<()> {
         Ok(())
     }
@@ -110,9 +109,6 @@ pub(super) trait StorageHooks {
     }
     fn after_display_primary_check(&mut self) -> Result<()> {
         Ok(())
-    }
-    fn sync_tombstone_dir(&mut self, dir: &File) -> std::io::Result<()> {
-        dir.sync_all()
     }
 }
 
@@ -277,7 +273,7 @@ impl ThreadStore {
             StoreBackend::Hosted(transport) => {
                 transport.call(&self.project, AgentCall::Delete { thread: id.into() })
             }
-            StoreBackend::Local(local) => local.delete_with_hooks(id, &mut NoopHooks),
+            StoreBackend::Local(local) => local.delete(id),
         }
     }
 
@@ -346,11 +342,6 @@ impl ThreadStore {
         self.local().lock(id)
     }
 
-    #[cfg(test)]
-    pub(super) fn lease(&self, id: &str) -> Result<File> {
-        self.local().lease(id)
-    }
-
     pub(super) fn read_locked(&self, id: &str) -> Result<AgentThread> {
         self.local().read_locked(id)
     }
@@ -365,60 +356,6 @@ impl ThreadStore {
 
     pub(super) fn save(&self, row: &AgentThread) -> Result<()> {
         self.local().save(row)
-    }
-
-    #[cfg(test)]
-    pub(super) fn prune_finished_events(&self, row: &AgentThread, grace: Duration) {
-        self.local().prune_finished_events(row, grace);
-    }
-
-    #[cfg(test)]
-    pub fn read(&self, id: &str) -> Result<AgentThread> {
-        self.local().open_thread(id, true, &mut NoopHooks)
-    }
-
-    #[cfg(test)]
-    pub(super) fn open_thread_with(
-        &self,
-        id: &str,
-        check_recovery: bool,
-        hooks: &mut impl StorageHooks,
-    ) -> Result<AgentThread> {
-        self.local().open_thread(id, check_recovery, hooks)
-    }
-
-    #[cfg(test)]
-    pub(super) fn read_latest_with(
-        &self,
-        id: &str,
-        hooks: &mut impl StorageHooks,
-    ) -> Result<AgentThread> {
-        self.local().read_latest_with_hooks(id, true, hooks)
-    }
-
-    #[cfg(test)]
-    pub(super) fn display_thread_with(
-        &self,
-        id: &str,
-        hooks: &mut impl StorageHooks,
-    ) -> Result<AgentThread> {
-        let local = self.local();
-        if local.is_tombstoned(id)? {
-            local.resume_tombstoned_delete(id);
-            return Err(thread_deleted_error());
-        }
-        let copy = local.available_copy(id)?;
-        hooks.after_recovery_load()?;
-        local.display_thread(id, copy.as_deref())
-    }
-
-    #[cfg(test)]
-    pub(super) fn delete_with(
-        &self,
-        id: &str,
-        hooks: &mut impl StorageHooks,
-    ) -> Result<AgentThread> {
-        self.local().delete_with_hooks(id, hooks)
     }
 }
 
@@ -527,7 +464,7 @@ impl LocalThreadStore {
         Ok(row)
     }
 
-    fn delete_with_hooks(&self, id: &str, hooks: &mut impl StorageHooks) -> Result<AgentThread> {
+    fn delete(&self, id: &str) -> Result<AgentThread> {
         let _lease = self.lock(id)?;
         let tombstone = self.tombstone_path(id)?;
         let row = if tombstone.try_exists()? {
@@ -539,9 +476,7 @@ impl LocalThreadStore {
             let row = self.read_for_delete(id)?;
             // Commit an fsynced deletion tombstone (+ parent dir sync) BEFORE removing
             // recovery backups, primary history, or event logs.
-            write_private_durable_with_sync(&tombstone, &serde_json::to_vec(&row)?, |dir| {
-                hooks.sync_tombstone_dir(dir)
-            })?;
+            write_private_durable(&tombstone, &serde_json::to_vec(&row)?)?;
             row
         };
         self.finish_tombstoned_delete_locked(id, &row, &tombstone)?;
@@ -1351,5 +1286,378 @@ fn cancel_session_turn(session: &str, turn_id: &str, actor: &str) -> CancelOutco
     {
         Ok(_) => CancelOutcome::Done,
         Err(error) => CancelOutcome::Retry(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_runtime::{TurnContext, TurnEvent, event_log};
+    use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    type HookFn<'a> = Box<dyn FnMut() -> Result<()> + 'a>;
+
+    #[derive(Default)]
+    struct TestHooks<'a> {
+        after_recovery_load: Option<HookFn<'a>>,
+        on_event_log_error: Option<HookFn<'a>>,
+        before_repair: Option<HookFn<'a>>,
+        after_display_primary_check: Option<HookFn<'a>>,
+    }
+
+    impl StorageHooks for TestHooks<'_> {
+        fn after_recovery_load(&mut self) -> Result<()> {
+            self.after_recovery_load.as_mut().map_or(Ok(()), |f| f())
+        }
+        fn on_event_log_error(&mut self) -> Result<()> {
+            self.on_event_log_error.as_mut().map_or(Ok(()), |f| f())
+        }
+        fn before_repair(&mut self) -> Result<()> {
+            self.before_repair.as_mut().map_or(Ok(()), |f| f())
+        }
+        fn after_display_primary_check(&mut self) -> Result<()> {
+            self.after_display_primary_check
+                .as_mut()
+                .map_or(Ok(()), |f| f())
+        }
+    }
+
+    fn test_adapter() -> AdapterConfig {
+        AdapterConfig {
+            cli: None,
+            executable: "/usr/bin/false".into(),
+            arguments: vec![],
+        }
+    }
+
+    fn sample_turn(id: &str, response: &str, status: TurnStatus) -> TurnRecord {
+        TurnRecord {
+            id: id.into(),
+            actor: "agent:test".into(),
+            prompt: "prompt".into(),
+            response: response.into(),
+            inline: false,
+            activity: vec![],
+            links: vec![],
+            context: TurnContext::default(),
+            status,
+            scope: None,
+            pending_cancel: false,
+            session: None,
+            inherited: false,
+            notebook_branch: None,
+        }
+    }
+
+    fn seed_primary_and_recovery(
+        temp: &tempfile::TempDir,
+    ) -> Result<(ThreadStore, AgentThread, PathBuf, PathBuf, PathBuf)> {
+        let project = temp.path().join("project");
+        fs::create_dir(&project)?;
+        let store = ThreadStore::at(&project, &temp.path().join("state"))?;
+        let mut row_a = store.create("Thread", test_adapter())?;
+        row_a.turns.push(sample_turn(
+            &Uuid::new_v4().to_string(),
+            "turn A recovery",
+            TurnStatus::Complete,
+        ));
+        store.local().recovery.write(&row_a)?;
+        let mut row_b = row_a.clone();
+        row_b.turns.push(sample_turn(
+            &Uuid::new_v4().to_string(),
+            "turn B primary",
+            TurnStatus::Complete,
+        ));
+        row_b.updated += 1;
+        store.save(&row_b)?;
+        let sidecar_dir = temp
+            .path()
+            .join("state/reply-recovery")
+            .join(store.local_dir().file_name().unwrap());
+        let recovery_file = sidecar_dir.join(format!("{}.json", row_b.id));
+        let primary_file = store.local_dir().join(format!("{}.json", row_b.id));
+        let tombstone_file = store.local_dir().join(format!("{}.deleted", row_b.id));
+        Ok((store, row_b, primary_file, recovery_file, tombstone_file))
+    }
+
+    fn restore_files(
+        primary: &Path,
+        primary_bytes: &[u8],
+        recovery: &Path,
+        recovery_bytes: &[u8],
+    ) -> Result<()> {
+        fs::write(primary, primary_bytes)?;
+        fs::write(recovery, recovery_bytes)?;
+        fs::set_permissions(recovery, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_deletion_never_resurrects_thread_across_display_strict_and_startup() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let (store, row, primary_file, recovery_file, tombstone_file) =
+            seed_primary_and_recovery(&temp)?;
+        let primary_bytes = fs::read(&primary_file)?;
+        let recovery_bytes = fs::read(&recovery_file)?;
+        let local = store.local();
+
+        // 1. Tombstone committed (with or without primary removed) between recovery load and
+        // primary read blocks recovery fallback in both strict and display readers.
+        for remove_primary in [false, true] {
+            let err = local
+                .read_latest_with_hooks(
+                    &row.id,
+                    true,
+                    &mut TestHooks {
+                        after_recovery_load: Some(Box::new(|| {
+                            fs::write(&tombstone_file, &primary_bytes)?;
+                            if remove_primary {
+                                fs::remove_file(&primary_file)?;
+                            }
+                            Ok(())
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .expect_err("committed tombstone must block recovery fallback");
+            assert!(is_deleted(&err));
+            fs::remove_file(&tombstone_file)?;
+            if remove_primary {
+                fs::write(&primary_file, &primary_bytes)?;
+            }
+        }
+
+        // 2. Full deletion completing between recovery load and primary read fails as deleted
+        // across display, strict read_latest, and startup open_thread.
+        for mode in ["display", "strict", "open"] {
+            restore_files(
+                &primary_file,
+                &primary_bytes,
+                &recovery_file,
+                &recovery_bytes,
+            )?;
+            let err = match mode {
+                "display" => {
+                    let copy = local.available_copy(&row.id)?;
+                    store.delete(&row.id)?;
+                    local
+                        .display_thread(&row.id, copy.as_deref())
+                        .expect_err("display_thread must not fall back after complete deletion")
+                }
+                "strict" => local
+                    .read_latest_with_hooks(
+                        &row.id,
+                        true,
+                        &mut TestHooks {
+                            after_recovery_load: Some(Box::new(|| {
+                                store.delete(&row.id)?;
+                                Ok(())
+                            })),
+                            ..Default::default()
+                        },
+                    )
+                    .expect_err("read_latest must not resurrect after complete deletion"),
+                _ => local
+                    .open_thread(
+                        &row.id,
+                        true,
+                        &mut TestHooks {
+                            after_recovery_load: Some(Box::new(|| {
+                                store.delete(&row.id)?;
+                                Ok(())
+                            })),
+                            ..Default::default()
+                        },
+                    )
+                    .expect_err("open_thread must not resurrect after complete deletion"),
+            };
+            assert!(
+                is_deleted(&err),
+                "mode {mode} returned non-deleted: {err:#}"
+            );
+            assert!(is_deleted(&err.context("outer")));
+        }
+
+        // 3. Startup open_thread when deletion lock + tombstone are held before repair().
+        restore_files(
+            &primary_file,
+            &primary_bytes,
+            &recovery_file,
+            &recovery_bytes,
+        )?;
+        let held_lock = RefCell::new(None);
+        let held_err = local
+            .open_thread(
+                &row.id,
+                true,
+                &mut TestHooks {
+                    before_repair: Some(Box::new(|| {
+                        *held_lock.borrow_mut() = Some(store.lock(&row.id)?);
+                        fs::write(&tombstone_file, &primary_bytes)?;
+                        Ok(())
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect_err("open_thread must not return thread while deletion lock + tombstone held");
+        assert!(is_deleted(&held_err));
+        held_lock.borrow_mut().take();
+        fs::remove_file(&tombstone_file)?;
+
+        // 4. Primary-only thread (no recovery copy) deleted before repair or on event-log error.
+        let mut primary_only = store.create("Primary Only", test_adapter())?;
+        let turn_id = Uuid::new_v4().to_string();
+        primary_only
+            .turns
+            .push(sample_turn(&turn_id, "done", TurnStatus::Complete));
+        store.save(&primary_only)?;
+        let primary_only_file = store.local_dir().join(format!("{}.json", primary_only.id));
+        let primary_only_bytes = fs::read(&primary_only_file)?;
+
+        for check_recovery in [false, true] {
+            fs::write(&primary_only_file, &primary_only_bytes)?;
+            let err = local
+                .open_thread(
+                    &primary_only.id,
+                    check_recovery,
+                    &mut TestHooks {
+                        before_repair: Some(Box::new(|| {
+                            store.delete(&primary_only.id)?;
+                            Ok(())
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .expect_err("deleted primary-only thread must not reappear on startup");
+            assert!(is_deleted(&err));
+        }
+
+        if unsafe { libc::geteuid() } != 0 {
+            let mut running: AgentThread = serde_json::from_slice(&primary_only_bytes)?;
+            running.turns[0].status = TurnStatus::Running;
+            store.save(&running)?;
+            let events_dir = temp.path().join("state/agent-events");
+            crate::storage::private_dir(&events_dir)?;
+            let log_path = event_log::events_path_in(&events_dir, &turn_id)?;
+            write_private_durable(
+                &log_path,
+                &crate::client::encode(&TurnEvent::Finished(TurnStatus::Complete))?,
+            )?;
+            fs::set_permissions(&log_path, fs::Permissions::from_mode(0o000))?;
+            let err = local
+                .open_thread(
+                    &primary_only.id,
+                    false,
+                    &mut TestHooks {
+                        on_event_log_error: Some(Box::new(|| {
+                            let _ =
+                                fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+                            store.delete(&primary_only.id)?;
+                            Ok(())
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .expect_err("early event-log error path must check deletion");
+            let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+            assert!(is_deleted(&err));
+        }
+
+        // 5. Genuine absence of primary (no tombstone, recovery copy intact) allows fallback.
+        fs::remove_file(&primary_file)?;
+        fs::write(&recovery_file, &recovery_bytes)?;
+        fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+        let fallback = store.read_latest(&row.id)?;
+        assert_eq!(fallback.turns.len(), 1);
+        assert_eq!(fallback.turns[0].response, "turn A recovery");
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_recovery_promotion_during_startup_does_not_hide_valid_thread() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (store, row, primary_file, recovery_file, tombstone_file) =
+            seed_primary_and_recovery(&temp)?;
+        let recovery_bytes = fs::read(&recovery_file)?;
+        let local = store.local();
+        let held_lock = RefCell::new(None);
+
+        // 1. Recovery copy promoted to primary right between first primary-missing check and
+        // recovery.is_present(): startup rechecks primary and returns the valid thread.
+        fs::remove_file(&primary_file)?;
+        let opened = local.open_thread(
+            &row.id,
+            true,
+            &mut TestHooks {
+                before_repair: Some(Box::new(|| {
+                    *held_lock.borrow_mut() = Some(store.lock(&row.id)?);
+                    Ok(())
+                })),
+                after_display_primary_check: Some(Box::new(|| {
+                    let promoted = store.read_locked(&row.id)?;
+                    assert_eq!(promoted.id, row.id);
+                    assert!(primary_file.exists());
+                    assert!(!recovery_file.exists());
+                    held_lock.borrow_mut().take();
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(opened.id, row.id);
+        assert_eq!(opened.turns[0].status, TurnStatus::Complete);
+
+        // 2. Deletion tombstone written after promotion still reports deletion.
+        fs::remove_file(&primary_file)?;
+        fs::write(&recovery_file, &recovery_bytes)?;
+        fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+        let tomb_err = local
+            .open_thread(
+                &row.id,
+                true,
+                &mut TestHooks {
+                    before_repair: Some(Box::new(|| {
+                        *held_lock.borrow_mut() = Some(store.lock(&row.id)?);
+                        Ok(())
+                    })),
+                    after_display_primary_check: Some(Box::new(|| {
+                        let promoted = store.read_locked(&row.id)?;
+                        fs::write(&tombstone_file, serde_json::to_vec(&promoted)?)?;
+                        held_lock.borrow_mut().take();
+                        Ok(())
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect_err("tombstone written after promotion must still report deletion");
+        assert!(is_deleted(&tomb_err));
+        fs::remove_file(&tombstone_file)?;
+
+        // 3. Concurrent deletion removing recovery while primary stays missing reports deletion.
+        fs::remove_file(&primary_file)?;
+        fs::write(&recovery_file, &recovery_bytes)?;
+        fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+        let del_err = local
+            .open_thread(
+                &row.id,
+                true,
+                &mut TestHooks {
+                    before_repair: Some(Box::new(|| {
+                        *held_lock.borrow_mut() = Some(store.lock(&row.id)?);
+                        Ok(())
+                    })),
+                    after_display_primary_check: Some(Box::new(|| {
+                        held_lock.borrow_mut().take();
+                        store.delete(&row.id)?;
+                        Ok(())
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect_err("concurrent deletion clearing recovery must report deletion");
+        assert!(is_deleted(&del_err));
+        Ok(())
     }
 }

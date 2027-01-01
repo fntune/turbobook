@@ -58,11 +58,6 @@ impl UnsavedReplyLedger {
             .contains_key(&(thread_id.to_owned(), turn_id.to_owned()))
     }
 
-    #[cfg(test)]
-    pub(crate) fn record(&mut self, thread_id: String, turn_id: String, entry: UnsavedEntry) {
-        self.entries.insert((thread_id, turn_id), entry);
-    }
-
     pub(crate) fn record_from_live(&mut self, thread_id: &str, turn: &LiveTurn) {
         self.entries.insert(
             (thread_id.to_owned(), turn.id.clone()),
@@ -251,5 +246,159 @@ impl UnsavedReplyLedger {
             !matched
         });
         discarded
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_runtime::TurnContext;
+
+    fn make_thread(id: &str, turns: Vec<(&str, TurnStatus, &str)>) -> AgentThread {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": id,
+            "agent": { "executable": "/usr/bin/false", "arguments": [] },
+            "updated": 1,
+            "turns": turns.into_iter().map(|(tid, status, resp)| serde_json::json!({
+                "id": tid,
+                "actor": "agent",
+                "prompt": "Prompt",
+                "response": resp,
+                "activity": [],
+                "links": [],
+                "context": { "attachments": [] },
+                "status": status
+            })).collect::<Vec<_>>()
+        }))
+        .unwrap()
+    }
+
+    fn entry(text: &str, status: TurnStatus) -> UnsavedEntry {
+        UnsavedEntry {
+            text: text.into(),
+            activity: vec![],
+            links: vec![],
+            status,
+        }
+    }
+
+    #[test]
+    fn discard_confirmed_only_clears_exact_matching_versions() {
+        let mut ledger = UnsavedReplyLedger::default();
+        ledger.entries.insert(
+            ("t-del".into(), "u-del".into()),
+            entry("Deleted thread reply", TurnStatus::Complete),
+        );
+        ledger.entries.insert(
+            ("t-same".into(), "u-same".into()),
+            entry("Unchanged live reply", TurnStatus::Complete),
+        );
+        ledger.entries.insert(
+            ("t-upd".into(), "u-upd".into()),
+            entry("Partial text", TurnStatus::Running),
+        );
+
+        let confirmed = ledger.versions();
+        assert_eq!(UnsavedHostedReplyVersion::distinct_count(&confirmed), 3);
+
+        // Mutate t-upd and add a brand-new reply after snapshot.
+        ledger.entries.insert(
+            ("t-upd".into(), "u-upd".into()),
+            entry("Partial text + final", TurnStatus::Complete),
+        );
+        ledger.entries.insert(
+            ("t-new".into(), "u-new".into()),
+            entry("Newly arrived", TurnStatus::Complete),
+        );
+
+        let discarded = ledger.discard_confirmed(&confirmed);
+        assert_eq!(discarded.len(), 2);
+        assert!(!ledger.contains("t-del", "u-del"));
+        assert!(!ledger.contains("t-same", "u-same"));
+        let mut remaining = ledger.texts();
+        remaining.sort();
+        assert_eq!(remaining, vec!["Newly arrived", "Partial text + final"]);
+
+        let remaining_versions = ledger.versions();
+        assert_eq!(ledger.discard_confirmed(&remaining_versions).len(), 2);
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn confirm_from_catalog_retains_remotely_deleted_and_mismatched_entries() {
+        let mut ledger = UnsavedReplyLedger::default();
+        ledger.entries.insert(
+            ("t-deleted".into(), "u-del".into()),
+            entry("Retained after remote delete", TurnStatus::Complete),
+        );
+        ledger.entries.insert(
+            ("t-running".into(), "u-run".into()),
+            entry("Unsaved before disconnect", TurnStatus::Running),
+        );
+        ledger.entries.insert(
+            ("t-done".into(), "u-done".into()),
+            entry("Saved reply", TurnStatus::Complete),
+        );
+
+        // Catalog omits t-deleted, has mismatched Failed text on t-running, and confirms t-done.
+        let threads = vec![
+            make_thread(
+                "t-running",
+                vec![("u-run", TurnStatus::Failed("interrupted".into()), "")],
+            ),
+            make_thread(
+                "t-done",
+                vec![("u-done", TurnStatus::Complete, "Saved reply")],
+            ),
+        ];
+        let indices: HashMap<String, usize> = threads
+            .iter()
+            .enumerate()
+            .map(|(ix, t)| (t.id.clone(), ix))
+            .collect();
+        ledger.confirm_from_catalog(&threads, &indices);
+
+        assert!(!ledger.contains("t-done", "u-done"));
+        assert!(ledger.contains("t-deleted", "u-del"));
+        assert!(ledger.contains("t-running", "u-run"));
+        assert!(ledger.has_non_terminal());
+
+        // Matching text + terminal Complete confirms the previously Running entry.
+        let confirmed = ledger.confirm_from_thread(&make_thread(
+            "t-running",
+            vec![("u-run", TurnStatus::Complete, "Unsaved before disconnect")],
+        ));
+        assert_eq!(confirmed, vec![("t-running".into(), "u-run".into())]);
+        assert!(!ledger.has_non_terminal());
+    }
+
+    #[test]
+    fn records_for_thread_orders_terminal_entries_and_flags_non_terminal() {
+        let mut ledger = UnsavedReplyLedger::default();
+        let saved = make_thread(
+            "t1",
+            vec![
+                ("u1", TurnStatus::Running, ""),
+                ("u2", TurnStatus::Running, ""),
+                ("u3", TurnStatus::Running, ""),
+            ],
+        );
+        let mut live = LiveTurn::new("u3".into(), "p3".into(), TurnContext::default());
+        live.text = "still streaming".into();
+        ledger.record_from_live("t1", &live);
+        ledger.entries.insert(
+            ("t1".into(), "u2".into()),
+            entry("two", TurnStatus::Complete),
+        );
+        ledger.entries.insert(
+            ("t1".into(), "u1".into()),
+            entry("one", TurnStatus::Complete),
+        );
+
+        let (records, has_non_terminal) = ledger.records_for_thread("t1", Some(&saved));
+        assert!(has_non_terminal);
+        let ids: Vec<&str> = records.iter().map(|r| r.turn_id.as_str()).collect();
+        assert_eq!(ids, vec!["u1", "u2"]);
     }
 }

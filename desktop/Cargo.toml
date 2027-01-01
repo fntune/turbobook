@@ -42,7 +42,6 @@ raw-window-handle = "0.6"
 [dev-dependencies]
 libc = "0.2"
 tempfile = "3"
-turbobook = { path = "..", default-features = false, features = ["agent-test-support"] }
 gpui-kit = { version = "=0.9.1", features = ["test-support"] }
 
 [profile.dev]

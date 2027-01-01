@@ -1120,6 +1120,22 @@ mod tests {
     use gpui_kit::{TestAppContext, WindowHandle, point, size};
     use serde_json::json;
 
+    fn live_turn(id: &str, prompt: &str) -> LiveTurn {
+        LiveTurn::new(
+            id.into(),
+            prompt.into(),
+            crate::agent_runtime::TurnContext::default(),
+        )
+    }
+
+    fn finish_live(live: &mut LiveTurn, status: TurnStatus) {
+        live.state = crate::agent_ui::HostedTurnState::Finished {
+            status,
+            reload_in_flight: false,
+            reload_error: None,
+        };
+    }
+
     #[test]
     fn stream_requests_one_frame_until_text_settles_and_honors_reduced_motion() {
         let fade = ReplyFade::default();
@@ -1330,7 +1346,7 @@ mod tests {
                 project
                     .live
                     .entry(target.clone())
-                    .or_insert_with(|| LiveTurn::fixture("live", "Which epoch?"))
+                    .or_insert_with(|| live_turn("live", "Which epoch?"))
                     .text
                     .push_str(text);
                 cx.emit(ProjectEvent::ReplyAppended(target.clone()));
@@ -1444,7 +1460,7 @@ mod tests {
             ..Policy::default()
         };
         project.update(cx, |p, cx| {
-            let mut live = LiveTurn::fixture("turn-progress", "Plot loss");
+            let mut live = live_turn("turn-progress", "Plot loss");
             live.context.policy = Some(policy);
             live.provider = Some(ProviderProgress {
                 started: SystemTime::now() - Duration::from_secs(137),
@@ -1500,10 +1516,10 @@ mod tests {
         project.update(cx, |p, cx| p.cancel(&target, cx));
         assert!(labels(cx).iter().any(|s| s == "Stopping agent…"));
         project.update(cx, |p, cx| {
-            p.live
-                .get_mut(&target)
-                .unwrap()
-                .set_test_status(TurnStatus::Failed("Lost connection".into()));
+            finish_live(
+                p.live.get_mut(&target).unwrap(),
+                TurnStatus::Failed("Lost connection".into()),
+            );
             p.turn_changed(&target, true, cx);
         });
         let failed = labels(cx);
@@ -1533,7 +1549,7 @@ mod tests {
                 let live = p
                     .live
                     .entry(target.clone())
-                    .or_insert_with(|| LiveTurn::fixture("new", "Which epoch?"));
+                    .or_insert_with(|| live_turn("new", "Which epoch?"));
                 live.text = text.into();
                 p.turn_changed(&target, true, cx);
             });
@@ -1558,10 +1574,7 @@ mod tests {
                 .unwrap();
         }
         project.update(cx, |p, cx| {
-            p.live
-                .get_mut(&target)
-                .unwrap()
-                .set_test_status(TurnStatus::Complete);
+            finish_live(p.live.get_mut(&target).unwrap(), TurnStatus::Complete);
             p.turn_changed(&target, true, cx);
         });
         cx.run_until_parked();
@@ -1580,6 +1593,25 @@ mod tests {
     #[gpui_kit::test]
     fn live_growth_and_saved_replacement_keep_the_reader_position(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = crate::agent_runtime::ThreadStore::at(&root, &root.join("state")).unwrap();
+        let created = store
+            .create(
+                "Long conversation",
+                AdapterConfig {
+                    cli: None,
+                    executable: "/usr/bin/false".into(),
+                    arguments: vec![],
+                },
+            )
+            .unwrap();
+        let thread_dir = std::fs::read_dir(root.join("state/threads"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         let mut turns: Vec<_> = (0..100).map(saved_turn).collect();
         turns[89].links.push(NotebookLink {
             notebook: None,
@@ -1590,7 +1622,26 @@ mod tests {
             run: Some("experiment".into()),
             interactive_chart: None,
         });
-        let (window, target) = window_with_turns(px(850.), turns, cx);
+        let mut row = created.clone();
+        row.turns = turns;
+        std::fs::write(
+            thread_dir.join(format!("{}.json", row.id)),
+            serde_json::to_vec(&row).unwrap(),
+        )
+        .unwrap();
+        let target = ThreadId(row.id.clone());
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root.clone(), vec![row.clone()]);
+            p.set_test_store(store);
+            p
+        });
+        let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
+            let mut notebook = Notebook::unconnected(None, cx);
+            notebook.agents.binding_attempted = true;
+            notebook.set_agent_project(Some(project.clone()), window, cx);
+            notebook.select_agent(target.clone(), window, cx);
+            notebook
+        });
         window
             .update(cx, |book, window, cx| {
                 book.receive(crate::notebook::tests::state(1, ""), window, cx);
@@ -1630,7 +1681,7 @@ mod tests {
                     .scroll_to(anchor);
                 let project = notebook.agents.project.clone().unwrap();
                 project.update(cx, |project, cx| {
-                    let mut live = LiveTurn::fixture("turn-100", "Last prompt");
+                    let mut live = live_turn("turn-100", "Last prompt");
                     live.text = "First line".into();
                     project.live.insert(target.clone(), live);
                     project.turn_changed(&target, true, cx);
@@ -1661,23 +1712,36 @@ mod tests {
                 project.update(cx, |project, cx| {
                     let live = project.live.get_mut(&target).unwrap();
                     live.text.push_str(&"\nMore text".repeat(100));
-                    live.set_test_status(TurnStatus::Complete);
+                    finish_live(live, TurnStatus::Complete);
                     project.turn_changed(&target, false, cx);
                 });
             })
             .unwrap();
         cx.run_until_parked();
         assert_anchor(cx);
-        window
-            .update(cx, |notebook, _, cx| {
-                let project = notebook.agents.project.clone().unwrap();
-                project.update(cx, |project, cx| {
-                    project.threads_mut()[0].turns.push(saved_turn(100));
-                    project.live.remove(&target);
-                    project.turn_changed(&target, true, cx);
-                });
-            })
-            .unwrap();
+        let saved_100 = saved_turn(100);
+        row.turns.push(saved_100.clone());
+        row.updated += 1;
+        std::fs::write(
+            thread_dir.join(format!("{}.json", row.id)),
+            serde_json::to_vec(&row).unwrap(),
+        )
+        .unwrap();
+        let verify = project.update(cx, |project, cx| {
+            project.insert_test_unsaved_hosted_reply(
+                &row.id,
+                &saved_100.id,
+                &saved_100.prompt,
+                &saved_100.response,
+                TurnStatus::Complete,
+            );
+            project.persist_and_verify_unsaved_replies(cx)
+        });
+        cx.spawn(|_| async move {
+            let _ = verify.await;
+        })
+        .detach();
+        cx.run_until_parked();
         cx.simulate_window_resize(window.into(), size(px(1000.), px(560.)));
         cx.run_until_parked();
         assert_anchor(cx);
@@ -1715,9 +1779,19 @@ mod tests {
     fn receipt_and_back_keep_reading_position_and_use_the_exact_run(cx: &mut TestAppContext) {
         use gpui_kit::base::test_support::snapshots;
         cx.update(gpui_kit::init);
-        let (window, target) = thread_window(100, cx);
-        cx.run_until_parked();
         let path = PathBuf::from("/test-project/book.tb");
+        let mut turns: Vec<_> = (0..100).map(saved_turn).collect();
+        turns[89].links.push(NotebookLink {
+            notebook: Some(path.clone()),
+            session: "test".into(),
+            cell: Some("cell".into()),
+            revision: Some(3),
+            edit: None,
+            run: Some("exact-run".into()),
+            interactive_chart: None,
+        });
+        let (window, target) = window_with_turns(px(850.), turns, cx);
+        cx.run_until_parked();
         let anchor = ListOffset {
             item_ix: 88,
             offset_in_item: px(5.),
@@ -1727,19 +1801,7 @@ mod tests {
                 let mut state = crate::notebook::tests::state(1, "x = 1");
                 state.path = Some(path.clone());
                 n.receive(state, w, cx);
-                n.agents.bound_path = Some(path.clone());
-                n.agents.project.clone().unwrap().update(cx, |p, cx| {
-                    p.threads_mut()[0].turns[89].links.push(NotebookLink {
-                        notebook: Some(path),
-                        session: "test".into(),
-                        cell: Some("cell".into()),
-                        revision: Some(3),
-                        edit: None,
-                        run: Some("exact-run".into()),
-                        interactive_chart: None,
-                    });
-                    p.turn_changed(&target, true, cx);
-                });
+                n.agents.bound_path = Some(path);
                 let conversation = &n.agents.conversations[&target];
                 conversation.scroll.scroll_to(anchor);
                 conversation.focus.focus(w, cx);
@@ -1946,7 +2008,7 @@ mod tests {
     fn durable_running_turn_uses_the_live_row_until_finalized() {
         let mut turn = saved_turn(0);
         turn.status = TurnStatus::Running;
-        let live = LiveTurn::fixture(&turn.id, "Live prompt");
+        let live = live_turn(&turn.id, "Live prompt");
         let saved = std::slice::from_ref(&turn);
         let rows = Turns::new(saved, Some(&live), false);
         assert_eq!(rows.len(), 1);
@@ -1965,8 +2027,8 @@ mod tests {
         let window = cx.add_window(|_, cx| Notebook::unconnected(None, cx));
         window
             .update(cx, |_, _, cx| {
-                let first = LiveTurn::fixture("turn-1", "Prompt");
-                let rejoined = LiveTurn::fixture("turn-1", "Prompt");
+                let first = live_turn("turn-1", "Prompt");
+                let rejoined = live_turn("turn-1", "Prompt");
                 assert_ne!(first.live_revision(), rejoined.live_revision());
 
                 let view = cx.new(|cx| TextViewState::markdown("", cx));

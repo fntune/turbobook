@@ -127,7 +127,7 @@ fn real_adapter_restores_thread_edits_cell_and_returns_run_output() -> Result<()
                 .any(|out| out.text.as_deref() == Some("42")),
         "missing expected output"
     );
-    let turns = store.read(&id)?.turns;
+    let turns = store.read_latest(&id)?.turns;
     ensure!(
         turns.len() == 2
             && turns[0].session == turns[1].session

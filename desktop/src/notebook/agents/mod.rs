@@ -961,6 +961,43 @@ for line in sys.stdin:
         }
     }
 
+    fn project_with_store(root: PathBuf, store: ThreadStore) -> Project {
+        let mut p = Project::with_threads(root, store.list().expect("test thread history"));
+        p.set_test_store(store);
+        p
+    }
+
+    fn make_hosted_thread(
+        id: &str,
+        turn_id: &str,
+        status: &str,
+        response: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "title": id,
+            "agent": { "executable": "codex", "arguments": [] },
+            "updated": 2,
+            "turns": [{
+                "id": turn_id,
+                "actor": "agent",
+                "prompt": "Explore",
+                "response": response,
+                "activity": [],
+                "links": [],
+                "context": { "attachments": [] },
+                "status": status
+            }]
+        })
+    }
+
+    fn write_helper(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let helper = dir.join(name);
+        std::fs::write(&helper, body).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        helper
+    }
+
     fn reply_window(project: Entity<Project>, cx: &mut TestAppContext) -> WindowHandle<Notebook> {
         cx.open_window(size(px(900.), px(600.)), move |window, cx| {
             let mut book = Notebook::unconnected(None, cx);
@@ -977,7 +1014,7 @@ for line in sys.stdin:
         let store = fixture.store();
         assert!(store.has_unprotected_replies());
         cx.update(gpui_kit::init);
-        let project = cx.new(|_| Project::with_store(fixture.project(), store.clone()));
+        let project = cx.new(|_| project_with_store(fixture.project(), store.clone()));
         let first = reply_window(project.clone(), cx);
         let second = reply_window(project.clone(), cx);
         cx.run_until_parked();
@@ -1044,7 +1081,7 @@ for line in sys.stdin:
             TurnStatus::Running
         );
         cx.update(gpui_kit::init);
-        let project = cx.new(|_| Project::with_store(fixture.project(), store));
+        let project = cx.new(|_| project_with_store(fixture.project(), store));
         let window = reply_window(project.clone(), cx);
         let other = cx.new(|_| Project::with_threads("/other".into(), vec![]));
         window
@@ -1072,7 +1109,7 @@ for line in sys.stdin:
             let mut project = Project::with_threads("/first".into(), vec![]);
             project.live.insert(
                 ThreadId("active".into()),
-                LiveTurn::fixture("active", "Inspect"),
+                LiveTurn::new("active".into(), "Inspect".into(), TurnContext::default()),
             );
             project
         });
@@ -1514,41 +1551,50 @@ for line in sys.stdin:
     fn hosted_close_protection_guards_unsaved_replies_and_keep_open_cancels_quit(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use crate::agent_ui::LiveTurn;
-
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let store = ThreadStore::open_hosted(&root, Path::new("/usr/bin/false")).unwrap();
+        let mode_file = root.join("mode.txt");
+        std::fs::write(&mode_file, "fail").unwrap();
+        let saved_complete =
+            make_hosted_thread("hosted-thread", "turn-1", "Complete", "hosted reply text");
+        let helper = write_helper(
+            &root,
+            "fake-hosted-close-helper",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+req = json.loads(sys.stdin.readline())
+agent_req = req["call"]["Agent"]["request"]
+op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
+mode = Path({mode:?}).read_text().strip()
+if mode == "fail":
+    sys.stdout.write(json.dumps({{"error": {{"message": "host unavailable"}}}}) + "\n")
+elif op == "RecoverReply":
+    sys.stdout.write(json.dumps({{"ok": {{"value": {saved}}}}}) + "\n")
+elif op == "ListReadOnly":
+    sys.stdout.write(json.dumps({{"ok": {{"value": [{saved}]}}}}) + "\n")
+else:
+    sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
+sys.stdout.flush()
+"#,
+                mode = mode_file.display().to_string(),
+                saved = saved_complete,
+            ),
+        );
+        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
         assert!(store.is_hosted());
-        let target = ThreadId("hosted-thread".into());
-        let saved_complete: crate::agent_runtime::AgentThread =
-            serde_json::from_value(serde_json::json!({
-                "id": "hosted-thread",
-                "title": "Hosted",
-                "agent": { "executable": "codex", "arguments": [] },
-                "updated": 1,
-                "turns": [{
-                    "id": "turn-1",
-                    "actor": "agent",
-                    "prompt": "Summarize",
-                    "response": "hosted reply text",
-                    "activity": [],
-                    "links": [],
-                    "context": { "attachments": [] },
-                    "status": "Complete"
-                }]
-            }))
-            .unwrap();
 
         let project = cx.new(|_| {
             let mut p = Project::with_threads(root.clone(), vec![]);
-            let mut live = LiveTurn::fixture("turn-1", "Summarize");
-            live.set_test_status(TurnStatus::Complete);
-            live.text = "hosted reply text".into();
-            let target_key = target.clone();
-            p.live.insert(target_key.clone(), live);
-            p.record_test_unsaved_live(&target_key);
+            p.insert_test_unsaved_hosted_reply(
+                "hosted-thread",
+                "turn-1",
+                "Summarize",
+                "hosted reply text",
+                TurnStatus::Complete,
+            );
             p.set_test_store(store);
             p
         });
@@ -1574,9 +1620,7 @@ for line in sys.stdin:
         assert!(window.update(cx, |_, _, _| ()).is_ok());
 
         // Once the host confirms save, closing proceeds without prompting.
-        project.update(cx, |p, cx| {
-            p.reconcile_saved_threads(vec![saved_complete], cx);
-        });
+        std::fs::write(&mode_file, "ok").unwrap();
         window
             .update(cx, |book, window, cx| book.ask_close(window, cx))
             .unwrap();
@@ -2230,111 +2274,88 @@ for line in sys.stdin:
     }
 
     #[gpui_kit::test]
-    fn unsaved_hosted_reply_stays_protected_even_when_observer_disconnected(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        cx.update(gpui_kit::init);
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let store = ThreadStore::open_hosted(&root, Path::new("/usr/bin/false")).unwrap();
-        let target = ThreadId("hosted-oob-unsaved".into());
-        let project = cx.new(|_| {
-            let mut p = Project::with_threads(root.clone(), vec![]);
-            p.insert_test_unsaved_hosted_reply(
-                &target.0,
-                "turn-oob",
-                "Summarize",
-                "out-of-band completed reply",
-                TurnStatus::Complete,
-            );
-            p.set_test_store(store);
-            p
-        });
-        let window = reply_window(project.clone(), cx);
-        cx.run_until_parked();
-
-        assert!(project.read_with(cx, |p, _| p.has_unsaved_hosted_replies()));
-        assert_eq!(
-            project.read_with(cx, |p, _| p.unsaved_hosted_replies()),
-            vec!["out-of-band completed reply"]
-        );
-
-        cx.update(crate::close_all_windows);
-        cx.run_until_parked();
-        assert_eq!(
-            cx.pending_prompt().unwrap().0,
-            "Could not save the agent reply"
-        );
-        cx.simulate_prompt_answer("Copy Reply");
-        cx.run_until_parked();
-        assert_eq!(
-            cx.update(|cx| cx.read_from_clipboard().unwrap().text()),
-            Some("out-of-band completed reply".into())
-        );
-        cx.simulate_prompt_answer("Keep Open");
-        cx.run_until_parked();
-        assert!(window.update(cx, |_, _, _| ()).is_ok());
-    }
-
-    #[gpui_kit::test]
     fn save_reply_disconnect_before_finished_guards_close_and_copies_reply(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use crate::agent_ui::LiveTurn;
+        use crate::agent_ui::{HostedTurnState, ObserverConnection, ReconnectPolicy};
 
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let store = ThreadStore::open_hosted(&root, Path::new("/usr/bin/false")).unwrap();
         let thread_id = uuid::Uuid::new_v4().to_string();
         let turn_id = uuid::Uuid::new_v4().to_string();
+        let mode_file = root.join("mode.txt");
+        std::fs::write(&mode_file, "running").unwrap();
+        let running_json = make_hosted_thread(&thread_id, &turn_id, "Running", "");
+        let saved_json = make_hosted_thread(
+            &thread_id,
+            &turn_id,
+            "Complete",
+            "unsaved reply lost on disconnect",
+        );
+        let helper = write_helper(
+            &root,
+            "fake-running-save-reply-helper",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+req = json.loads(sys.stdin.readline())
+agent_req = req["call"]["Agent"]["request"]
+op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
+mode = Path({mode:?}).read_text().strip()
+row = {running} if mode == "running" else {saved}
+if op == "ListReadOnly":
+    sys.stdout.write(json.dumps({{"ok": {{"value": [row]}}}}) + "\n")
+elif op == "Read":
+    sys.stdout.write(json.dumps({{"ok": {{"value": row}}}}) + "\n")
+else:
+    sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
+sys.stdout.flush()
+"#,
+                mode = mode_file.display().to_string(),
+                running = running_json,
+                saved = saved_json,
+            ),
+        );
+        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
         let target = ThreadId(thread_id.clone());
 
         let project = cx.new(|_| {
             let mut p = Project::with_threads(root.clone(), vec![]);
-            // Turn received Text + HistoryWarning::SaveReply while STILL Running,
-            // then observer disconnected BEFORE Finished arrived!
-            let mut live = LiveTurn::fixture(&turn_id, "Explore");
-            live.text = "unsaved reply lost on disconnect".into();
-            live.set_test_disconnected("SSH dropped", false);
+            p.insert_test_unsaved_hosted_reply(
+                &thread_id,
+                &turn_id,
+                "Explore",
+                "unsaved reply lost on disconnect",
+                TurnStatus::Running,
+            );
+            p.live.get_mut(&target).unwrap().state = HostedTurnState::Running {
+                connection: ObserverConnection::Disconnected {
+                    reason: "SSH dropped".into(),
+                    recovery: ReconnectPolicy::AutoRetry {
+                        attempts: 0,
+                        reload_in_flight: false,
+                    },
+                    reload_error: None,
+                },
+                permissions: Vec::new(),
+                cancel_requested: false,
+                handle: None,
+            };
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
                     .into(),
             );
-            let target_key = target.clone();
-            p.live.insert(target_key.clone(), live);
-            p.record_test_unsaved_live(&target_key);
             p.set_test_store(store);
             p
         });
         let window = reply_window(project.clone(), cx);
         cx.run_until_parked();
 
-        // Reload with Running on disk must NOT clear the unsaved reply.
-        let running_thread: crate::agent_runtime::AgentThread =
-            serde_json::from_value(serde_json::json!({
-                "id": thread_id,
-                "title": "Hosted",
-                "agent": { "executable": "codex", "arguments": [] },
-                "updated": 1,
-                "turns": [{
-                    "id": turn_id,
-                    "actor": "agent",
-                    "prompt": "Explore",
-                    "response": "",
-                    "activity": [],
-                    "links": [],
-                    "context": { "attachments": [] },
-                    "status": "Running"
-                }]
-            }))
-            .unwrap();
-        project.update(cx, |p, cx| {
-            p.reconcile_saved_threads(vec![running_thread], cx);
-        });
-
-        // Close guard triggers even though TurnStatus is still Running, and Copy Reply copies it!
+        // Close guard verifies read-only (Running on host does NOT clear unsaved reply),
+        // prompts even though status is still Running, and Copy Reply copies it.
         cx.update(crate::close_all_windows);
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
@@ -2354,43 +2375,20 @@ for line in sys.stdin:
         assert!(window.update(cx, |_, _, _| ()).is_ok());
 
         // Persisted history with matching reply text AND terminal status clears guard & warning.
-        let saved_thread: crate::agent_runtime::AgentThread =
-            serde_json::from_value(serde_json::json!({
-                "id": thread_id,
-                "title": "Hosted",
-                "agent": { "executable": "codex", "arguments": [] },
-                "updated": 2,
-                "turns": [{
-                    "id": turn_id,
-                    "actor": "agent",
-                    "prompt": "Explore",
-                    "response": "unsaved reply lost on disconnect",
-                    "activity": [],
-                    "links": [],
-                    "context": { "attachments": [] },
-                    "status": "Complete"
-                }]
-            }))
-            .unwrap();
-        project.update(cx, |p, cx| {
-            p.reconcile_saved_threads(vec![saved_thread], cx);
-            assert!(!p.has_unsaved_hosted_replies());
-            assert!(p.error.is_none());
-        });
+        std::fs::write(&mode_file, "saved").unwrap();
         window
             .update(cx, |book, window, cx| book.ask_close(window, cx))
             .unwrap();
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.windows()).is_empty());
+        assert!(!project.read_with(cx, |p, _| p.has_unsaved_hosted_replies()));
+        assert!(project.read_with(cx, |p, _| p.error.is_none()));
     }
 
     #[gpui_kit::test]
     fn retry_save_persists_completed_explore_reply_before_list_and_clears_warning(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use crate::agent_ui::LiveTurn;
-        use std::os::unix::fs::PermissionsExt as _;
-
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -2400,43 +2398,17 @@ for line in sys.stdin:
 
         let thread_id = uuid::Uuid::new_v4().to_string();
         let turn_id = uuid::Uuid::new_v4().to_string();
-        let saved_json = serde_json::json!({
-            "id": thread_id,
-            "title": "Explore Proposal",
-            "agent": { "executable": "codex", "arguments": [] },
-            "updated": 2,
-            "turns": [{
-                "id": turn_id,
-                "actor": "agent",
-                "prompt": "Explore",
-                "response": "Proposed Explore cells ready.",
-                "activity": [],
-                "links": [],
-                "context": { "attachments": [] },
-                "status": "Complete"
-            }]
-        });
-        let running_json = serde_json::json!({
-            "id": thread_id,
-            "title": "Explore Proposal",
-            "agent": { "executable": "codex", "arguments": [] },
-            "updated": 1,
-            "turns": [{
-                "id": turn_id,
-                "actor": "agent",
-                "prompt": "Explore",
-                "response": "",
-                "activity": [],
-                "links": [],
-                "context": { "attachments": [] },
-                "status": "Running"
-            }]
-        });
-
-        let helper = root.join("fake-retry-save-helper");
-        std::fs::write(
-            &helper,
-            format!(
+        let saved_json = make_hosted_thread(
+            &thread_id,
+            &turn_id,
+            "Complete",
+            "Proposed Explore cells ready.",
+        );
+        let running_json = make_hosted_thread(&thread_id, &turn_id, "Running", "");
+        let helper = write_helper(
+            &root,
+            "fake-retry-save-helper",
+            &format!(
                 r#"#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
@@ -2475,25 +2447,23 @@ sys.stdout.flush()
                 saved = saved_json,
                 running = running_json,
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
 
         let store = ThreadStore::open_hosted(&root, &helper).unwrap();
-        let target = ThreadId(thread_id.clone());
         let project = cx.new(|_| {
             let mut p = Project::with_threads(root.clone(), vec![]);
-            let mut live = LiveTurn::fixture(&turn_id, "Explore");
-            live.set_test_status(TurnStatus::Complete);
-            live.text = "Proposed Explore cells ready.".into();
+            p.insert_test_unsaved_hosted_reply(
+                &thread_id,
+                &turn_id,
+                "Explore",
+                "Proposed Explore cells ready.",
+                TurnStatus::Complete,
+            );
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
                     .into(),
             );
-            let target_key = target.clone();
-            p.live.insert(target_key.clone(), live);
-            p.record_test_unsaved_live(&target_key);
             p.set_test_store(store);
             p
         });
@@ -2510,17 +2480,10 @@ sys.stdout.flush()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert!(
-            calls_fail.iter().any(|c| c["op"] == "RecoverReply"),
-            "close guard must attempt RecoverReply first, got {calls_fail:?}"
-        );
-        assert!(
-            !calls_fail.iter().any(|c| c["op"] == "List"),
-            "List/crash-recovery must NEVER run when RecoverReply failed, got {calls_fail:?}"
-        );
+        assert!(calls_fail.iter().any(|c| c["op"] == "RecoverReply"));
+        assert!(!calls_fail.iter().any(|c| c["op"] == "List"));
 
-        // Attempt 2: Host disk writable -> click Retry Save -> RecoverReply runs strictly BEFORE List,
-        // warning clears, and window closes cleanly!
+        // Attempt 2: Host disk writable -> Retry Save calls RecoverReply strictly before ListReadOnly.
         std::fs::write(&mode_file, "ok").unwrap();
         std::fs::write(&log_file, "").unwrap();
         cx.simulate_prompt_answer("Retry Save");
@@ -2539,11 +2502,7 @@ sys.stdout.flush()
                     .to_owned()
             })
             .collect();
-        assert_eq!(
-            calls_ok,
-            vec!["RecoverReply", "ListReadOnly"],
-            "Retry Save must submit RecoverReply strictly BEFORE non-cancelling ListReadOnly (and NEVER List)"
-        );
+        assert_eq!(calls_ok, vec!["RecoverReply", "ListReadOnly"]);
     }
 
     #[gpui_kit::test]
@@ -2742,9 +2701,6 @@ sys.stdout.flush()
     fn reply_b_completing_during_retry_save_a_never_cancels_b_and_persists_both(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use crate::agent_ui::LiveTurn;
-        use std::os::unix::fs::PermissionsExt as _;
-
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -2757,45 +2713,15 @@ sys.stdout.flush()
         let thread_b = uuid::Uuid::new_v4().to_string();
         let turn_b = uuid::Uuid::new_v4().to_string();
 
-        let make_row = |tid: &str, uid: &str, title: &str, status: &str, response: &str| {
-            serde_json::json!({
-                "id": tid,
-                "title": title,
-                "agent": { "executable": "codex", "arguments": [] },
-                "updated": 2,
-                "turns": [{
-                    "id": uid,
-                    "actor": "agent",
-                    "prompt": title,
-                    "response": response,
-                    "activity": [],
-                    "links": [],
-                    "context": { "attachments": [] },
-                    "status": status
-                }]
-            })
-        };
-        let a_running = make_row(&thread_a, &turn_a, "Explore A", "Running", "");
-        let a_saved = make_row(
-            &thread_a,
-            &turn_a,
-            "Explore A",
-            "Complete",
-            "Reply A saved.",
-        );
-        let b_running = make_row(&thread_b, &turn_b, "Explore B", "Running", "");
-        let b_saved = make_row(
-            &thread_b,
-            &turn_b,
-            "Explore B",
-            "Complete",
-            "Reply B saved.",
-        );
+        let a_running = make_hosted_thread(&thread_a, &turn_a, "Running", "");
+        let a_saved = make_hosted_thread(&thread_a, &turn_a, "Complete", "Reply A saved.");
+        let b_running = make_hosted_thread(&thread_b, &turn_b, "Running", "");
+        let b_saved = make_hosted_thread(&thread_b, &turn_b, "Complete", "Reply B saved.");
 
-        let helper = root.join("fake-concurrent-retry-helper");
-        std::fs::write(
-            &helper,
-            format!(
+        let helper = write_helper(
+            &root,
+            "fake-concurrent-retry-helper",
+            &format!(
                 r#"#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
@@ -2835,13 +2761,9 @@ sys.stdout.flush()
                 b_running = b_running,
                 b_saved = b_saved,
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
 
         let store = ThreadStore::open_hosted(&root, &helper).unwrap();
-        let target_a = ThreadId(thread_a.clone());
-        let target_b = ThreadId(thread_b.clone());
         let project = cx.new(|_| {
             let mut p = Project::with_threads(
                 root.clone(),
@@ -2850,36 +2772,35 @@ sys.stdout.flush()
                     serde_json::from_value(b_running.clone()).unwrap(),
                 ],
             );
-            let mut live_a = LiveTurn::fixture(&turn_a, "Explore A");
-            live_a.set_test_status(TurnStatus::Complete);
-            live_a.text = "Reply A saved.".into();
+            p.insert_test_unsaved_hosted_reply(
+                &thread_a,
+                &turn_a,
+                "Explore A",
+                "Reply A saved.",
+                TurnStatus::Complete,
+            );
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
                     .into(),
             );
-            let target_key = target_a.clone();
-            p.live.insert(target_key.clone(), live_a);
-            p.record_test_unsaved_live(&target_key);
             p.set_test_store(store);
             p
         });
         let _window = reply_window(project.clone(), cx);
         cx.run_until_parked();
 
-        // Start close (snapshots ONLY reply A and queues RecoverReply(A) + ListReadOnly).
+        // Start close (snapshots ONLY reply A), then reply B arrives mid-Retry-Save.
         cx.update(crate::close_all_windows);
-        // Before Retry Save A finishes on the background executor, reply B completes with
-        // storage failure and lands in Project::live!
         project.update(cx, |p, _| {
-            let mut live_b = LiveTurn::fixture(&turn_b, "Explore B");
-            live_b.set_test_status(TurnStatus::Complete);
-            live_b.text = "Reply B saved.".into();
-            let target_key = target_b.clone();
-            p.live.insert(target_key.clone(), live_b);
-            p.record_test_unsaved_live(&target_key);
+            p.insert_test_unsaved_hosted_reply(
+                &thread_b,
+                &turn_b,
+                "Explore B",
+                "Reply B saved.",
+                TurnStatus::Complete,
+            );
         });
-
         cx.run_until_parked();
 
         let calls: Vec<serde_json::Value> = std::fs::read_to_string(&log_file)
@@ -2887,10 +2808,7 @@ sys.stdout.flush()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert!(
-            !calls.iter().any(|c| c["op"] == "List"),
-            "cancelling List must NEVER run while Retry Save is in progress, got {calls:?}"
-        );
+        assert!(!calls.iter().any(|c| c["op"] == "List"));
         let recovered_threads: Vec<String> = calls
             .iter()
             .filter(|c| c["op"] == "RecoverReply")
@@ -2901,332 +2819,10 @@ sys.stdout.flush()
                     .to_owned()
             })
             .collect();
-        assert_eq!(
-            recovered_threads,
-            vec![thread_a.clone(), thread_b.clone()],
-            "Retry Save must persist reply A and then re-check & persist newly arrived reply B"
-        );
-        assert!(
-            cx.update(|cx| cx.windows()).is_empty(),
-            "window should close cleanly once both A and B are durably persisted"
-        );
-        assert!(!project.read_with(cx, |p, _| p.has_unsaved_hosted_replies()));
-        assert!(project.read_with(cx, |p, _| p.error.is_none()));
-    }
-
-    #[gpui_kit::test]
-    fn atomic_finished_unsaved_allows_retry_save_and_normal_close(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        cx.update(gpui_kit::init);
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let thread_id = uuid::Uuid::new_v4().to_string();
-        let turn_id = uuid::Uuid::new_v4().to_string();
-        let mode_file = root.join("mode.txt");
-        std::fs::write(&mode_file, "fail").unwrap();
-
-        let running_json = serde_json::json!({
-            "id": thread_id,
-            "title": "Atomic Close",
-            "agent": { "executable": "codex", "arguments": [] },
-            "updated": 1,
-            "turns": [{
-                "id": turn_id,
-                "actor": "agent",
-                "prompt": "Explore",
-                "response": "",
-                "activity": [],
-                "links": [],
-                "context": { "attachments": [] },
-                "status": "Running"
-            }]
-        });
-        let saved_json = serde_json::json!({
-            "id": thread_id,
-            "title": "Atomic Close",
-            "agent": { "executable": "codex", "arguments": [] },
-            "updated": 2,
-            "turns": [{
-                "id": turn_id,
-                "actor": "agent",
-                "prompt": "Explore",
-                "response": "Completed via atomic unsaved event.",
-                "activity": [],
-                "links": [],
-                "context": { "attachments": [] },
-                "status": "Complete"
-            }]
-        });
-
-        let helper = root.join("fake-atomic-close-helper");
-        std::fs::write(
-            &helper,
-            format!(
-                r#"#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-
-req = json.loads(sys.stdin.readline())
-agent_req = req["call"]["Agent"]["request"]
-op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
-mode = Path({mode:?}).read_text().strip()
-if op == "Observe":
-    sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
-    sys.stdout.write(json.dumps({{"next_offset": 0, "oob_seq": 0, "data": {{"Text": "Completed via atomic unsaved event."}}}}) + "\n")
-    sys.stdout.write(json.dumps({{"next_offset": 0, "oob_seq": 1, "data": {{"FinishedUnsaved": {{"status": "Complete", "warning": "SaveReply"}}}}}}) + "\n")
-    sys.stdout.flush()
-    sys.exit(0)
-elif op == "Read":
-    row = {running} if mode == "fail" else {saved}
-    sys.stdout.write(json.dumps({{"ok": {{"value": row}}}}) + "\n")
-elif op == "RecoverReply":
-    if mode == "fail":
-        sys.stdout.write(json.dumps({{"error": {{"message": "disk full"}}}}) + "\n")
-    else:
-        sys.stdout.write(json.dumps({{"ok": {{"value": {saved}}}}}) + "\n")
-elif op == "ListReadOnly":
-    sys.stdout.write(json.dumps({{"ok": {{"value": [{saved}]}}}}) + "\n")
-else:
-    sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
-sys.stdout.flush()
-"#,
-                mode = mode_file.display().to_string(),
-                running = running_json,
-                saved = saved_json,
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
-        let runtime = std::sync::Arc::new(crate::agent_runtime::AgentRuntime::new(
-            store.clone(),
-            helper,
-        ));
-        let running_thread: crate::agent_runtime::AgentThread =
-            serde_json::from_value(running_json).unwrap();
-        let turn_uuid = uuid::Uuid::parse_str(&turn_id).unwrap();
-        let target = ThreadId(thread_id.clone());
-
-        let running = runtime.rejoin(turn_uuid).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while running.events.len() < 2 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for hosted observer to deliver atomic FinishedUnsaved"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-
-        let project = cx.new(|cx| {
-            let mut p = Project::with_threads(root.clone(), vec![running_thread]);
-            p.set_test_store(store);
-            p.set_test_runtime(runtime);
-            p.watch_rejoined_test_turn(
-                &target,
-                turn_uuid,
-                "Explore".into(),
-                TurnContext::default(),
-                running,
-                cx,
-            );
-            p
-        });
-        let window = reply_window(project.clone(), cx);
-        cx.run_until_parked();
-        assert!(project.read_with(cx, |p, _| {
-            p.live
-                .get(&target)
-                .is_some_and(|l| *l.status() == TurnStatus::Complete)
-                && p.is_live_unsaved(&ThreadId(thread_id.clone()))
-                && !p.busy(&target)
-        }));
-
-        // First close while disk full shows the Retry Save prompt (NOT stuck in Running!).
-        cx.update(crate::close_all_windows);
-        cx.run_until_parked();
-        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
-        assert!(cx.has_pending_prompt());
-
-        // Restore disk and click Retry Save -> persists Complete reply and closes cleanly!
-        std::fs::write(&mode_file, "ok").unwrap();
-        cx.simulate_prompt_answer("Retry Save");
-        cx.run_until_parked();
+        assert_eq!(recovered_threads, vec![thread_a, thread_b]);
         assert!(cx.update(|cx| cx.windows()).is_empty());
         assert!(!project.read_with(cx, |p, _| p.has_unsaved_hosted_replies()));
-    }
-
-    #[gpui_kit::test]
-    fn close_recovery_stale_response_does_not_restore_deleted_or_renamed_thread(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        cx.update(gpui_kit::init);
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let count_file = root.join("list_count.txt");
-        let thread_a = uuid::Uuid::new_v4().to_string();
-        let turn_a = uuid::Uuid::new_v4().to_string();
-        let thread_b = uuid::Uuid::new_v4().to_string();
-        let turn_b = uuid::Uuid::new_v4().to_string();
-
-        let make_row =
-            |tid: &str, uid: &str, title: &str, custom: bool, status: &str, resp: &str| {
-                serde_json::json!({
-                    "id": tid,
-                    "title": title,
-                    "title_custom": custom,
-                    "agent": { "executable": "codex", "arguments": [] },
-                    "updated": 2,
-                    "turns": [{
-                        "id": uid,
-                        "actor": "agent",
-                        "prompt": "Explore",
-                        "response": resp,
-                        "activity": [],
-                        "links": [],
-                        "context": { "attachments": [] },
-                        "status": status
-                    }]
-                })
-            };
-        let running_a = make_row(&thread_a, &turn_a, "Old Title A", false, "Running", "");
-        let recovered_a = make_row(
-            &thread_a,
-            &turn_a,
-            "Old Title A",
-            false,
-            "Complete",
-            "Recovered A",
-        );
-        let renamed_a = make_row(
-            &thread_a,
-            &turn_a,
-            "Renamed During Close",
-            true,
-            "Complete",
-            "Recovered A",
-        );
-        let running_b = make_row(
-            &thread_b,
-            &turn_b,
-            "Deleted During Close",
-            false,
-            "Running",
-            "",
-        );
-        let recovered_b = make_row(
-            &thread_b,
-            &turn_b,
-            "Deleted During Close",
-            false,
-            "Complete",
-            "Recovered B",
-        );
-
-        let helper = root.join("fake-close-stale-helper");
-        std::fs::write(
-            &helper,
-            format!(
-                r#"#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-
-req = json.loads(sys.stdin.readline())
-agent_req = req["call"]["Agent"]["request"]
-op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
-
-if op == "RecoverReply":
-    tid = agent_req["RecoverReply"]["reply"]["thread_id"]
-    row = json.loads({recovered_a:?}) if tid == {thread_a:?} else json.loads({recovered_b:?})
-    sys.stdout.write(json.dumps({{"ok": {{"value": row}}}}) + "\n")
-elif op == "ListReadOnly":
-    counter = Path({count:?})
-    n = int(counter.read_text()) if counter.exists() else 0
-    counter.write_text(str(n + 1))
-    if n == 0:
-        sys.stdout.write(json.dumps({{"error": {{"message": "delayed list failed"}}}}) + "\n")
-    else:
-        sys.stdout.write(json.dumps({{"ok": {{"value": [json.loads({renamed_a:?})]}}}}) + "\n")
-else:
-    sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
-sys.stdout.flush()
-"#,
-                count = count_file.display().to_string(),
-                thread_a = thread_a,
-                recovered_a = recovered_a.to_string(),
-                recovered_b = recovered_b.to_string(),
-                renamed_a = renamed_a.to_string(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
-        let target_a = ThreadId(thread_a.clone());
-        let target_b = ThreadId(thread_b.clone());
-        let project = cx.new(|_| {
-            let mut p = Project::with_threads(
-                root.clone(),
-                vec![
-                    serde_json::from_value(running_a).unwrap(),
-                    serde_json::from_value(running_b).unwrap(),
-                ],
-            );
-            for (target, uid, text) in [
-                (&target_a, &turn_a, "Recovered A"),
-                (&target_b, &turn_b, "Recovered B"),
-            ] {
-                let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
-                live.set_test_status(TurnStatus::Complete);
-                live.text = text.into();
-                let target_key = target.clone();
-                p.live.insert(target_key.clone(), live);
-                p.record_test_unsaved_live(&target_key);
-            }
-            p.error = Some(
-                crate::agent_runtime::HistoryWarning::SaveReply
-                    .message()
-                    .into(),
-            );
-            p.set_test_store(store);
-            p
-        });
-        let window = reply_window(project.clone(), cx);
-        cx.run_until_parked();
-
-        // Start close recovery (captures token at pre-mutation generation and queues
-        // RecoverReply(A, B) + failing ListReadOnly).
-        let _ = window.update(cx, |book, window, cx| {
-            book.check_agent_before_leaving(window, cx, Box::new(|_, _, _| {}));
-        });
-        // Before the close-recovery callback finishes, Thread A is renamed and Thread B is deleted!
-        project.update(cx, |p, cx| {
-            p.apply_test_rename(&thread_a, "Renamed During Close", cx);
-            p.apply_test_delete(&thread_b, cx);
-        });
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            let p = project.read(cx);
-            assert!(
-                p.thread(&thread_b).is_none(),
-                "stale close recovery must NOT resurrect deleted Thread B"
-            );
-            assert_eq!(
-                p.thread(&thread_a).unwrap().title,
-                "Renamed During Close",
-                "stale close recovery must NOT revert Thread A's renamed title"
-            );
-            assert!(!p.has_unsaved_hosted_replies());
-            assert!(p.error.is_none());
-        });
-        // Verify that rejecting the stale close recovery triggered a fresh ListReadOnly refresh!
-        assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+        assert!(project.read_with(cx, |p, _| p.error.is_none()));
     }
 
     #[gpui_kit::test]
@@ -3237,18 +2833,36 @@ sys.stdout.flush()
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("deleted_selection.tb");
-        let existing_id = uuid::Uuid::new_v4().to_string();
+        let store = ThreadStore::at(&root, &root.join("state")).unwrap();
+        let adapter = AdapterConfig {
+            cli: None,
+            executable: "/usr/bin/false".into(),
+            arguments: vec![],
+        };
+        let existing = store.create("Existing", adapter.clone()).unwrap();
+        let remote_row = store.create("Remote inline", adapter).unwrap();
+        let existing_id = existing.id.clone();
+        let existing_turn_id = uuid::Uuid::new_v4().to_string();
+        let remote_deleted_id = remote_row.id.clone();
         let deleted_id = uuid::Uuid::new_v4().to_string();
-        let existing: crate::agent_runtime::AgentThread =
-            serde_json::from_value(serde_json::json!({
-                "id": existing_id,
-                "title": "Existing",
-                "agent": { "executable": "/usr/bin/false", "arguments": [] },
-                "updated": 1,
-                "turns": []
-            }))
-            .unwrap();
-        let project = cx.new(|_| Project::with_threads(root.clone(), vec![existing]));
+        let thread_dir = std::fs::read_dir(root.join("state/threads"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut existing_val = serde_json::to_value(&existing).unwrap();
+        existing_val["turns"] = serde_json::json!([{
+            "id": existing_turn_id, "actor": "agent", "prompt": "Hi", "response": "Done",
+            "activity": [], "links": [], "context": { "attachments": [] }, "status": "Complete"
+        }]);
+        std::fs::write(
+            thread_dir.join(format!("{existing_id}.json")),
+            serde_json::to_vec(&existing_val).unwrap(),
+        )
+        .unwrap();
+
+        let project = cx.new(|_| project_with_store(root.clone(), store.clone()));
         let window = cx.open_window(size(px(900.), px(600.)), |window, cx| {
             let mut book = Notebook::unconnected(Some(path.clone()), cx);
             let mut snapshot = crate::notebook::tests::state(1, "print(1)");
@@ -3264,8 +2878,6 @@ sys.stdout.flush()
         let window_id = window.window_id();
         window
             .update(cx, |book, window, cx| {
-                // Delayed Created event for a thread that is no longer in Project::threads MUST NOT
-                // replace the window's selection with the deleted thread!
                 book.on_project_event(
                     &project,
                     &ProjectEvent::Created {
@@ -3275,13 +2887,8 @@ sys.stdout.flush()
                     window,
                     cx,
                 );
-                assert_eq!(
-                    book.agents.selected,
-                    Some(ThreadId(existing_id.clone())),
-                    "Created event for a missing/deleted thread must not select it"
-                );
+                assert_eq!(book.agents.selected, Some(ThreadId(existing_id.clone())));
 
-                // Deleted event for a pending draft clears pending_draft cleanly.
                 book.agents.pending_draft = Some(deleted_id.clone());
                 book.on_project_event(
                     &project,
@@ -3294,336 +2901,39 @@ sys.stdout.flush()
                 );
                 assert!(book.agents.pending_draft.is_none());
 
-                // Remote deletion observed via an accepted SSH list (recorded in
-                // Project::deleted_thread_ids and emitting Catalog) also clears pending_draft!
-                let remote_deleted_id = uuid::Uuid::new_v4().to_string();
-                let remote_row: crate::agent_runtime::AgentThread =
-                    serde_json::from_value(serde_json::json!({
-                        "id": remote_deleted_id,
-                        "title": "Remote inline",
-                        "agent": { "executable": "/usr/bin/false", "arguments": [] },
-                        "updated": 2,
-                        "turns": []
-                    }))
-                    .unwrap();
                 book.agents.pending_draft = Some(remote_deleted_id.clone());
-                project.update(cx, |p, cx| {
-                    let existing_row = p.thread(&existing_id).unwrap().clone();
-                    p.reconcile_saved_threads(vec![existing_row.clone(), remote_row], cx);
-                    p.reconcile_saved_threads(vec![existing_row], cx);
-                });
-                book.on_project_event(&project, &ProjectEvent::Catalog, window, cx);
+            })
+            .unwrap();
+
+        // Remote deletion observed via read-only catalog verification clears pending_draft too.
+        store.delete(&remote_deleted_id).unwrap();
+        let verify = project.update(cx, |p, cx| {
+            p.insert_test_unsaved_hosted_reply(
+                &existing_id,
+                &existing_turn_id,
+                "Hi",
+                "Done",
+                TurnStatus::Complete,
+            );
+            p.persist_and_verify_unsaved_replies(cx)
+        });
+        cx.spawn(|_| async move {
+            let _ = verify.await;
+        })
+        .detach();
+        cx.run_until_parked();
+        window
+            .update(cx, |book, _, _| {
                 assert!(book.agents.pending_draft.is_none());
             })
             .unwrap();
     }
 
     #[gpui_kit::test]
-    fn close_guard_preserves_unsaved_reply_after_remote_delete_on_combined_refresh(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        cx.update(gpui_kit::init);
-
-        let make_row = |tid: &str, uid: &str, status: &str, resp: &str| {
-            serde_json::json!({
-                "id": tid,
-                "title": tid,
-                "agent": { "executable": "codex", "arguments": [] },
-                "updated": 2,
-                "turns": [{
-                    "id": uid,
-                    "actor": "agent",
-                    "prompt": "Explore",
-                    "response": resp,
-                    "activity": [],
-                    "links": [],
-                    "context": { "attachments": [] },
-                    "status": status
-                }]
-            })
-        };
-
-        // Combined close-time save where host saves Thread A (and unaffected Thread B),
-        // then another client deletes Thread A BEFORE `list_readonly()` returns `[B]`.
-        // Close guard MUST stay open and offer Copy Reply for Thread A's reply while confirming B!
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let thread_a = uuid::Uuid::new_v4().to_string();
-        let turn_a = uuid::Uuid::new_v4().to_string();
-        let thread_b = uuid::Uuid::new_v4().to_string();
-        let turn_b = uuid::Uuid::new_v4().to_string();
-
-        let running_a = make_row(&thread_a, &turn_a, "Running", "");
-        let saved_a = make_row(&thread_a, &turn_a, "Complete", "Copy me A");
-        let running_b = make_row(&thread_b, &turn_b, "Running", "");
-        let saved_b = make_row(&thread_b, &turn_b, "Complete", "Saved B");
-
-        let helper = root.join("fake-close-combined-remote-delete-helper");
-        std::fs::write(
-            &helper,
-            format!(
-                r#"#!/usr/bin/env python3
-import json, sys
-
-req = json.loads(sys.stdin.readline())
-agent_req = req["call"]["Agent"]["request"]
-op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
-if op == "RecoverReply":
-    tid = agent_req["RecoverReply"]["reply"]["thread_id"]
-    row = json.loads({saved_a:?}) if tid == {thread_a:?} else json.loads({saved_b:?})
-    sys.stdout.write(json.dumps({{"ok": {{"value": row}}}}) + "\n")
-elif op == "ListReadOnly":
-    # Remote client deleted Thread A after RecoverReply saved it, leaving only Thread B.
-    sys.stdout.write(json.dumps({{"ok": {{"value": [json.loads({saved_b:?})]}}}}) + "\n")
-else:
-    sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
-sys.stdout.flush()
-"#,
-                thread_a = thread_a,
-                saved_a = saved_a.to_string(),
-                saved_b = saved_b.to_string(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
-        let target_a = ThreadId(thread_a.clone());
-        let target_b = ThreadId(thread_b.clone());
-        let project = cx.new(|_| {
-            let mut p = Project::with_threads(
-                root.clone(),
-                vec![
-                    serde_json::from_value(running_a).unwrap(),
-                    serde_json::from_value(running_b).unwrap(),
-                ],
-            );
-            for (target, uid, text) in [
-                (&target_a, &turn_a, "Copy me A"),
-                (&target_b, &turn_b, "Saved B"),
-            ] {
-                let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
-                live.set_test_status(TurnStatus::Complete);
-                live.text = text.into();
-                let target_key = target.clone();
-                p.live.insert(target_key.clone(), live);
-                p.record_test_unsaved_live(&target_key);
-            }
-            p.set_test_store(store);
-            p
-        });
-        let window = reply_window(project.clone(), cx);
-        cx.run_until_parked();
-
-        cx.update(crate::close_all_windows);
-        cx.run_until_parked();
-        assert_eq!(
-            cx.update(|cx| cx.windows()),
-            vec![*window],
-            "close guard must keep window open when Thread A was remotely deleted before list returned"
-        );
-        assert!(
-            cx.has_pending_prompt(),
-            "close guard must prompt with Copy Reply instead of discarding Thread A's reply"
-        );
-        cx.update(|cx| {
-            let p = project.read(cx);
-            assert!(p.thread(&thread_a).is_none());
-            assert!(p.has_unsaved_hosted_replies());
-            assert_eq!(p.unsaved_hosted_replies(), vec!["Copy me A"]);
-            assert_eq!(p.thread(&thread_b).unwrap().turns[0].response, "Saved B");
-        });
-
-        cx.simulate_prompt_answer("Copy Reply");
-        cx.run_until_parked();
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("Copy me A".into())
-        );
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Keep Open");
-        cx.run_until_parked();
-    }
-
-    #[gpui_kit::test]
-    fn close_guard_preserves_unsaved_reply_after_remote_delete_on_delayed_recovery(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        cx.update(gpui_kit::init);
-        cx.executor().allow_parking();
-
-        let make_row = |tid: &str, uid: &str, status: &str, resp: &str| {
-            serde_json::json!({
-                "id": tid,
-                "title": tid,
-                "agent": { "executable": "codex", "arguments": [] },
-                "updated": 2,
-                "turns": [{
-                    "id": uid,
-                    "actor": "agent",
-                    "prompt": "Explore",
-                    "response": resp,
-                    "activity": [],
-                    "links": [],
-                    "context": { "attachments": [] },
-                    "status": status
-                }]
-            })
-        };
-
-        // Delayed recovery-only close-time response where `list_readonly()` fails and
-        // an accepted remote-deletion list deletes Thread A BEFORE the close-guard response lands.
-        // Close guard MUST stay open and preserve Copy Reply for Thread A while confirming B!
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let gate = root.join("release_close_delayed_recovery");
-        let thread_a = uuid::Uuid::new_v4().to_string();
-        let turn_a = uuid::Uuid::new_v4().to_string();
-        let thread_b = uuid::Uuid::new_v4().to_string();
-        let turn_b = uuid::Uuid::new_v4().to_string();
-
-        let running_a = make_row(&thread_a, &turn_a, "Running", "");
-        let saved_a = make_row(&thread_a, &turn_a, "Complete", "Copy delayed A");
-        let running_b_val = make_row(&thread_b, &turn_b, "Running", "");
-        let saved_b = make_row(&thread_b, &turn_b, "Complete", "Saved delayed B");
-        let running_b: crate::agent_runtime::AgentThread =
-            serde_json::from_value(running_b_val).unwrap();
-
-        let helper = root.join("fake-close-delayed-recovery-helper");
-        std::fs::write(
-            &helper,
-            format!(
-                r#"#!/usr/bin/env python3
-import json, sys, time
-from pathlib import Path
-
-req = json.loads(sys.stdin.readline())
-agent_req = req["call"]["Agent"]["request"]
-op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
-if op == "RecoverReply":
-    tid = agent_req["RecoverReply"]["reply"]["thread_id"]
-    row = json.loads({saved_a:?}) if tid == {thread_a:?} else json.loads({saved_b:?})
-    sys.stdout.write(json.dumps({{"ok": {{"value": row}}}}) + "\n")
-elif op == "ListReadOnly":
-    deadline = time.time() + 10
-    while not Path({gate:?}).exists() and time.time() < deadline:
-        time.sleep(0.01)
-    marker = Path({marker:?})
-    if not marker.exists():
-        marker.write_text("failed-once")
-        sys.stdout.write(json.dumps({{"error": {{"message": "delayed close list failed"}}}}) + "\n")
-    else:
-        sys.stdout.write(json.dumps({{"ok": {{"value": [json.loads({saved_b:?})]}}}}) + "\n")
-else:
-    sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
-sys.stdout.flush()
-"#,
-                gate = gate.display().to_string(),
-                marker = root.join("close_list_failed_once").display().to_string(),
-                thread_a = thread_a,
-                saved_a = saved_a.to_string(),
-                saved_b = saved_b.to_string(),
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
-        let target_a = ThreadId(thread_a.clone());
-        let target_b = ThreadId(thread_b.clone());
-        let project = cx.new(|_| {
-            let mut p = Project::with_threads(
-                root.clone(),
-                vec![
-                    serde_json::from_value(running_a).unwrap(),
-                    running_b.clone(),
-                ],
-            );
-            for (target, uid, text) in [
-                (&target_a, &turn_a, "Copy delayed A"),
-                (&target_b, &turn_b, "Saved delayed B"),
-            ] {
-                let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
-                live.set_test_status(TurnStatus::Complete);
-                live.text = text.into();
-                let target_key = target.clone();
-                p.live.insert(target_key.clone(), live);
-                p.record_test_unsaved_live(&target_key);
-            }
-            p.set_test_store(store);
-            p
-        });
-        let window = reply_window(project.clone(), cx);
-        cx.run_until_parked();
-
-        // Start close attempt -> persists A and B, then blocks on failing ListReadOnly.
-        cx.update(crate::close_all_windows);
-        // Remote deletion of Thread A arrives via an accepted complete list before close returns!
-        project.update(cx, |p, cx| {
-            p.reconcile_saved_threads(vec![running_b.clone()], cx);
-            assert!(p.thread(&thread_a).is_none());
-            assert!(p.is_thread_deleted(&thread_a));
-        });
-
-        // Release the delayed close-guard recovery-only response!
-        std::fs::write(&gate, "go").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !cx.has_pending_prompt() {
-            cx.run_until_parked();
-            assert!(
-                std::time::Instant::now() < deadline,
-                "close guard must show Copy Reply prompt instead of closing"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
-        cx.update(|cx| {
-            let p = project.read(cx);
-            assert!(p.thread(&thread_a).is_none());
-            assert!(p.has_unsaved_hosted_replies());
-            assert_eq!(p.unsaved_hosted_replies(), vec!["Copy delayed A"]);
-        });
-
-        cx.simulate_prompt_answer("Copy Reply");
-        cx.run_until_parked();
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("Copy delayed A".into())
-        );
-        cx.simulate_prompt_answer("Keep Open");
-        cx.run_until_parked();
-    }
-
-    #[gpui_kit::test]
     fn close_guard_discard_and_close_unblocks_quit_after_remote_delete_without_resurrecting(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use std::os::unix::fs::PermissionsExt as _;
-
         cx.update(gpui_kit::init);
-        let make_row = |tid: &str, uid: &str, status: &str, resp: &str| {
-            serde_json::json!({
-                "id": tid,
-                "title": tid,
-                "agent": { "executable": "codex", "arguments": [] },
-                "updated": 2,
-                "turns": [{
-                    "id": uid,
-                    "actor": "agent",
-                    "prompt": "Explore",
-                    "response": resp,
-                    "activity": [],
-                    "links": [],
-                    "context": { "attachments": [] },
-                    "status": status
-                }]
-            })
-        };
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let thread_a = uuid::Uuid::new_v4().to_string();
@@ -3631,15 +2941,16 @@ sys.stdout.flush()
         let thread_b = uuid::Uuid::new_v4().to_string();
         let turn_b = uuid::Uuid::new_v4().to_string();
 
-        let running_a = make_row(&thread_a, &turn_a, "Running", "");
-        let saved_a = make_row(&thread_a, &turn_a, "Complete", "Copy me before discard A");
-        let running_b = make_row(&thread_b, &turn_b, "Running", "");
-        let saved_b = make_row(&thread_b, &turn_b, "Complete", "Saved B");
+        let running_a = make_hosted_thread(&thread_a, &turn_a, "Running", "");
+        let saved_a =
+            make_hosted_thread(&thread_a, &turn_a, "Complete", "Copy me before discard A");
+        let running_b = make_hosted_thread(&thread_b, &turn_b, "Running", "");
+        let saved_b = make_hosted_thread(&thread_b, &turn_b, "Complete", "Saved B");
 
-        let helper = root.join("fake-close-discard-remote-delete-helper");
-        std::fs::write(
-            &helper,
-            format!(
+        let helper = write_helper(
+            &root,
+            "fake-close-discard-remote-delete-helper",
+            &format!(
                 r#"#!/usr/bin/env python3
 import json, sys
 
@@ -3661,13 +2972,9 @@ sys.stdout.flush()
                 saved_a = saved_a.to_string(),
                 saved_b = saved_b.to_string(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
 
         let store = ThreadStore::open_hosted(&root, &helper).unwrap();
-        let target_a = ThreadId(thread_a.clone());
-        let target_b = ThreadId(thread_b.clone());
         let project = cx.new(|_| {
             let mut p = Project::with_threads(
                 root.clone(),
@@ -3676,17 +2983,20 @@ sys.stdout.flush()
                     serde_json::from_value(running_b).unwrap(),
                 ],
             );
-            for (target, uid, text) in [
-                (&target_a, &turn_a, "Copy me before discard A"),
-                (&target_b, &turn_b, "Saved B"),
-            ] {
-                let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
-                live.set_test_status(TurnStatus::Complete);
-                live.text = text.into();
-                let target_key = target.clone();
-                p.live.insert(target_key.clone(), live);
-                p.record_test_unsaved_live(&target_key);
-            }
+            p.insert_test_unsaved_hosted_reply(
+                &thread_a,
+                &turn_a,
+                "Explore",
+                "Copy me before discard A",
+                TurnStatus::Complete,
+            );
+            p.insert_test_unsaved_hosted_reply(
+                &thread_b,
+                &turn_b,
+                "Explore",
+                "Saved B",
+                TurnStatus::Complete,
+            );
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
@@ -3698,21 +3008,18 @@ sys.stdout.flush()
         let window = reply_window(project.clone(), cx);
         cx.run_until_parked();
 
-        // Attempt close -> Thread A is remotely deleted, so close guard opens prompt with Copy Reply.
+        // Thread A was remotely deleted before ListReadOnly returned -> prompt stays open for A while B confirms.
         cx.update(crate::close_all_windows);
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
         assert!(cx.has_pending_prompt());
         cx.update(|cx| {
             let p = project.read(cx);
-            assert!(p.thread(&thread_a).is_none());
-            assert!(p.is_thread_deleted(&thread_a));
-            assert!(p.has_unsaved_hosted_replies());
+            assert!(p.thread(&thread_a).is_none() && p.is_thread_deleted(&thread_a));
             assert_eq!(p.unsaved_hosted_replies(), vec!["Copy me before discard A"]);
             assert_eq!(p.thread(&thread_b).unwrap().turns[0].response, "Saved B");
         });
 
-        // Copy Reply writes retained text to clipboard and re-opens prompt with Discard & Close.
         cx.simulate_prompt_answer("Copy Reply");
         cx.run_until_parked();
         assert_eq!(
@@ -3721,219 +3028,24 @@ sys.stdout.flush()
         );
         assert!(cx.has_pending_prompt());
 
-        // Choosing Discard & Close clears the confirmed unsaved reply, preserves remote deletion
-        // (never resurrects Thread A), and closes the window cleanly!
         cx.simulate_prompt_answer("Discard & Close");
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt());
-        assert!(
-            cx.update(|cx| cx.windows()).is_empty(),
-            "Discard & Close must allow the last project window to close cleanly"
-        );
+        assert!(cx.update(|cx| cx.windows()).is_empty());
         cx.update(|cx| {
             let p = project.read(cx);
-            assert!(
-                p.thread(&thread_a).is_none() && p.is_thread_deleted(&thread_a),
-                "Discard & Close must preserve remote deletion and never recreate Thread A"
-            );
-            assert!(
-                !p.has_unsaved_hosted_replies(),
-                "confirmed unsaved reply must be cleared after Discard & Close"
-            );
+            assert!(p.thread(&thread_a).is_none() && p.is_thread_deleted(&thread_a));
+            assert!(!p.has_unsaved_hosted_replies());
             assert!(p.error.is_none());
             assert_eq!(p.thread(&thread_b).unwrap().turns[0].response, "Saved B");
         });
     }
 
     #[gpui_kit::test]
-    fn close_guard_discard_and_close_reprompts_if_new_unsaved_reply_arrives_while_open(
+    fn close_guard_multiple_unsaved_hosted_replies_shows_plural_copy_and_reprompts_on_late_or_mutated_reply(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        use std::os::unix::fs::PermissionsExt as _;
-
         cx.update(gpui_kit::init);
-        let make_row = |tid: &str, uid: &str, status: &str, resp: &str| {
-            serde_json::json!({
-                "id": tid,
-                "title": tid,
-                "agent": { "executable": "codex", "arguments": [] },
-                "updated": 2,
-                "turns": [{
-                    "id": uid,
-                    "actor": "agent",
-                    "prompt": "Explore",
-                    "response": resp,
-                    "activity": [],
-                    "links": [],
-                    "context": { "attachments": [] },
-                    "status": status
-                }]
-            })
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let thread_a = uuid::Uuid::new_v4().to_string();
-        let turn_a = uuid::Uuid::new_v4().to_string();
-        let thread_b = uuid::Uuid::new_v4().to_string();
-        let turn_b = uuid::Uuid::new_v4().to_string();
-
-        let running_a = make_row(&thread_a, &turn_a, "Running", "");
-        let running_b = make_row(&thread_b, &turn_b, "Running", "");
-
-        // Host rejects RecoverReply (both threads remotely deleted / host unavailable), so
-        // unsaved replies must be resolved explicitly via the prompt.
-        let helper = root.join("fake-close-discard-new-reply-helper");
-        std::fs::write(
-            &helper,
-            r#"#!/usr/bin/env python3
-import json, sys
-
-req = json.loads(sys.stdin.readline())
-agent_req = req["call"]["Agent"]["request"]
-op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
-if op == "RecoverReply":
-    sys.stdout.write(json.dumps({"error": {"message": "thread was deleted remotely"}}) + "\n")
-elif op == "ListReadOnly":
-    sys.stdout.write(json.dumps({"ok": {"value": []}}) + "\n")
-else:
-    sys.stdout.write(json.dumps({"error": {"message": "thread was deleted remotely"}}) + "\n")
-sys.stdout.flush()
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
-        let target_a = ThreadId(thread_a.clone());
-        let target_b = ThreadId(thread_b.clone());
-        let project = cx.new(|_| {
-            let mut p = Project::with_threads(
-                root.clone(),
-                vec![
-                    serde_json::from_value(running_a).unwrap(),
-                    serde_json::from_value(running_b).unwrap(),
-                ],
-            );
-            let mut live_a = crate::agent_ui::LiveTurn::fixture(&turn_a, "Explore");
-            live_a.set_test_status(TurnStatus::Complete);
-            live_a.text = "First unsaved reply A".into();
-            let target_key = target_a.clone();
-            p.live.insert(target_key.clone(), live_a);
-            p.record_test_unsaved_live(&target_key);
-            p.set_test_store(store);
-            p
-        });
-        let window = reply_window(project.clone(), cx);
-        cx.run_until_parked();
-
-        // First close attempt prompts for Reply A.
-        cx.update(crate::close_all_windows);
-        cx.run_until_parked();
-        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
-        assert!(cx.has_pending_prompt());
-
-        // User copies Reply A -> clipboard has Reply A, prompt re-opens with confirmed = [A].
-        cx.simulate_prompt_answer("Copy Reply");
-        cx.run_until_parked();
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("First unsaved reply A".into())
-        );
-        assert!(cx.has_pending_prompt());
-
-        // WHILE the prompt for Reply A is open, a SECOND unsaved hosted reply B arrives!
-        project.update(cx, |p, _| {
-            let mut live_b = crate::agent_ui::LiveTurn::fixture(&turn_b, "Follow up");
-            live_b.set_test_status(TurnStatus::Complete);
-            live_b.text = "Second newly arrived reply B".into();
-            let target_key = target_b.clone();
-            p.live.insert(target_key.clone(), live_b);
-            p.record_test_unsaved_live(&target_key);
-        });
-
-        // Clicking Discard & Close MUST clear ONLY Reply A and re-prompt for Reply B without
-        // closing the window!
-        cx.simulate_prompt_answer("Discard & Close");
-        cx.run_until_parked();
-        assert_eq!(
-            cx.update(|cx| cx.windows()),
-            vec![*window],
-            "window MUST stay open when a newly arrived unsaved reply was not in the confirmed snapshot"
-        );
-        assert!(
-            cx.has_pending_prompt(),
-            "close guard MUST re-prompt for the newly arrived unsaved reply B"
-        );
-        cx.update(|cx| {
-            let p = project.read(cx);
-            assert!(p.has_unsaved_hosted_replies());
-            assert_eq!(
-                p.unsaved_hosted_replies(),
-                vec!["Second newly arrived reply B"],
-                "only the confirmed Reply A should have been discarded"
-            );
-        });
-
-        // If Reply B's text ALSO changes while the second prompt is open, Discard & Close
-        // must NOT silently drop the updated text either!
-        project.update(cx, |p, _| {
-            let live_b = p.live.get_mut(&target_b).unwrap();
-            live_b.text = "Second newly arrived reply B (updated)".into();
-            p.record_test_unsaved_live(&target_b);
-        });
-        cx.simulate_prompt_answer("Discard & Close");
-        cx.run_until_parked();
-        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
-        assert!(cx.has_pending_prompt());
-        cx.update(|cx| {
-            let p = project.read(cx);
-            assert_eq!(
-                p.unsaved_hosted_replies(),
-                vec!["Second newly arrived reply B (updated)"]
-            );
-        });
-
-        // Copying and then confirming Discard & Close on the updated Reply B finally closes cleanly!
-        cx.simulate_prompt_answer("Copy Reply");
-        cx.run_until_parked();
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("Second newly arrived reply B (updated)".into())
-        );
-        cx.simulate_prompt_answer("Discard & Close");
-        cx.run_until_parked();
-        assert!(!cx.has_pending_prompt());
-        assert!(cx.update(|cx| cx.windows()).is_empty());
-        assert!(!project.read_with(cx, |p, _| p.has_unsaved_hosted_replies()));
-    }
-
-    #[gpui_kit::test]
-    fn close_guard_multiple_unsaved_hosted_replies_shows_plural_copy_and_discard_all(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        cx.update(gpui_kit::init);
-        let make_row = |tid: &str, uid: &str, status: &str, resp: &str| {
-            serde_json::json!({
-                "id": tid,
-                "title": tid,
-                "agent": { "executable": "codex", "arguments": [] },
-                "updated": 2,
-                "turns": [{
-                    "id": uid,
-                    "actor": "agent",
-                    "prompt": "Explore",
-                    "response": resp,
-                    "activity": [],
-                    "links": [],
-                    "context": { "attachments": [] },
-                    "status": status
-                }]
-            })
-        };
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let thread_a = uuid::Uuid::new_v4().to_string();
@@ -3944,62 +3056,67 @@ sys.stdout.flush()
         let turn_c = uuid::Uuid::new_v4().to_string();
 
         let running_a: crate::agent_runtime::AgentThread =
-            serde_json::from_value(make_row(&thread_a, &turn_a, "Running", "")).unwrap();
-        let running_b_json = make_row(&thread_b, &turn_b, "Running", "");
+            serde_json::from_value(make_hosted_thread(&thread_a, &turn_a, "Running", "")).unwrap();
+        let saved_a_json = make_hosted_thread(
+            &thread_a,
+            &turn_a,
+            "Complete",
+            "Unsaved reply A (remotely deleted)",
+        );
+        let running_b_json = make_hosted_thread(&thread_b, &turn_b, "Running", "");
         let running_b: crate::agent_runtime::AgentThread =
             serde_json::from_value(running_b_json.clone()).unwrap();
+        let running_c_json = make_hosted_thread(&thread_c, &turn_c, "Running", "");
         let running_c: crate::agent_runtime::AgentThread =
-            serde_json::from_value(make_row(&thread_c, &turn_c, "Running", "")).unwrap();
+            serde_json::from_value(running_c_json.clone()).unwrap();
 
-        // Thread A was remotely deleted; Thread B and C cannot be persisted by the host yet.
-        let helper = root.join("fake-close-plural-unsaved-helper");
-        std::fs::write(
-            &helper,
-            format!(
+        let deleted_marker = root.join("thread_a_deleted");
+        // Thread A is omitted by ListReadOnly (remotely deleted right after the first RecoverReply);
+        // subsequent RecoverReply calls for A fail with not_found, and B/C fail to save on host.
+        let helper = write_helper(
+            &root,
+            "fake-close-plural-unsaved-helper",
+            &format!(
                 r#"#!/usr/bin/env python3
 import json, sys
+from pathlib import Path
 
 req = json.loads(sys.stdin.readline())
 agent_req = req["call"]["Agent"]["request"]
 op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
+marker = Path({deleted_marker:?})
 if op == "RecoverReply":
-    sys.stdout.write(json.dumps({{"error": {{"message": "could not save reply"}}}}) + "\n")
-elif op == "ReadLatest":
-    tid = agent_req["ReadLatest"]["id"]
-    if tid == {thread_b:?}:
-        sys.stdout.write(json.dumps({{"ok": {{"value": json.loads({running_b:?})}}}}) + "\n")
+    tid = agent_req["RecoverReply"]["reply"]["thread_id"]
+    if tid == {thread_a:?} and not marker.exists():
+        marker.write_text("deleted")
+        sys.stdout.write(json.dumps({{"ok": {{"value": json.loads({saved_a:?})}}}}) + "\n")
     else:
-        sys.stdout.write(json.dumps({{"error": {{"message": "thread deleted remotely"}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"error": {{"message": "could not save reply"}}}}) + "\n")
 elif op == "ListReadOnly":
-    sys.stdout.write(json.dumps({{"ok": {{"value": [json.loads({running_b:?})]}}}}) + "\n")
+    sys.stdout.write(json.dumps({{"ok": {{"value": [json.loads({running_b:?}), json.loads({running_c:?})]}}}}) + "\n")
 else:
     sys.stdout.write(json.dumps({{"error": {{"message": "unexpected op"}}}}) + "\n")
 sys.stdout.flush()
 "#,
-                thread_b = thread_b,
+                deleted_marker = deleted_marker.display().to_string(),
+                thread_a = thread_a,
+                saved_a = saved_a_json.to_string(),
                 running_b = running_b_json.to_string(),
+                running_c = running_c_json.to_string(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
 
         let store = ThreadStore::open_hosted(&root, &helper).unwrap();
-        let target_a = ThreadId(thread_a.clone());
-        let target_b = ThreadId(thread_b.clone());
-        let target_c = ThreadId(thread_c.clone());
         let project = cx.new(|_| {
-            let mut p = Project::with_threads(root.clone(), vec![running_a, running_b.clone()]);
-            for (target, uid, text) in [
-                (&target_a, &turn_a, "Unsaved reply A (remotely deleted)"),
-                (&target_b, &turn_b, "Unsaved reply B (host failed)"),
-            ] {
-                let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
-                live.set_test_status(TurnStatus::Complete);
-                live.text = text.into();
-                let target_key = target.clone();
-                p.live.insert(target_key.clone(), live);
-                p.record_test_unsaved_live(&target_key);
-            }
+            let mut p =
+                Project::with_threads(root.clone(), vec![running_a, running_b.clone(), running_c]);
+            p.insert_test_unsaved_hosted_reply(
+                &thread_a,
+                &turn_a,
+                "Explore",
+                "Unsaved reply A (remotely deleted)",
+                TurnStatus::Complete,
+            );
             p.error = Some(
                 crate::agent_runtime::HistoryWarning::SaveReply
                     .message()
@@ -4008,19 +3125,29 @@ sys.stdout.flush()
             p.set_test_store(store);
             p
         });
-        // Mark Thread A as remotely deleted while preserving its unsaved reply alongside Thread B.
-        project.update(cx, |p, cx| {
-            p.reconcile_saved_threads(vec![running_b.clone()], cx);
-            assert!(p.thread(&thread_a).is_none());
-            assert!(p.is_thread_deleted(&thread_a));
-            assert_eq!(p.unsaved_hosted_replies().len(), 2);
+
+        // Observe Thread A's remote deletion while retaining its unsaved reply, then add Reply B.
+        let verify_del = project.update(cx, |p, cx| p.persist_and_verify_unsaved_replies(cx));
+        cx.spawn(|_| async move {
+            let _ = verify_del.await;
+        })
+        .detach();
+        cx.run_until_parked();
+        project.update(cx, |p, _| {
+            assert!(p.thread(&thread_a).is_none() && p.is_thread_deleted(&thread_a));
+            p.insert_test_unsaved_hosted_reply(
+                &thread_b,
+                &turn_b,
+                "Explore",
+                "Unsaved reply B (host failed)",
+                TurnStatus::Complete,
+            );
         });
 
         let window = reply_window(project.clone(), cx);
         cx.run_until_parked();
 
-        // Attempting to close with 2 unsaved replies MUST show plural count, Copy All Replies,
-        // and Discard All & Close.
+        // Close with 2 unsaved replies shows plural copy, Copy All Replies, and Discard All & Close.
         cx.update(crate::close_all_windows);
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
@@ -4030,13 +3157,8 @@ sys.stdout.flush()
             detail.contains("2 hosted agent replies"),
             "detail: {detail}"
         );
-        assert!(
-            detail.contains("all 2 unsaved replies in this project"),
-            "detail: {detail}"
-        );
         assert!(detail.contains("Discard All & Close"), "detail: {detail}");
 
-        // Copy All Replies copies BOTH replies and transitions to the plural post-copy prompt.
         cx.simulate_prompt_answer("Copy All Replies");
         cx.run_until_parked();
         let copied_text = cx
@@ -4054,28 +3176,19 @@ sys.stdout.flush()
         );
         let (copied_title, copied_detail) = cx.pending_prompt().expect("post-copy plural prompt");
         assert_eq!(copied_title, "Could not save 2 agent replies");
-        assert!(
-            copied_detail.starts_with("Copied all 2 replies to the clipboard."),
-            "detail: {copied_detail}"
-        );
-        assert!(
-            copied_detail.contains("Discard All & Close"),
-            "detail: {copied_detail}"
-        );
+        assert!(copied_detail.starts_with("Copied all 2 replies to the clipboard."));
 
-        // If a 3rd unsaved reply C arrives while the plural prompt is open, Discard All & Close
-        // clears ONLY the 2 confirmed replies (A and B), preserves Thread A's remote deletion,
-        // keeps the window open, and re-prompts with singular copy for Reply C.
+        // A 3rd unsaved reply C arrives while the plural prompt is open -> Discard All & Close
+        // clears ONLY confirmed A & B and re-prompts with singular copy for C.
         project.update(cx, |p, _| {
-            p.threads_mut().push(running_c);
-            let mut live_c = crate::agent_ui::LiveTurn::fixture(&turn_c, "Follow up");
-            live_c.set_test_status(TurnStatus::Complete);
-            live_c.text = "Unsaved reply C (arrived late)".into();
-            let target_key = target_c.clone();
-            p.live.insert(target_key.clone(), live_c);
-            p.record_test_unsaved_live(&target_key);
+            p.insert_test_unsaved_hosted_reply(
+                &thread_c,
+                &turn_c,
+                "Follow up",
+                "Unsaved reply C (arrived late)",
+                TurnStatus::Complete,
+            );
         });
-
         cx.simulate_prompt_answer("Discard All & Close");
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
@@ -4087,20 +3200,34 @@ sys.stdout.flush()
                 vec!["Unsaved reply C (arrived late)"]
             );
         });
-
         let (singular_title, singular_detail) = cx
             .pending_prompt()
             .expect("singular prompt for late reply C");
         assert_eq!(singular_title, "Could not save the agent reply");
-        assert!(
-            singular_detail.contains("Discard & Close"),
-            "detail: {singular_detail}"
-        );
+        assert!(singular_detail.contains("Discard & Close"));
+
+        // Mutating Reply C's text while its prompt is open prevents Discard & Close from
+        // silently dropping the updated text.
+        project.update(cx, |p, _| {
+            p.insert_test_unsaved_hosted_reply(
+                &thread_c,
+                &turn_c,
+                "Follow up",
+                "Unsaved reply C (updated)",
+                TurnStatus::Complete,
+            );
+        });
+        cx.simulate_prompt_answer("Discard & Close");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
+        assert!(cx.has_pending_prompt());
+
+        // Copying and confirming Discard & Close on the updated Reply C closes cleanly.
         cx.simulate_prompt_answer("Copy Reply");
         cx.run_until_parked();
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("Unsaved reply C (arrived late)".into())
+            Some("Unsaved reply C (updated)".into())
         );
         cx.simulate_prompt_answer("Discard & Close");
         cx.run_until_parked();

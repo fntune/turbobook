@@ -1607,7 +1607,11 @@ mod tests {
             arguments: vec![],
         };
         let source = store.create("Original", adapter("codex")).unwrap();
-        let project = cx.new(|_| Project::with_store(root.clone(), store.clone()));
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root.clone(), store.list().unwrap());
+            p.set_test_store(store.clone());
+            p
+        });
         let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
             let mut book = Notebook::unconnected(None, cx);
             book.agents.binding_attempted = true;
@@ -1658,7 +1662,11 @@ mod tests {
                 },
             )
             .unwrap();
-        let project = cx.new(|_| Project::with_store(root, store.clone()));
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root, store.list().unwrap());
+            p.set_test_store(store.clone());
+            p
+        });
         let target = ThreadId(thread.id.clone());
         let windows: Vec<_> = (0..2)
             .map(|_| {
@@ -1874,8 +1882,10 @@ mod tests {
     #[gpui_kit::test]
     fn reconnect_action_stays_visible_after_cli_provider_progress(cx: &mut TestAppContext) {
         use crate::{
-            agent_runtime::{AgentThread, ProviderPhase},
-            agent_ui::{LiveTurn, ProviderProgress},
+            agent_runtime::{AgentThread, ProviderPhase, TurnContext},
+            agent_ui::{
+                HostedTurnState, LiveTurn, ObserverConnection, ProviderProgress, ReconnectPolicy,
+            },
         };
         use gpui_kit::base::test_support::snapshots;
         use std::time::{Duration, SystemTime};
@@ -1923,7 +1933,11 @@ mod tests {
         // 1. CLI provider progress event sets provider -> connected turn shows progress
         // bar and hides Reconnect while connected.
         project.update(cx, |p, cx| {
-            let mut live = LiveTurn::fixture("turn-cli", "Analyze table");
+            let mut live = LiveTurn::new(
+                "turn-cli".into(),
+                "Analyze table".into(),
+                TurnContext::default(),
+            );
             live.provider = Some(ProviderProgress {
                 started: SystemTime::now() - Duration::from_secs(42),
                 phase: Some(ProviderPhase::Preparing { step: 1 }),
@@ -1942,10 +1956,17 @@ mod tests {
         // the Reconnect action MUST be rendered independently of the progress footer condition!
         project.update(cx, |p, cx| {
             let live = p.live.get_mut(&target).unwrap();
-            live.set_test_disconnected(
-                "The host agent is no longer running. Reconnect to check its status.",
-                true,
-            );
+            live.state = HostedTurnState::Running {
+                connection: ObserverConnection::Disconnected {
+                    reason: "The host agent is no longer running. Reconnect to check its status."
+                        .into(),
+                    recovery: ReconnectPolicy::ManualRequired,
+                    reload_error: None,
+                },
+                permissions: Vec::new(),
+                cancel_requested: false,
+                handle: None,
+            };
             p.turn_changed(&target, true, cx);
         });
         let disconnected = labels(cx);

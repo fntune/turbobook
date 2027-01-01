@@ -8,7 +8,6 @@ license = "MIT"
 [features]
 default = ["terminal"]
 terminal = ["dep:ratatui", "dep:unicode-width"]
-agent-test-support = []
 mac-app-store = ["dep:objc2", "dep:objc2-foundation"]
 
 [dependencies]

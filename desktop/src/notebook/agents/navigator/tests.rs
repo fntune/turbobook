@@ -7,6 +7,23 @@ use gpui_kit::{
 };
 use std::{cell::Cell as Counter, rc::Rc};
 
+fn live_turn(id: &str, prompt: &str) -> LiveTurn {
+    LiveTurn::new(
+        id.into(),
+        prompt.into(),
+        crate::agent_runtime::TurnContext::default(),
+    )
+}
+
+fn live_permissions(live: &mut LiveTurn) -> &mut Vec<crate::agent_ui::Permission> {
+    match &mut live.state {
+        crate::agent_ui::HostedTurnState::Running { permissions, .. } => permissions,
+        crate::agent_ui::HostedTurnState::Finished { .. } => {
+            panic!("finished turns cannot hold permission requests")
+        }
+    }
+}
+
 fn thread(index: usize) -> AgentThread {
     AgentThread {
         id: format!("thread-{index}"),
@@ -144,14 +161,12 @@ fn picker_restores_source_focus_and_selection_stays_in_its_window(cx: &mut TestA
             })).unwrap());
                 let mut project =
                     Project::with_threads("/project".into(), vec![thread(0), cell_thread]);
-                let mut awaiting = LiveTurn::fixture("inline", "Review this cell");
-                awaiting
-                    .permissions_mut()
-                    .push(crate::agent_ui::Permission {
-                        id: "grant".into(),
-                        title: "Allow work?".into(),
-                        choices: vec![],
-                    });
+                let mut awaiting = live_turn("inline", "Review this cell");
+                live_permissions(&mut awaiting).push(crate::agent_ui::Permission {
+                    id: "grant".into(),
+                    title: "Allow work?".into(),
+                    choices: vec![],
+                });
                 project.live.insert(inline.clone(), awaiting);
                 project
             })
@@ -359,13 +374,12 @@ fn thread_text_updates_only_the_visible_agent_detail(cx: &mut TestAppContext) {
     let project = cx.update(|cx| {
         cx.new(|_| {
             let mut project = Project::with_threads("/project".into(), vec![thread(0), thread(1)]);
-            project.live.insert(
-                visible.clone(),
-                LiveTurn::fixture("visible", "Visible prompt"),
-            );
             project
                 .live
-                .insert(hidden.clone(), LiveTurn::fixture("hidden", "Hidden prompt"));
+                .insert(visible.clone(), live_turn("visible", "Visible prompt"));
+            project
+                .live
+                .insert(hidden.clone(), live_turn("hidden", "Hidden prompt"));
             project
         })
     });
@@ -540,8 +554,8 @@ fn compact_agent_pane_keeps_permission_choices_and_header_controls_reachable(
     cx.simulate_window_resize(*window, size(px(620.), px(380.)));
     cx.update(|cx| {
         project.update(cx, |project, cx| {
-            let mut live = LiveTurn::fixture("turn", "Inspect the notebook");
-            live.permissions_mut().push(crate::agent_ui::Permission {
+            let mut live = live_turn("turn", "Inspect the notebook");
+            live_permissions(&mut live).push(crate::agent_ui::Permission {
                 id: "request".into(),
                 title: "Allow reading this notebook file?".into(),
                 choices: decisions[..4]
@@ -719,7 +733,7 @@ fn compact_explore_review_exposes_the_request_and_full_preview(cx: &mut TestAppC
         project.update(cx, |project, cx| {
             project.live.insert(
                 target.clone(),
-                LiveTurn::fixture("live-turn", "Inspect the notebook in Explore"),
+                live_turn("live-turn", "Inspect the notebook in Explore"),
             );
             project.turn_changed(&target, false, cx);
         });
@@ -888,8 +902,8 @@ fn closed_panels_expose_permission_and_scratch_decisions(cx: &mut TestAppContext
     let target = ThreadId("thread-0".into());
     cx.update(|cx| {
         project.update(cx, |project, cx| {
-            let mut live = LiveTurn::fixture("turn", "Inspect the notebook");
-            live.permissions_mut().push(crate::agent_ui::Permission {
+            let mut live = live_turn("turn", "Inspect the notebook");
+            live_permissions(&mut live).push(crate::agent_ui::Permission {
                 id: "ask".into(),
                 title: "Read the file?".into(),
                 choices: vec![],
@@ -922,7 +936,7 @@ fn closed_panels_expose_permission_and_scratch_decisions(cx: &mut TestAppContext
         .unwrap();
     cx.update(|cx| {
         project.update(cx, |p, cx| {
-            p.live.get_mut(&target).unwrap().permissions_mut().clear();
+            live_permissions(p.live.get_mut(&target).unwrap()).clear();
             p.turn_changed(&target, true, cx);
         })
     });

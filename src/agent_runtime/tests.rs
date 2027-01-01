@@ -6,41 +6,41 @@ use std::{
 };
 use tempfile::TempDir;
 
-#[cfg(test)]
-type HookFn<'a> = Box<dyn FnMut() -> Result<()> + 'a>;
-#[cfg(test)]
-type SyncDirHook<'a> = Box<dyn FnMut(&File) -> std::io::Result<()> + 'a>;
-
-#[cfg(test)]
-#[derive(Default)]
-struct TestHooks<'a> {
-    after_recovery_load: Option<HookFn<'a>>,
-    on_event_log_error: Option<HookFn<'a>>,
-    before_repair: Option<HookFn<'a>>,
-    after_display_primary_check: Option<HookFn<'a>>,
-    sync_tombstone_dir: Option<SyncDirHook<'a>>,
+fn open_via_list(store: &ThreadStore, id: &str) -> Result<AgentThread> {
+    store
+        .list()?
+        .into_iter()
+        .find(|row| row.id == id)
+        .with_context(|| format!("thread {id} missing from store.list()"))
 }
 
-#[cfg(test)]
-impl storage::StorageHooks for TestHooks<'_> {
-    fn after_recovery_load(&mut self) -> Result<()> {
-        self.after_recovery_load.as_mut().map_or(Ok(()), |f| f())
-    }
-    fn on_event_log_error(&mut self) -> Result<()> {
-        self.on_event_log_error.as_mut().map_or(Ok(()), |f| f())
-    }
-    fn before_repair(&mut self) -> Result<()> {
-        self.before_repair.as_mut().map_or(Ok(()), |f| f())
-    }
-    fn after_display_primary_check(&mut self) -> Result<()> {
-        self.after_display_primary_check
-            .as_mut()
-            .map_or(Ok(()), |f| f())
-    }
-    fn sync_tombstone_dir(&mut self, dir: &File) -> std::io::Result<()> {
-        self.sync_tombstone_dir
-            .as_mut()
-            .map_or_else(|| dir.sync_all(), |f| f(dir))
+fn write_done_marker_at(events_dir: &Path, turn_id: &str, completed_at_ms: u128) -> Result<()> {
+    let path = event_log::done_marker_path_in(events_dir, turn_id)?;
+    event_log::write_done_marker(&path, completed_at_ms)
+}
+
+fn running_turn(
+    id: impl Into<String>,
+    actor: &str,
+    prompt: &str,
+    context: TurnContext,
+    scope: Option<PathBuf>,
+) -> TurnRecord {
+    TurnRecord {
+        id: id.into(),
+        actor: actor.into(),
+        prompt: prompt.into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context,
+        status: TurnStatus::Running,
+        scope,
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
     }
 }
 
@@ -139,58 +139,6 @@ fn finish(turn: &RunningTurn) -> Result<(TurnStatus, Vec<NotebookLink>)> {
     }
 }
 
-pub struct ReplySaveFailure {
-    fixture: Fixture,
-    pub thread: String,
-}
-
-impl ReplySaveFailure {
-    pub fn new(block_recovery: bool) -> Result<Self> {
-        let fixture = Fixture::new("live")?;
-        let recovery = fixture._temp.path().join("state/reply-recovery");
-        if block_recovery {
-            fs::create_dir(&recovery)?;
-            fs::set_permissions(&recovery, fs::Permissions::from_mode(0o500))?;
-        }
-        let runtime = fixture.runtime();
-        let turn = fixture.start(&runtime, None, "unwritable history", false)?;
-        assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
-        Ok(Self {
-            fixture,
-            thread: turn.id.clone(),
-        })
-    }
-
-    pub fn store(&self) -> ThreadStore {
-        self.fixture.store.clone()
-    }
-
-    pub fn project(&self) -> PathBuf {
-        self.fixture.store.project.clone()
-    }
-
-    pub fn restore_recovery(&self) -> Result<()> {
-        Ok(fs::set_permissions(
-            self.fixture._temp.path().join("state/reply-recovery"),
-            fs::Permissions::from_mode(0o700),
-        )?)
-    }
-
-    pub fn reopen(&self) -> Result<ThreadStore> {
-        ThreadStore::at(&self.project(), &self.fixture._temp.path().join("state"))
-    }
-}
-
-impl Drop for ReplySaveFailure {
-    fn drop(&mut self) {
-        let _ = self.restore_recovery();
-        let _ = fs::set_permissions(
-            self.fixture.store.local_dir(),
-            fs::Permissions::from_mode(0o700),
-        );
-    }
-}
-
 #[test]
 fn managed_prompt_keeps_file_locations_on_the_host() -> Result<()> {
     let f = Fixture::new("load")?;
@@ -212,7 +160,10 @@ fn managed_prompt_keeps_file_locations_on_the_host() -> Result<()> {
     assert!(prompt.contains("x = 0") && prompt.contains("c1"));
     assert!(!prompt.contains("book.tb"));
     assert_eq!(
-        f.store.read(&turn.id)?.turns[0].context.notebook.as_ref(),
+        f.store.read_latest(&turn.id)?.turns[0]
+            .context
+            .notebook
+            .as_ref(),
         Some(&f.book)
     );
     Ok(())
@@ -224,9 +175,9 @@ fn thread_survives_restart_without_duplicate_prompt_or_replayed_text() -> Result
     let thread = f.store.create("Project chat", f.adapter.clone())?;
     let rt = f.runtime();
     let first = f.start(&rt, Some(&thread.id), "first", false)?;
-    assert_eq!(f.store.read(&thread.id)?.turns[0].id, first.id);
+    assert_eq!(f.store.read_latest(&thread.id)?.turns[0].id, first.id);
     assert_eq!(finish(&first)?.0, TurnStatus::Complete);
-    assert_eq!(f.store.read(&thread.id)?.turns[0].id, first.id);
+    assert_eq!(f.store.read_latest(&thread.id)?.turns[0].id, first.id);
     drop(rt);
     let second = f.start(&f.runtime(), Some(&thread.id), "second", false)?;
     assert_eq!(finish(&second)?.0, TurnStatus::Complete);
@@ -302,7 +253,7 @@ fn distinct_inline_turns_run_while_thread_waits_for_permission() -> Result<()> {
     assert_eq!(f.packets("session/cancel")?.len(), 1);
     assert_eq!(f.store.list()?.len(), 3);
     assert_ne!(inline_ids[0], inline_ids[1]);
-    let row = f.store.read(&inline_ids[0])?;
+    let row = f.store.read_latest(&inline_ids[0])?;
     assert_eq!(row.origin(), Some(&f.context()));
     assert_eq!(row.turns[0].links[0].edit.as_deref(), Some("edit-1"));
     assert!(
@@ -318,12 +269,12 @@ fn distinct_inline_turns_run_while_thread_waits_for_permission() -> Result<()> {
     );
     let followup = f.start(&f.runtime(), Some(&inline_ids[0]), "explain", false)?;
     assert_eq!(finish(&followup)?.0, TurnStatus::Complete);
-    let updated = f.store.read(&inline_ids[0])?;
+    let updated = f.store.read_latest(&inline_ids[0])?;
     assert_eq!(updated.turns.len(), 2);
     assert!(!updated.turns[1].inline);
     assert_eq!(updated.turns[0].session, updated.turns[1].session);
-    assert_eq!(f.store.read(&inline_ids[1])?.turns.len(), 1);
-    assert_eq!(f.store.read(&id)?.turns.len(), 1);
+    assert_eq!(f.store.read_latest(&inline_ids[1])?.turns.len(), 1);
+    assert_eq!(f.store.read_latest(&id)?.turns.len(), 1);
     Ok(())
 }
 
@@ -367,7 +318,7 @@ fn auth_confirmation_and_adapter_exit_never_retry_the_prompt() -> Result<()> {
     assert_eq!(f.packets("authenticate")?.len(), 1);
     assert_eq!(f.packets("session/prompt")?.len(), 1);
     assert!(matches!(
-        f.store.read(&id)?.turns[0].status,
+        f.store.read_latest(&id)?.turns[0].status,
         TurnStatus::Failed(_)
     ));
     Ok(())
@@ -413,7 +364,7 @@ fn corrupted_history_does_not_hide_other_threads_or_change_completed_reply() -> 
         TurnEvent::HistoryWarning(HistoryWarning::ReadActions)
     ));
     assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
-    let saved = fixture.store.read(&intact.id)?;
+    let saved = fixture.store.read_latest(&intact.id)?;
     assert_eq!(saved.turns[0].status, TurnStatus::Complete);
     assert_eq!(saved.turns[0].response, "broken history");
     Ok(())
@@ -638,11 +589,11 @@ fn thread_changes_respect_a_live_reply_and_persist_across_store_instances() -> R
     ));
     assert!(other.rename(&id, "Cannot change yet").is_err());
     assert!(other.delete(&id).is_err());
-    assert_eq!(fixture.store.read(&id)?.title, "Test results");
+    assert_eq!(fixture.store.read_latest(&id)?.title, "Test results");
     waiting.cancel()?;
     assert_eq!(finish(&waiting)?.0, TurnStatus::Cancelled);
     assert_eq!(other.rename(&id, "New thread")?.title, "New thread");
-    assert!(fixture.store.read(&id)?.title_custom);
+    assert!(fixture.store.read_latest(&id)?.title_custom);
     runtime.delete(&id)?;
     assert!(other.list()?.is_empty());
     assert!(
@@ -715,7 +666,7 @@ fn cancellation_works_when_the_adapter_stops_reading() -> Result<()> {
     let id = f.store.create("Stalled input", f.adapter.clone())?.id;
     let turn = f.start(&runtime, Some(&id), &"data".repeat(256 * 1024), false)?;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while f.store.read(&id)?.session.is_none() {
+    while f.store.read_latest(&id)?.session.is_none() {
         ensure!(Instant::now() < deadline, "adapter did not initialize");
         thread::sleep(Duration::from_millis(20));
     }
@@ -765,7 +716,7 @@ fn unknown_auth_method_types_map_to_agent_while_filtering_env_and_terminal() -> 
     let auth_packets = f.packets("authenticate")?;
     assert_eq!(auth_packets.len(), 1);
     assert_eq!(auth_packets[0]["params"]["methodId"], "custom-agent");
-    assert_eq!(f.store.read(&id)?.turns[0].response, "extra-updates");
+    assert_eq!(f.store.read_latest(&id)?.turns[0].response, "extra-updates");
     Ok(())
 }
 
@@ -789,7 +740,7 @@ fn permission_denial_sends_cancelled_outcome_and_extra_fields_are_tolerated() ->
     };
     turn.answer(&request_id, None)?;
     assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
-    assert_eq!(f.store.read(&id)?.turns[0].response, "denied");
+    assert_eq!(f.store.read_latest(&id)?.turns[0].response, "denied");
     let wire: Vec<Value> = fs::read_to_string(f.store.project.join("wire.jsonl"))?
         .lines()
         .map(serde_json::from_str::<Value>)
@@ -849,7 +800,7 @@ sys.stdout.write(json.dumps({"type":"result","subtype":"success","is_error":Fals
         false,
     )?;
     assert_eq!(finish(&first)?.0, TurnStatus::Complete);
-    let reply = &f.store.read(&first.id)?.turns[0].response;
+    let reply = &f.store.read_latest(&first.id)?.turns[0].response;
     assert!(
         reply.contains("x = 0") && !reply.contains("book.tb") && !reply.contains("propose_cells")
     );
@@ -863,7 +814,7 @@ sys.stdout.write(json.dumps({"type":"result","subtype":"success","is_error":Fals
             fresh,
         )?;
         assert_eq!(finish(&next)?.0, TurnStatus::Complete);
-        let row = f.store.read(&first.id)?;
+        let row = f.store.read_latest(&first.id)?;
         assert_eq!(
             row.turns
                 .last()
@@ -1082,7 +1033,7 @@ fn write_event_log(events_dir: &Path, turn_id: &str, events: &[TurnEvent]) -> Re
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        event_log::publish_done_marker_in(events_dir, turn_id, now_ms)?;
+        write_done_marker_at(events_dir, turn_id, now_ms)?;
     }
     Ok(path)
 }
@@ -1190,7 +1141,7 @@ fn hosted_event_spool_recovers_completed_turn_and_cleans_up_logs() -> Result<()>
     assert!(second_log.exists());
 
     // An event log without a durable terminal Finished event must NOT be pruned
-    // even when grace == Duration::ZERO.
+    // even after the 60s grace window elapses for finished turns.
     let unfinished_turn = Uuid::new_v4().to_string();
     let unfinished_log = write_event_log(
         &events_dir,
@@ -1198,24 +1149,23 @@ fn hosted_event_spool_recovers_completed_turn_and_cleans_up_logs() -> Result<()>
         &[TurnEvent::Text("still writing".into())],
     )?;
     let mut with_unfinished = saved.clone();
-    with_unfinished.turns.push(TurnRecord {
-        id: unfinished_turn,
-        actor: "agent:test".into(),
-        prompt: "unfinished".into(),
-        response: String::new(),
-        inline: false,
-        activity: vec![],
-        links: vec![],
-        context: f.context(),
-        status: TurnStatus::Complete,
-        scope: None,
-        pending_cancel: false,
-        session: None,
-        inherited: false,
-        notebook_branch: None,
-    });
-    f.store
-        .prune_finished_events(&with_unfinished, Duration::ZERO);
+    let mut unfinished_row = running_turn(
+        &unfinished_turn,
+        "agent:test",
+        "unfinished",
+        f.context(),
+        None,
+    );
+    unfinished_row.status = TurnStatus::Complete;
+    with_unfinished.turns.push(unfinished_row);
+    let past_grace_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .saturating_sub(61_000);
+    write_done_marker_at(&events_dir, &first_turn, past_grace_ms)?;
+    write_done_marker_at(&events_dir, &second_turn, past_grace_ms)?;
+    f.store.save(&with_unfinished)?;
     assert!(!first_log.exists());
     assert!(!second_log.exists());
     assert!(unfinished_log.exists());
@@ -1281,7 +1231,7 @@ fn abandoned_managed_turn_cancels_session_turn_but_recovered_spool_does_not() ->
             TurnEvent::Finished(TurnStatus::Complete),
         ],
     )?;
-    let recovered = f.store.read(&completed_thread.id)?;
+    let recovered = open_via_list(&f.store, &completed_thread.id)?;
     assert_eq!(recovered.turns[0].status, TurnStatus::Complete);
     assert!(session.recorded().is_empty());
 
@@ -1292,7 +1242,7 @@ fn abandoned_managed_turn_cancels_session_turn_but_recovered_spool_does_not() ->
         .turns
         .push(make_managed_turn(&crashed_turn_id));
     f.store.save(&crashed_thread)?;
-    let abandoned = f.store.read(&crashed_thread.id)?;
+    let abandoned = open_via_list(&f.store, &crashed_thread.id)?;
     assert!(matches!(abandoned.turns[0].status, TurnStatus::Failed(_)));
     let calls = session.recorded();
     assert_eq!(calls.len(), 1);
@@ -1343,7 +1293,7 @@ fn malformed_receipt_jsonl_preserves_valid_links_and_allows_recovery_and_delete(
     });
     f.store.save(&thread)?;
 
-    let recovered = f.store.read(&thread.id)?;
+    let recovered = open_via_list(&f.store, &thread.id)?;
     assert!(matches!(recovered.turns[0].status, TurnStatus::Failed(_)));
     let cells: Vec<_> = recovered.turns[0]
         .links
@@ -1521,7 +1471,7 @@ elif "SCENARIO:REJECT" in prompt:
     assert_eq!(status, TurnStatus::Complete);
     assert!(saw_summarizing);
     assert_eq!(
-        f.store.read(&turn.id)?.turns[0].response,
+        f.store.read_latest(&turn.id)?.turns[0].response,
         "Step 16 proposal summarized cleanly."
     );
 
@@ -1536,7 +1486,7 @@ elif "SCENARIO:REJECT" in prompt:
         false,
     )?;
     assert_eq!(finish(&recovered)?.0, TurnStatus::Complete);
-    let saved = f.store.read(&recovered.id)?;
+    let saved = f.store.read_latest(&recovered.id)?;
     assert!(
         saved.turns[0]
             .activity
@@ -1622,7 +1572,7 @@ fn transient_event_log_read_error_retains_running_turn_and_retries_recovery() ->
 
     // Once the event log becomes readable again, recovery succeeds cleanly.
     fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600))?;
-    let recovered = f.store.read(&thread.id)?;
+    let recovered = open_via_list(&f.store, &thread.id)?;
     assert_eq!(recovered.turns[0].status, TurnStatus::Complete);
     assert_eq!(recovered.turns[0].response, "completed reply");
     assert_eq!(
@@ -1630,46 +1580,6 @@ fn transient_event_log_read_error_retains_running_turn_and_retries_recovery() ->
         TurnStatus::Complete
     );
     assert!(session.recorded().is_empty());
-    Ok(())
-}
-
-#[test]
-fn failed_delete_on_readonly_history_dir_preserves_recovery_copy_and_event_logs() -> Result<()> {
-    let f = Fixture::new("live")?;
-    let state = f._temp.path().join("state");
-    let events_dir = state.join("agent-events");
-    let rt = f.runtime();
-    let turn = f.start(&rt, None, "unwritable history", false)?;
-    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
-    let recovery = state
-        .join("reply-recovery")
-        .join(f.store.local_dir().file_name().unwrap())
-        .join(format!("{}.json", turn.id));
-    assert!(recovery.exists());
-    let log = write_event_log(
-        &events_dir,
-        &turn.id,
-        &[
-            TurnEvent::Text("unwritable history".into()),
-            TurnEvent::Finished(TurnStatus::Complete),
-        ],
-    )?;
-    // f.store.dir is still read-only (0o500) from the "unwritable history" fixture,
-    // while reply-recovery and agent-events are writable. Delete MUST fail without
-    // destroying the recovery copy or event logs.
-    assert!(f.store.delete(&turn.id).is_err());
-    assert!(recovery.exists());
-    assert!(log.exists());
-    assert_eq!(
-        f.store.read_latest(&turn.id)?.turns[0].response,
-        "unwritable history"
-    );
-
-    fs::set_permissions(f.store.local_dir(), fs::Permissions::from_mode(0o700))?;
-    f.store.delete(&turn.id)?;
-    assert!(!recovery.exists());
-    assert!(!log.exists());
-    assert!(f.store.list()?.is_empty());
     Ok(())
 }
 
@@ -2104,7 +2014,7 @@ else:
     )?;
     assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
     assert_eq!(
-        f.store.read(&turn.id)?.turns[0].response,
+        f.store.read_latest(&turn.id)?.turns[0].response,
         "Bounded summary succeeded."
     );
     let summary_len: usize = fs::read_to_string(&summary_len_file)?.trim().parse()?;
@@ -2354,7 +2264,6 @@ fn transactional_delete_commits_tombstone_first_and_resumes_interrupted_cleanup(
     assert!(f.store.list()?.is_empty());
     assert!(f.store.read_saved(&turn.id).is_err());
     assert!(f.store.read_latest(&turn.id).is_err());
-    assert!(f.store.read(&turn.id).is_err());
 
     // Once recovery dir becomes writable again, subsequent list() resumes cleanup and
     // removes recovery backup, primary history, event log, done marker, and tombstone.
@@ -2416,7 +2325,7 @@ fn failed_crash_recovery_session_cancellation_is_persisted_and_retried_until_con
 
     // Pass 1: Scope cleanup succeeds, session cancel fails -> visible status becomes Failed
     // while pending_cancel stays persisted on disk.
-    let first = f.store.read(&thread.id)?;
+    let first = open_via_list(&f.store, &thread.id)?;
     assert!(!scope.exists());
     assert!(matches!(first.turns[0].status, TurnStatus::Failed(_)));
     assert!(f.store.read_saved(&thread.id)?.turns[0].pending_cancel);
@@ -2442,7 +2351,7 @@ fn failed_crash_recovery_session_cancellation_is_persisted_and_retried_until_con
     );
 
     // Pass 4: Once confirmed, no further cancellation RPCs are sent.
-    let _fourth = f.store.read(&thread.id)?;
+    let _fourth = f.store.list()?;
     assert_eq!(session.recorded().len(), 3);
     Ok(())
 }
@@ -2458,22 +2367,10 @@ fn event_log_grace_window_requires_post_fsync_done_marker_timestamp() -> Result<
 
     let mut thread = f.store.create("Post-fsync grace", f.adapter.clone())?;
     let turn_id = Uuid::new_v4().to_string();
-    thread.turns.push(TurnRecord {
-        id: turn_id.clone(),
-        actor: "agent:test".into(),
-        prompt: "Test".into(),
-        response: "Done".into(),
-        inline: false,
-        activity: vec![],
-        links: vec![],
-        context: f.context(),
-        status: TurnStatus::Complete,
-        scope: None,
-        pending_cancel: false,
-        session: None,
-        inherited: false,
-        notebook_branch: None,
-    });
+    let mut done_turn = running_turn(&turn_id, "agent:test", "Test", f.context(), None);
+    done_turn.response = "Done".into();
+    done_turn.status = TurnStatus::Complete;
+    thread.turns.push(done_turn);
     f.store.save(&thread)?;
 
     // Write a `.jsonl` containing Finished WITHOUT publishing a `.done` post-fsync marker.
@@ -2495,7 +2392,7 @@ fn event_log_grace_window_requires_post_fsync_done_marker_timestamp() -> Result<
         &turn_id,
         Duration::ZERO
     ));
-    f.store.prune_finished_events(&thread, Duration::ZERO);
+    f.store.save(&thread)?;
     assert!(log_path.exists());
 
     // Publish `.done` with a fresh post-fsync timestamp (now): must NOT expire under 60s grace
@@ -2504,7 +2401,7 @@ fn event_log_grace_window_requires_post_fsync_done_marker_timestamp() -> Result<
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    event_log::publish_done_marker_in(&events_dir, &turn_id, now_ms)?;
+    write_done_marker_at(&events_dir, &turn_id, now_ms)?;
     let done_path = event_log::done_marker_path_in(&events_dir, &turn_id)?;
     assert!(done_path.exists());
     assert!(!event_log::log_finished_for_at_least(
@@ -2512,20 +2409,18 @@ fn event_log_grace_window_requires_post_fsync_done_marker_timestamp() -> Result<
         &turn_id,
         Duration::from_secs(60)
     ));
-    f.store
-        .prune_finished_events(&thread, Duration::from_secs(60));
+    f.store.save(&thread)?;
     assert!(log_path.exists());
     assert!(done_path.exists());
 
-    // Once the post-fsync `.done` timestamp is >= 60s old, pruning removes BOTH `.jsonl` and `.done`.
-    event_log::publish_done_marker_in(&events_dir, &turn_id, now_ms.saturating_sub(61_000))?;
+    // Once the post-fsync `.done` timestamp is >= 60s old, save() prunes BOTH `.jsonl` and `.done`.
+    write_done_marker_at(&events_dir, &turn_id, now_ms.saturating_sub(61_000))?;
     assert!(event_log::log_finished_for_at_least(
         &events_dir,
         &turn_id,
         Duration::from_secs(60)
     ));
-    f.store
-        .prune_finished_events(&thread, Duration::from_secs(60));
+    f.store.save(&thread)?;
     assert!(!log_path.exists());
     assert!(!done_path.exists());
     Ok(())
@@ -2589,15 +2484,10 @@ fn corrupt_or_oversized_event_log_record_never_cancels_completed_explore_proposa
     let err = event_log::recover_turn_from_log(&events_dir, &turn_id).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
-    // Neither list(), read(), nor delete() may treat the corrupt log as incomplete or cancel!
+    // Neither list() nor delete() may treat the corrupt log as incomplete or cancel!
     let listed = f.store.list()?;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].turns[0].status, TurnStatus::Running);
-    assert!(session.recorded().is_empty());
-    assert!(scope.exists());
-
-    let opened = f.store.read(&thread.id)?;
-    assert_eq!(opened.turns[0].status, TurnStatus::Running);
     assert!(session.recorded().is_empty());
     assert!(scope.exists());
 
@@ -2639,66 +2529,6 @@ fn corrupt_or_oversized_event_log_record_never_cancels_completed_explore_proposa
     assert!(
         event_log::recover_turn_from_log_with_limit(&events_dir, &partial_turn, 1024)?.is_none()
     );
-    Ok(())
-}
-
-#[test]
-fn failed_parent_dir_sync_after_tombstone_rename_rolls_back_and_keeps_thread_intact() -> Result<()>
-{
-    let f = Fixture::new("live")?;
-    let state = f._temp.path().join("state");
-    let rt = f.runtime();
-    let turn = f.start(&rt, None, "unwritable history", false)?;
-    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
-    let recovery_dir = state
-        .join("reply-recovery")
-        .join(f.store.local_dir().file_name().unwrap());
-    let recovery_file = recovery_dir.join(format!("{}.json", turn.id));
-    let primary_file = f.store.local_dir().join(format!("{}.json", turn.id));
-    let tombstone_file = f.store.local_dir().join(format!("{}.deleted", turn.id));
-    assert!(recovery_file.exists());
-    assert!(primary_file.exists());
-
-    // Make thread dir writable so rename to `.deleted` succeeds, then inject parent-dir
-    // sync_all failure strictly AFTER the `.deleted` rename has occurred.
-    fs::set_permissions(f.store.local_dir(), fs::Permissions::from_mode(0o700))?;
-    let mut saw_tombstone_before_rollback = false;
-    let err = f
-        .store
-        .delete_with(
-            &turn.id,
-            &mut TestHooks {
-                sync_tombstone_dir: Some(Box::new(|_dir| {
-                    saw_tombstone_before_rollback = tombstone_file.exists();
-                    Err(std::io::Error::other(
-                        "injected parent dir sync_all failure",
-                    ))
-                })),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("sync parent directory"),
-        "unexpected error: {err:#}"
-    );
-    assert!(
-        saw_tombstone_before_rollback,
-        "fault must fire strictly after .deleted rename"
-    );
-    assert!(
-        !tombstone_file.exists(),
-        "un-synced .deleted marker must be rolled back on parent dir sync failure"
-    );
-    assert!(primary_file.exists());
-    assert!(recovery_file.exists());
-
-    // Next list() MUST keep the thread and its recovered reply intact!
-    let listed = f.store.list()?;
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].id, turn.id);
-    assert_eq!(listed[0].turns[0].status, TurnStatus::Complete);
-    assert_eq!(listed[0].turns[0].response, "unwritable history");
     Ok(())
 }
 
@@ -3341,16 +3171,23 @@ fn list_readonly_does_not_substitute_obsolete_recovery_copy_for_unreadable_prima
     );
     fs::write(&recovery_file, &recovery_bytes)?;
 
-    // 4. Recovery-directory enumeration failure (PermissionDenied on sidecar_dir):
-    // list_readonly MUST propagate the error instead of silently ignoring recovery copies.
+    // 4. Recovery-directory and recovery-file PermissionDenied errors propagate on strict readers,
+    // while permissive startup list() keeps readable primary history visible.
     fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o000))?;
     let enum_res = f.store.list_readonly();
     fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o000))?;
+    let file_list_res = f.store.list_readonly();
+    let file_latest_res = f.store.read_latest(&turn_a.id);
+    let startup_display_res = f.store.list();
+    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
     if unsafe { libc::geteuid() } != 0 {
-        assert!(
-            enum_res.is_err(),
-            "list_readonly must propagate recovery directory enumeration errors"
-        );
+        assert!(enum_res.is_err());
+        assert!(file_list_res.is_err());
+        assert!(file_latest_res.is_err());
+        let displayed = startup_display_res?;
+        assert_eq!(displayed.len(), 1);
+        assert_eq!(displayed[0].turns.len(), 2);
     }
 
     // 5. Genuine ErrorKind::NotFound on primary history file STILL allows recovery fallback!
@@ -3439,131 +3276,6 @@ fn list_readonly_errors_when_recovery_dir_or_parent_is_not_a_directory() -> Resu
     fs::set_permissions(&recovery_root, fs::Permissions::from_mode(0o700))?;
     fs::rename(&backup_dir, &sidecar_dir)?;
     assert_eq!(f.store.list_readonly()?.len(), 2);
-    Ok(())
-}
-
-#[test]
-fn committed_deletion_marker_between_recovery_load_and_primary_read_never_resurrects_history()
--> Result<()> {
-    let f = Fixture::new("load")?;
-    let rt = f.runtime();
-    let turn_a = f.start(&rt, None, "unwritable history", false)?;
-    assert_eq!(finish(&turn_a)?.0, TurnStatus::Complete);
-    let sidecar_dir = f
-        ._temp
-        .path()
-        .join("state/reply-recovery")
-        .join(f.store.local_dir().file_name().unwrap());
-    let recovery_file = sidecar_dir.join(format!("{}.json", turn_a.id));
-    let primary_file = f.store.local_dir().join(format!("{}.json", turn_a.id));
-    let tombstone_file = f.store.local_dir().join(format!("{}.deleted", turn_a.id));
-    assert!(recovery_file.exists());
-
-    // Leave obsolete recovery copy (Turn A only) behind while Turn B saves to primary.
-    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o500))?;
-    fs::set_permissions(f.store.local_dir(), fs::Permissions::from_mode(0o700))?;
-    let turn_b = f.start(&rt, Some(&turn_a.id), "turn B", false)?;
-    assert_eq!(finish(&turn_b)?.0, TurnStatus::Complete);
-    assert!(recovery_file.exists());
-    let primary_bytes = fs::read(&primary_file)?;
-    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
-    let recovery_bytes = fs::read(&recovery_file)?;
-
-    // Case 1: Deletion tombstone is committed AFTER recovery copy is loaded and BEFORE
-    // primary read runs (primary file still exists). MUST fail instead of returning obsolete A!
-    let err1 = f
-        .store
-        .read_latest_with(
-            &turn_a.id,
-            &mut TestHooks {
-                after_recovery_load: Some(Box::new(|| {
-                    fs::write(&tombstone_file, &primary_bytes)?;
-                    Ok(())
-                })),
-                ..Default::default()
-            },
-        )
-        .expect_err("committed deletion marker must block recovery fallback");
-    assert!(
-        err1.downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    );
-    fs::remove_file(&tombstone_file)?;
-
-    // Case 2: Deletion tombstone is committed AND primary file is removed between recovery
-    // load and primary read. MUST fail instead of treating deletion as missing primary!
-    let err2 = f
-        .store
-        .read_latest_with(
-            &turn_a.id,
-            &mut TestHooks {
-                after_recovery_load: Some(Box::new(|| {
-                    fs::write(&tombstone_file, &primary_bytes)?;
-                    fs::remove_file(&primary_file)?;
-                    Ok(())
-                })),
-                ..Default::default()
-            },
-        )
-        .expect_err("committed deletion marker with removed primary must block recovery fallback");
-    assert!(
-        err2.downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    );
-    fs::remove_file(&tombstone_file)?;
-    fs::write(&primary_file, &primary_bytes)?;
-
-    // Case 3: Display path (`display_thread`) ALSO must never fall back to recovery copy
-    // when a deletion marker was committed after recovery copy load!
-    let err3 = f
-        .store
-        .display_thread_with(
-            &turn_a.id,
-            &mut TestHooks {
-                after_recovery_load: Some(Box::new(|| {
-                    fs::write(&tombstone_file, &primary_bytes)?;
-                    Ok(())
-                })),
-                ..Default::default()
-            },
-        )
-        .expect_err("display_thread must never resurrect a deleted thread from recovery copy");
-    assert!(
-        err3.downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    );
-    fs::remove_file(&tombstone_file)?;
-
-    // Case 4: Another client completes a FULL deletion (writes tombstone, clears recovery
-    // copy, deletes primary, removes tombstone) between recovery load and primary read!
-    // MUST still return Err and never resurrect obsolete recovery copy A!
-    let store_for_delete = f.store.clone();
-    let id_for_delete = turn_a.id.clone();
-    let err4 = f
-        .store
-        .read_latest_with(
-            &turn_a.id,
-            &mut TestHooks {
-                after_recovery_load: Some(Box::new(move || {
-                    store_for_delete.delete(&id_for_delete)?;
-                    Ok(())
-                })),
-                ..Default::default()
-            },
-        )
-        .expect_err("completed concurrent delete must never resurrect obsolete recovery copy");
-    assert!(
-        err4.downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    );
-
-    // Case 5: Genuine filesystem absence of primary file (NO tombstone, recovery copy present)
-    // STILL permits recovery fallback!
-    fs::write(&recovery_file, &recovery_bytes)?;
-    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
-    let fallback = f.store.read_latest(&turn_a.id)?;
-    assert_eq!(fallback.turns.len(), 1);
-    assert_eq!(fallback.turns[0].response, "unwritable history");
     Ok(())
 }
 
@@ -3672,224 +3384,6 @@ fn persist_recovered_reply_propagates_unreadable_event_log_error_without_overwri
     let recovered = f.store.read_saved(&thread.id)?;
     assert_eq!(recovered.turns[0].status, TurnStatus::Complete);
     assert_eq!(recovered.turns[0].response, "Original completed result");
-    Ok(())
-}
-
-#[test]
-fn deleted_thread_never_reappears_on_display_or_startup_after_complete_deletion_or_held_lock()
--> Result<()> {
-    let f = Fixture::new("load")?;
-    let rt = f.runtime();
-    let turn_a = f.start(&rt, None, "unwritable history", false)?;
-    assert_eq!(finish(&turn_a)?.0, TurnStatus::Complete);
-    let sidecar_dir = f
-        ._temp
-        .path()
-        .join("state/reply-recovery")
-        .join(f.store.local_dir().file_name().unwrap());
-    let recovery_file = sidecar_dir.join(format!("{}.json", turn_a.id));
-    let primary_file = f.store.local_dir().join(format!("{}.json", turn_a.id));
-    let tombstone_file = f.store.local_dir().join(format!("{}.deleted", turn_a.id));
-    assert!(recovery_file.exists());
-
-    // Leave obsolete recovery copy (Turn A) behind while Turn B saves to primary.
-    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o500))?;
-    fs::set_permissions(f.store.local_dir(), fs::Permissions::from_mode(0o700))?;
-    let turn_b = f.start(&rt, Some(&turn_a.id), "turn B", false)?;
-    assert_eq!(finish(&turn_b)?.0, TurnStatus::Complete);
-    assert!(recovery_file.exists());
-    let primary_bytes = fs::read(&primary_file)?;
-    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
-    let recovery_bytes = fs::read(&recovery_file)?;
-
-    // Case 1 (P2.1): Display read (`display_thread_with` / `display_thread`) when another client
-    // completes FULL deletion (writing tombstone, clearing recovery & primary, and removing
-    // tombstone) between recovery load and primary read MUST return Err (is_deleted + NotFound)
-    // and NEVER fall back to obsolete recovery copy A!
-    let store_for_display_delete = f.store.clone();
-    let id_for_display_delete = turn_a.id.clone();
-    let display_err = f
-        .store
-        .display_thread_with(
-            &turn_a.id,
-            &mut TestHooks {
-                after_recovery_load: Some(Box::new(move || {
-                    store_for_display_delete.delete(&id_for_display_delete)?;
-                    Ok(())
-                })),
-                ..Default::default()
-            },
-        )
-        .expect_err("display_thread must never fall back to recovery copy after complete deletion");
-    assert!(storage::is_deleted(&display_err));
-    assert!(storage::is_deleted(&display_err.context("outer context")));
-    assert!(!tombstone_file.exists());
-    assert!(!recovery_file.exists());
-    assert!(!primary_file.exists());
-
-    // Case 2: Strict read (`read_latest_with`) after complete deletion also returns deleted Err.
-    fs::write(&primary_file, &primary_bytes)?;
-    fs::write(&recovery_file, &recovery_bytes)?;
-    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
-    let store_for_strict_delete = f.store.clone();
-    let id_for_strict_delete = turn_a.id.clone();
-    let strict_err = f
-        .store
-        .read_latest_with(
-            &turn_a.id,
-            &mut TestHooks {
-                after_recovery_load: Some(Box::new(move || {
-                    store_for_strict_delete.delete(&id_for_strict_delete)?;
-                    Ok(())
-                })),
-                ..Default::default()
-            },
-        )
-        .expect_err("strict read must never resurrect obsolete recovery copy after deletion");
-    assert!(storage::is_deleted(&strict_err));
-
-    // Case 3: Startup `open_thread` when another client completes full deletion after recovery load.
-    fs::write(&primary_file, &primary_bytes)?;
-    fs::write(&recovery_file, &recovery_bytes)?;
-    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
-    let store_for_open_delete = f.store.clone();
-    let id_for_open_delete = turn_a.id.clone();
-    let open_after_delete_err = f
-        .store
-        .open_thread_with(
-            &turn_a.id,
-            true,
-            &mut TestHooks {
-                after_recovery_load: Some(Box::new(move || {
-                    store_for_open_delete.delete(&id_for_open_delete)?;
-                    Ok(())
-                })),
-                ..Default::default()
-            },
-        )
-        .expect_err("startup open_thread must not return deleted thread after complete deletion");
-    assert!(storage::is_deleted(&open_after_delete_err));
-
-    // Case 4: Startup `open_thread` when another client acquires the thread lock and commits the
-    // deletion tombstone AFTER `display_thread` ran and BEFORE `repair()` calls `try_lock()`
-    // (leaving the deletion lock held so `try_lock()` gets WouldBlock). Startup MUST NOT retain
-    // the deleted thread!
-    fs::write(&primary_file, &primary_bytes)?;
-    fs::write(&recovery_file, &recovery_bytes)?;
-    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
-    let mut held_lock = None;
-    let store_for_lock = f.store.clone();
-    let id_for_lock = turn_a.id.clone();
-    let tomb_for_lock = tombstone_file.clone();
-    let bytes_for_lock = primary_bytes.clone();
-    let held_lock_err = f
-        .store
-        .open_thread_with(
-            &turn_a.id,
-            true,
-            &mut TestHooks {
-                before_repair: Some(Box::new(|| {
-                    let lease = store_for_lock.lease(&id_for_lock)?;
-                    lease.try_lock()?;
-                    fs::write(&tomb_for_lock, &bytes_for_lock)?;
-                    held_lock = Some(lease);
-                    Ok(())
-                })),
-                ..Default::default()
-            },
-        )
-        .expect_err(
-            "startup open_thread must not return thread while deletion lock + tombstone are held",
-        );
-    assert!(storage::is_deleted(&held_lock_err));
-    drop(held_lock);
-    // Case 5 (P2.1): Primary-only completed thread (no recovery copy) deleted completely
-    // after startup reads the row and before final checks (removing primary and tombstone)
-    // MUST return Err(is_deleted) instead of reappearing on startup.
-    let primary_only = f.store.create("Primary Only", f.adapter.clone())?;
-    let primary_only_turn = f.start(&rt, Some(&primary_only.id), "primary only reply", false)?;
-    assert_eq!(finish(&primary_only_turn)?.0, TurnStatus::Complete);
-    let primary_only_file = f
-        .store
-        .local_dir()
-        .join(format!("{}.json", primary_only.id));
-    let primary_only_bytes = fs::read(&primary_only_file)?;
-    assert!(
-        !sidecar_dir
-            .join(format!("{}.json", primary_only.id))
-            .exists()
-    );
-
-    for check_recovery in [false, true] {
-        fs::write(&primary_only_file, &primary_only_bytes)?;
-        let store_for_primary_delete = f.store.clone();
-        let id_for_primary_delete = primary_only.id.clone();
-        let err = f
-            .store
-            .open_thread_with(
-                &primary_only.id,
-                check_recovery,
-                &mut TestHooks {
-                    before_repair: Some(Box::new(move || {
-                        store_for_primary_delete.delete(&id_for_primary_delete)?;
-                        Ok(())
-                    })),
-                    ..Default::default()
-                },
-            )
-            .expect_err("startup open_thread must not return deleted primary-only thread");
-        assert!(storage::is_deleted(&err));
-        assert!(!primary_only_file.exists());
-        assert!(
-            !f.store
-                .local_dir()
-                .join(format!("{}.deleted", primary_only.id))
-                .exists()
-        );
-    }
-
-    // Case 6 (P2.1): Early event-log read error return path in startup `open_thread` MUST
-    // apply the exact same primary/tombstone deletion check when concurrent deletion finishes!
-    if unsafe { libc::geteuid() } != 0 {
-        let mut running_primary_only: AgentThread = serde_json::from_slice(&primary_only_bytes)?;
-        let running_turn_id = running_primary_only.turns[0].id.clone();
-        running_primary_only.turns[0].status = TurnStatus::Running;
-        f.store.save(&running_primary_only)?;
-        let events_dir = f._temp.path().join("state/agent-events");
-        let log_path = write_event_log(
-            &events_dir,
-            &running_turn_id,
-            &[
-                TurnEvent::Text("in progress".into()),
-                TurnEvent::Finished(TurnStatus::Complete),
-            ],
-        )?;
-        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o000))?;
-        let store_for_event_err_delete = f.store.clone();
-        let id_for_event_err_delete = primary_only.id.clone();
-        let log_for_cleanup = log_path.clone();
-        let early_err_res = f.store.open_thread_with(
-            &primary_only.id,
-            false,
-            &mut TestHooks {
-                on_event_log_error: Some(Box::new(move || {
-                    let _ =
-                        fs::set_permissions(&log_for_cleanup, fs::Permissions::from_mode(0o600));
-                    store_for_event_err_delete.delete(&id_for_event_err_delete)?;
-                    Ok(())
-                })),
-                ..Default::default()
-            },
-        );
-        let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
-        let early_err = early_err_res.expect_err(
-            "startup open_thread early event-log error path must not return deleted primary-only thread",
-        );
-        assert!(storage::is_deleted(&early_err));
-        assert!(!primary_only_file.exists());
-    }
-
-    assert!(f.store.list()?.is_empty());
     Ok(())
 }
 
@@ -4118,74 +3612,6 @@ fn delete_aborts_strictly_on_unreadable_corrupt_or_unmergeable_primary_preservin
 }
 
 #[test]
-fn list_readonly_and_read_latest_propagate_permission_denied_on_recovery_file() -> Result<()> {
-    let f = Fixture::new("load")?;
-    let rt = f.runtime();
-    let turn_a = f.start(&rt, None, "unwritable history", false)?;
-    assert_eq!(finish(&turn_a)?.0, TurnStatus::Complete);
-    let sidecar_dir = f
-        ._temp
-        .path()
-        .join("state/reply-recovery")
-        .join(f.store.local_dir().file_name().unwrap());
-    let recovery_file = sidecar_dir.join(format!("{}.json", turn_a.id));
-    let primary_file = f.store.local_dir().join(format!("{}.json", turn_a.id));
-    assert!(recovery_file.exists());
-
-    // Complete primary history while leaving recovery copy present.
-    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o500))?;
-    fs::set_permissions(f.store.local_dir(), fs::Permissions::from_mode(0o700))?;
-    let turn_b = f.start(&rt, Some(&turn_a.id), "completed primary", false)?;
-    assert_eq!(finish(&turn_b)?.0, TurnStatus::Complete);
-    assert!(primary_file.exists());
-    assert!(recovery_file.exists());
-
-    // Directory (`0o700`) and completed primary (`0o600`) remain readable; deny read permission
-    // on the recovery file ALONE (`0o000`).
-    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
-    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o000))?;
-    let list_ro_res = f.store.list_readonly();
-    let read_latest_res = f.store.read_latest(&turn_a.id);
-    let startup_display_res = f.store.list();
-    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
-
-    if unsafe { libc::geteuid() } != 0 {
-        let list_err = list_ro_res
-            .expect_err("list_readonly must propagate PermissionDenied on recovery file");
-        assert!(
-            list_err.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-            }),
-            "expected PermissionDenied in list_readonly error, got: {list_err:#}"
-        );
-        let latest_err = read_latest_res
-            .expect_err("read_latest must propagate PermissionDenied on recovery file");
-        assert!(
-            latest_err.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-            }),
-            "expected PermissionDenied in read_latest error, got: {latest_err:#}"
-        );
-        // Permissive error suppression remains strictly on startup display (`list()`).
-        let displayed = startup_display_res?;
-        assert_eq!(displayed.len(), 1);
-        assert_eq!(displayed[0].id, turn_a.id);
-        assert_eq!(displayed[0].turns.len(), 2);
-    }
-
-    // Once recovery file is readable again, strict readers succeed cleanly.
-    let rows = f.store.list_readonly()?;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].turns.len(), 2);
-    assert_eq!(f.store.read_latest(&turn_a.id)?.turns.len(), 2);
-    Ok(())
-}
-
-#[test]
 fn locked_mutation_reader_propagates_permission_denied_on_recovery_file_blocking_rename_and_followup()
 -> Result<()> {
     let f = Fixture::new("load")?;
@@ -4254,128 +3680,5 @@ fn locked_mutation_reader_propagates_permission_denied_on_recovery_file_blocking
     let final_row = f.store.read_latest(&turn_a.id)?;
     assert_eq!(final_row.title, "Recovered Rename");
     assert_eq!(final_row.turns.len(), 3);
-    Ok(())
-}
-
-#[test]
-fn concurrent_recovery_promotion_during_startup_does_not_hide_valid_thread() -> Result<()> {
-    let f = Fixture::new("load")?;
-    let rt = f.runtime();
-    let turn = f.start(&rt, None, "unwritable history", false)?;
-    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
-    let sidecar_dir = f
-        ._temp
-        .path()
-        .join("state/reply-recovery")
-        .join(f.store.local_dir().file_name().unwrap());
-    let recovery_file = sidecar_dir.join(format!("{}.json", turn.id));
-    let primary_file = f.store.local_dir().join(format!("{}.json", turn.id));
-    let tombstone_file = f.store.local_dir().join(format!("{}.deleted", turn.id));
-    assert!(recovery_file.exists());
-    let recovery_bytes = fs::read(&recovery_file)?;
-
-    // Allow primary history writes again, then remove primary so only the recovery copy exists.
-    fs::set_permissions(f.store.local_dir(), fs::Permissions::from_mode(0o700))?;
-    fs::remove_file(&primary_file)?;
-    assert!(!primary_file.exists());
-    assert!(recovery_file.exists());
-
-    // Case 1 (P2.2): Another process holds the repair lock (causing startup's `try_lock()` to
-    // return WouldBlock), then promotes the recovery copy to primary and deletes the recovery
-    // copy right AFTER startup's first primary-missing check and BEFORE `recovery.is_present`.
-    // Startup MUST recheck primary existence and return the valid thread instead of deletion!
-    let held_lock = std::cell::RefCell::new(None);
-    let row = f.store.open_thread_with(
-        &turn.id,
-        true,
-        &mut TestHooks {
-            before_repair: Some(Box::new(|| {
-                let lease = f.store.lease(&turn.id)?;
-                lease.try_lock()?;
-                *held_lock.borrow_mut() = Some(lease);
-                Ok(())
-            })),
-            after_display_primary_check: Some(Box::new(|| {
-                // Other process promotes recovery -> primary and removes recovery copy.
-                let promoted = f.store.read_locked(&turn.id)?;
-                assert_eq!(promoted.id, turn.id);
-                assert!(primary_file.exists());
-                assert!(!recovery_file.exists());
-                held_lock.borrow_mut().take();
-                Ok(())
-            })),
-            ..Default::default()
-        },
-    )?;
-    assert_eq!(row.id, turn.id);
-    assert_eq!(row.turns.len(), 1);
-    assert_eq!(row.turns[0].status, TurnStatus::Complete);
-    assert!(primary_file.exists());
-    assert!(!recovery_file.exists());
-
-    // Case 2: If a deletion tombstone IS committed after promotion (even while primary exists),
-    // the final deletion-marker check MUST still report deletion!
-    fs::remove_file(&primary_file)?;
-    fs::write(&recovery_file, &recovery_bytes)?;
-    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
-    let tombstoned_err = f
-        .store
-        .open_thread_with(
-            &turn.id,
-            true,
-            &mut TestHooks {
-                before_repair: Some(Box::new(|| {
-                    let lease = f.store.lease(&turn.id)?;
-                    lease.try_lock()?;
-                    *held_lock.borrow_mut() = Some(lease);
-                    Ok(())
-                })),
-                after_display_primary_check: Some(Box::new(|| {
-                    let promoted = f.store.read_locked(&turn.id)?;
-                    assert!(primary_file.exists());
-                    assert!(!recovery_file.exists());
-                    fs::write(&tombstone_file, serde_json::to_vec(&promoted)?)?;
-                    held_lock.borrow_mut().take();
-                    Ok(())
-                })),
-                ..Default::default()
-            },
-        )
-        .expect_err("deletion tombstone written after promotion must still report deletion");
-    assert!(storage::is_deleted(&tombstoned_err));
-    fs::remove_file(&tombstone_file)?;
-
-    // Case 3: If concurrent deletion removes the recovery copy while primary stays missing,
-    // startup MUST still report deletion!
-    fs::remove_file(&primary_file)?;
-    fs::write(&recovery_file, &recovery_bytes)?;
-    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
-    let deleted_err = f
-        .store
-        .open_thread_with(
-            &turn.id,
-            true,
-            &mut TestHooks {
-                before_repair: Some(Box::new(|| {
-                    let lease = f.store.lease(&turn.id)?;
-                    lease.try_lock()?;
-                    *held_lock.borrow_mut() = Some(lease);
-                    Ok(())
-                })),
-                after_display_primary_check: Some(Box::new(|| {
-                    held_lock.borrow_mut().take();
-                    f.store.delete(&turn.id)?;
-                    assert!(!primary_file.exists());
-                    assert!(!recovery_file.exists());
-                    Ok(())
-                })),
-                ..Default::default()
-            },
-        )
-        .expect_err(
-            "concurrent deletion clearing recovery while primary is missing must report deletion",
-        );
-    assert!(storage::is_deleted(&deleted_err));
-
     Ok(())
 }

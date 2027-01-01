@@ -63,7 +63,7 @@ pub(super) fn write_private_durable(path: &Path, bytes: &[u8]) -> Result<()> {
     write_private_durable_with_sync(path, bytes, |dir| dir.sync_all())
 }
 
-pub(super) fn write_private_durable_with_sync(
+fn write_private_durable_with_sync(
     path: &Path,
     bytes: &[u8],
     sync_parent: impl FnOnce(&File) -> io::Result<()>,
@@ -138,12 +138,6 @@ pub(super) fn done_marker_path_for(log_path: &Path) -> Option<PathBuf> {
 
 pub(super) fn write_done_marker(done_path: &Path, completed_at_ms: u128) -> Result<()> {
     write_private_durable(done_path, completed_at_ms.to_string().as_bytes())
-}
-
-#[cfg(any(test, feature = "agent-test-support"))]
-pub(super) fn publish_done_marker_in(dir: &Path, turn: &str, completed_at_ms: u128) -> Result<()> {
-    let done_path = done_marker_path_in(dir, turn)?;
-    write_done_marker(&done_path, completed_at_ms)
 }
 
 pub(super) fn open_private_event_log(dir: &Path, path: &Path) -> io::Result<File> {
@@ -327,4 +321,33 @@ pub(super) fn log_finished_for_at_least(dir: &Path, turn_id: &str, grace: Durati
         }
     })
     .is_ok_and(|found| found && has_terminal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_private_durable_enforces_0600_and_rolls_back_on_parent_sync_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ok_path = dir.path().join("marker.done");
+        write_private_durable(&ok_path, b"12345")?;
+        assert_eq!(fs::read(&ok_path)?, b"12345");
+        assert_eq!(fs::symlink_metadata(&ok_path)?.mode() & 0o777, 0o600);
+
+        let rolled_back = dir.path().join("tombstone.deleted");
+        let mut existed_before_rollback = false;
+        let err = write_private_durable_with_sync(&rolled_back, b"row", |_parent| {
+            existed_before_rollback = rolled_back.exists();
+            Err(io::Error::other("injected parent dir sync failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("sync parent directory"));
+        assert!(existed_before_rollback);
+        assert!(
+            !rolled_back.exists(),
+            "un-synced file must be rolled back when parent dir sync fails"
+        );
+        Ok(())
+    }
 }
