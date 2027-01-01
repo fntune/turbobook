@@ -384,9 +384,7 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_delete = false;
-        self.pending_yank = false;
-        self.pending_fold = false;
+        self.clear_pending_chord();
         self.publish(
             false,
             Box::new(move |this, window, cx| {

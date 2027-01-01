@@ -2813,7 +2813,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use crate::agent_runtime::{ThreadStore, TurnStatus};
-        use crate::agent_ui::{LiveTurn, Project, ThreadId};
+        use crate::agent_ui::Project;
 
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
@@ -2841,11 +2841,13 @@ mod tests {
         let store = ThreadStore::open_hosted(&root, Path::new("/usr/bin/false")).unwrap();
         let project = cx.new(|_| {
             let mut p = Project::with_threads(root.clone(), vec![]);
-            let mut live = LiveTurn::fixture("turn-1", "Summarize");
-            live.status = TurnStatus::Complete;
-            live.text = "unsaved hosted reply".into();
-            live.unsaved = true;
-            p.live.insert(ThreadId("hosted-thread".into()), live);
+            p.insert_test_unsaved_hosted_reply(
+                "hosted-thread",
+                "turn-1",
+                "Summarize",
+                "unsaved hosted reply",
+                TurnStatus::Complete,
+            );
             p.set_test_store(store);
             p
         });
@@ -2875,7 +2877,7 @@ mod tests {
     #[gpui_kit::test]
     fn rename_delete_and_pristine_replace_guard_unsaved_hosted_replies(cx: &mut TestAppContext) {
         use crate::agent_runtime::{ThreadStore, TurnStatus};
-        use crate::agent_ui::{LiveTurn, Project, ThreadId};
+        use crate::agent_ui::Project;
 
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
@@ -2889,11 +2891,13 @@ mod tests {
             let store = ThreadStore::open_hosted(&root, Path::new("/usr/bin/false")).unwrap();
             cx.new(|_| {
                 let mut p = Project::with_threads(root.clone(), vec![]);
-                let mut live = LiveTurn::fixture("turn-1", "Analyze");
-                live.status = TurnStatus::Complete;
-                live.text = "important hosted reply".into();
-                live.unsaved = true;
-                p.live.insert(ThreadId("hosted-thread".into()), live);
+                p.insert_test_unsaved_hosted_reply(
+                    "hosted-thread",
+                    "turn-1",
+                    "Analyze",
+                    "important hosted reply",
+                    TurnStatus::Complete,
+                );
                 p.set_test_store(store);
                 p
             })

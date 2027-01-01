@@ -435,13 +435,6 @@ pub(crate) struct Notebook {
     pub editing_markdown: Option<String>,
     pub collapsed_cells: HashSet<String>,
     pub collapsed_outputs: HashSet<String>,
-    // INTEGRATOR_WIRE: remove these 3 bools once `agents/threads.rs:612-614` calls `self.clear_pending_chord()`.
-    #[allow(dead_code)]
-    pub pending_delete: bool,
-    #[allow(dead_code)]
-    pub pending_yank: bool,
-    #[allow(dead_code)]
-    pub pending_fold: bool,
     pub(crate) controls: keys::Controls,
     font_size: Pixels,
     viewport_width: Pixels,
@@ -462,8 +455,6 @@ pub(crate) struct Notebook {
     publishing: bool,
     after_publish: Option<PublishedAction>,
     pending_replacements: VecDeque<PendingCellReplacement>,
-    // INTEGRATOR_WIRE: remove once `agents/close_guard.rs` calls `is_closing()` / `set_close_prompting()`.
-    closing: bool,
     close: CloseWorkflow,
     recovering: bool,
     _prefs_observer: Subscription,
@@ -662,9 +653,6 @@ impl Notebook {
             editing_markdown: None,
             collapsed_cells: HashSet::new(),
             collapsed_outputs: HashSet::new(),
-            pending_delete: false,
-            pending_yank: false,
-            pending_fold: false,
             controls: keys::Controls::default(),
             font_size: crate::preferences::FontSize::current(cx).px(),
             viewport_width: px(0.),
@@ -687,7 +675,6 @@ impl Notebook {
             publishing: false,
             after_publish: None,
             pending_replacements: VecDeque::new(),
-            closing: false,
             close: CloseWorkflow::default(),
             recovering: false,
             _prefs_observer,
@@ -8700,7 +8687,7 @@ impl Notebook {
     }
 
     pub(crate) fn is_closing(&self) -> bool {
-        self.closing || self.close.is_prompting()
+        self.close.is_prompting()
     }
 
     pub(crate) fn set_close_prompting(&mut self, active: bool) {

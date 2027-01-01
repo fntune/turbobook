@@ -30,14 +30,14 @@ impl Notebook {
                 leave(self, window, cx);
                 return;
             };
-            self.closing = true;
+            self.set_close_prompting(true);
             let verify = project_entity.update(cx, |project, cx| {
                 project.persist_and_verify_unsaved_replies(cx)
             });
             cx.spawn_in(window, async move |weak, cx| {
                 let outcome = verify.await;
                 let _ = weak.update_in(cx, |notebook, window, cx| {
-                    notebook.closing = false;
+                    notebook.set_close_prompting(false);
                     let remaining_project = notebook.last_agent_project(window, cx);
                     if outcome == CloseVerification::PromptUser
                         && remaining_project.is_some_and(Project::has_unsaved_hosted_replies)
@@ -61,7 +61,7 @@ impl Notebook {
             leave(self, window, cx);
             return;
         };
-        self.closing = true;
+        self.set_close_prompting(true);
         let retry = store.clone();
         let job = cx.background_spawn(async move { retry.protect_replies() });
         cx.spawn_in(window, async move |weak, cx| {
@@ -69,7 +69,7 @@ impl Notebook {
                 eprintln!("Turbobook could not save the agent reply: {error:#}");
             }
             let _ = weak.update_in(cx, |notebook, window, cx| {
-                notebook.closing = false;
+                notebook.set_close_prompting(false);
                 if notebook.last_agent_project(window, cx).is_some()
                     && store.has_unprotected_replies()
                 {
@@ -98,7 +98,7 @@ impl Notebook {
         cx: &mut Context<Self>,
         leave: LeaveAction,
     ) {
-        self.closing = true;
+        self.set_close_prompting(true);
         let detail = if copied {
             "Copied the reply text to the clipboard. Try to save again or keep this project open."
         } else {
@@ -114,7 +114,7 @@ impl Notebook {
         cx.spawn_in(window, async move |weak, cx| {
             let answer = answer.await;
             let _ = weak.update_in(cx, |notebook, window, cx| {
-                notebook.closing = false;
+                notebook.set_close_prompting(false);
                 match answer {
                     Ok(0) => notebook.check_agent_before_leaving(window, cx, leave),
                     Ok(1) => {
@@ -152,7 +152,7 @@ impl Notebook {
         });
         let count = UnsavedHostedReplyVersion::distinct_count(&confirmed);
         let plural = count > 1;
-        self.closing = true;
+        self.set_close_prompting(true);
         let title = if plural {
             format!("Could not save {count} agent replies")
         } else {
@@ -183,7 +183,7 @@ impl Notebook {
         cx.spawn_in(window, async move |weak, cx| {
             let answer = answer.await;
             let _ = weak.update_in(cx, |notebook, window, cx| {
-                notebook.closing = false;
+                notebook.set_close_prompting(false);
                 match answer {
                     Ok(0) => notebook.check_agent_before_leaving(window, cx, leave),
                     Ok(1) if !copied => {

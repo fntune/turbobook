@@ -360,7 +360,7 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.agents.project == project || self.closing {
+        if self.agents.project == project || self.is_closing() {
             return;
         }
         self.check_agent_before_leaving(

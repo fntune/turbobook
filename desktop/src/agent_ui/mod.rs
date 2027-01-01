@@ -317,11 +317,6 @@ impl Project {
     }
 
     pub fn has_unsaved_hosted_replies(&self) -> bool {
-        // INTEGRATOR_WIRE: migrate workspace.rs:2750,2798 to insert_test_unsaved_hosted_reply and delete this #[cfg(test)] check
-        #[cfg(test)]
-        if self.live.values().any(|turn| turn.unsaved) {
-            return true;
-        }
         !self.unsaved.is_empty()
     }
 
@@ -6687,7 +6682,7 @@ else:
                 .get(&target)
                 .expect("rejoin_host_turns must automatically attach to running Turn B");
             assert_eq!(live_b.id.as_str(), turn_b_id.as_str());
-            assert_eq!(live_b.status, TurnStatus::Running);
+            assert_eq!(*live_b.status(), TurnStatus::Running);
             assert!(live_b.observer_generation > obs_a_gen);
             live_b.observer_generation
         });

@@ -75,13 +75,6 @@ pub(crate) struct LiveTurn {
     pub provider: Option<ProviderProgress>,
     pub links: Vec<NotebookLink>,
     pub state: HostedTurnState,
-    // INTEGRATOR_WIRE: migrate workspace.rs:2750,2798 to insert_test_unsaved_hosted_reply and delete this #[cfg(test)] shim
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub status: TurnStatus,
-    // INTEGRATOR_WIRE: migrate workspace.rs:2750,2798 to insert_test_unsaved_hosted_reply and delete this #[cfg(test)] shim
-    #[cfg(test)]
-    pub unsaved: bool,
 }
 
 impl LiveTurn {
@@ -139,10 +132,6 @@ impl LiveTurn {
             provider: None,
             links: Vec::new(),
             state,
-            #[cfg(test)]
-            status: TurnStatus::Running,
-            #[cfg(test)]
-            unsaved: false,
         }
     }
 
