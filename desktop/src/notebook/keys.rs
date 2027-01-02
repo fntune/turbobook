@@ -472,7 +472,7 @@ impl Notebook {
             if !index.waiting.is_empty() {
                 return "Queued";
             }
-            if let Some(run) = index.latest.as_ref().and_then(|r| self.runs.get(r)) {
+            if let Some(run) = self.latest_visible_run_for_cell(id) {
                 match run.run.outcome {
                     None => return "Running",
                     Some(Outcome::Failed) => return "Error",

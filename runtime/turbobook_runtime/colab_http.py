@@ -915,6 +915,15 @@ def _extract_token_from_json(raw_obj: dict[str, Any], source_name: str, *, save_
         return str(ref["access_token"]), _token_meta(source_name, upd.get("scopes"), acct)
     raise RuntimeError(f"The saved {source_name} credential has no usable access token. Sign in again.")
 
+def _iso_utc(ts: float) -> str:
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _save_colab_cli_keyring(upd: dict[str, Any]) -> None:
+    payload = {k: v for k, v in upd.items() if k != "access_token"}
+    if isinstance(payload.get("expiry"), (int, float)) and not isinstance(payload["expiry"], bool):
+        payload["expiry"] = _iso_utc(float(payload["expiry"]))
+    _write_keyring_secret(*_KEYRING_CLI, json.dumps(payload))
+
 def _resolve_colab_cli_token():
     _check_deadline()
     if google_colab is not None:
@@ -925,9 +934,17 @@ def _resolve_colab_cli_token():
         _check_deadline()
         if raw is not None:
             info = _parse_saved_oauth(raw, COLAB_CLI_SOURCE)
+            repaired = False
+            raw_exp = info.get("expiry")
+            if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool):
+                try:
+                    info = {**info, "expiry": _iso_utc(float(raw_exp))}
+                    repaired = True
+                except (OverflowError, OSError, ValueError):
+                    raise RuntimeError("The saved Colab CLI credential is invalid. Sign in with `colab sessions`.") from None
             try:
                 login = Credentials.from_authorized_user_info(info)
-            except (TypeError, ValueError):
+            except (AttributeError, TypeError, ValueError):
                 raise RuntimeError("The saved Colab CLI credential is invalid. Sign in with `colab sessions`.") from None
             if not login.valid:
                 _check_deadline()
@@ -940,12 +957,21 @@ def _resolve_colab_cli_token():
                 _check_deadline()
                 keyring.set_password(*_KEYRING_CLI, login.to_json())
                 _check_deadline()
+            elif repaired:
+                _check_deadline()
+                try:
+                    keyring.set_password(*_KEYRING_CLI, login.to_json())
+                except TimeoutError:
+                    raise
+                except (NoKeyringError, OSError):
+                    pass
+                _check_deadline()
             return login.token, _token_meta(COLAB_CLI_SOURCE, login.scopes, login.account)
     else:
         raw = _read_keyring_secret(*_KEYRING_CLI)
         _check_deadline()
         if raw is not None:
-            return _extract_token_from_json(_parse_saved_oauth(raw, COLAB_CLI_SOURCE, allow_plaintext=True), COLAB_CLI_SOURCE, save_fn=lambda upd: _write_keyring_secret(*_KEYRING_CLI, json.dumps(upd)))
+            return _extract_token_from_json(_parse_saved_oauth(raw, COLAB_CLI_SOURCE, allow_plaintext=True), COLAB_CLI_SOURCE, save_fn=_save_colab_cli_keyring)
     legacy_file = os.environ.get("TURBOBOOK_COLAB_CLI_TOKEN_FILE")
     legacy, source = Path(legacy_file) if legacy_file else Path.home() / ".config" / "colab-cli" / "token.json", "google-colab-cli (file)"
     raw = _read_oauth_file(legacy, source, required=bool(legacy_file))

@@ -7757,3 +7757,145 @@ fn four_consecutive_status_probe_failures_trigger_fresh_subscription_recovery_an
     .unwrap();
     let _ = server.join();
 }
+
+#[gpui_kit::test]
+fn clear_outputs_hides_failed_run_summary_and_status_across_events_and_reopen(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = state(1, "import torch");
+        snap.id = "sess-clear-failed".into();
+        snap.cells[0].result_revision = Some(1);
+        snap.cells[0].result_actor = Some(sample_actor("mac-actor"));
+        book.receive(snap, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            book.cell_outputs.insert(
+                "cell".into(),
+                OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "cell".into(),
+                        generation: 1,
+                    },
+                    count: 1,
+                },
+            );
+            let mut failed_run = sample_run_state("run-failed", "cell", 1, Some(0));
+            failed_run.outcome = Some(turbobook::protocol::Outcome::Failed);
+            book.upsert_run(failed_run, false);
+            assert!(book.latest_visible_run_for_cell("cell").is_some());
+            assert_eq!(book.result_status("cell"), "Error");
+
+            // 1. Single-cell ClearOutputs hides both output range and Failed summary.
+            let mut cleared = sample_cell_state("cell", 1, "import torch");
+            cleared.result_revision = None;
+            cleared.result_actor = None;
+            cleared.outputs = OutputRange {
+                owner: OutputOwner::Cell {
+                    id: "cell".into(),
+                    generation: 2,
+                },
+                count: 0,
+            };
+            book.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-clear-failed".into(),
+                        sequence: 2,
+                    },
+                    kind: "outputs_cleared".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Upsert {
+                        index: 0,
+                        cell: cleared,
+                    }),
+                    run: None,
+                    edit: None,
+                },
+                w,
+                cx,
+            );
+            assert!(book.latest_visible_run_for_cell("cell").is_none());
+            assert_eq!(book.current_cell_output_range("cell"), None);
+            assert_eq!(book.result_status("cell"), "No output");
+
+            // 2. Reopening / fresh Projection on the cleared cell still hides the historical failed run.
+            let mut reopened_cell = sample_cell_state("cell", 1, "import torch");
+            reopened_cell.result_revision = None;
+            reopened_cell.result_actor = None;
+            reopened_cell.outputs.count = 0;
+            let mut failed_run = sample_run_state("run-failed", "cell", 1, Some(0));
+            failed_run.outcome = Some(turbobook::protocol::Outcome::Failed);
+            let mut reopened =
+                sample_projection("sess-clear-failed-reopened", 3, vec![reopened_cell]);
+            reopened.runs.push(failed_run);
+            book.project_with_reconnect_at_epoch(reopened, false, 1, w, cx);
+            assert!(book.latest_visible_run_for_cell("cell").is_none());
+            assert_eq!(book.result_status("cell"), "No output");
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn inline_view_change_hides_mac_edits_and_shows_external_edits(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(state(1, "import torch"), w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            // 1. User's own Mac app edit must NOT show inline "View change".
+            book.record_edit(turbobook::protocol::EditRef {
+                id: "edit-mac-1".into(),
+                cell: "cell".into(),
+                actor: turbobook::protocol::Actor {
+                    id: "mac-editor".into(),
+                    kind: turbobook::protocol::ActorKind::Mac,
+                },
+                kind: turbobook::protocol::EditKind::Add,
+                before_revision: None,
+                after_revision: Some(1),
+            });
+            assert!(book.render_edits("cell", w, cx).is_none());
+
+            // 2. External/agent edit shows inline "View change".
+            book.record_edit(turbobook::protocol::EditRef {
+                id: "edit-agent-2".into(),
+                cell: "cell".into(),
+                actor: turbobook::protocol::Actor {
+                    id: "agent:codex@codex".into(),
+                    kind: turbobook::protocol::ActorKind::Cli,
+                },
+                kind: turbobook::protocol::EditKind::Edit,
+                before_revision: Some(1),
+                after_revision: Some(2),
+            });
+            assert!(book.render_edits("cell", w, cx).is_some());
+
+            // 3. Subsequent Mac edit supersedes the agent edit and hides inline "View change".
+            book.record_edit(turbobook::protocol::EditRef {
+                id: "edit-mac-3".into(),
+                cell: "cell".into(),
+                actor: turbobook::protocol::Actor {
+                    id: "mac-editor".into(),
+                    kind: turbobook::protocol::ActorKind::Mac,
+                },
+                kind: turbobook::protocol::EditKind::Edit,
+                before_revision: Some(2),
+                after_revision: Some(3),
+            });
+            assert!(book.render_edits("cell", w, cx).is_none());
+        })
+        .unwrap();
+}

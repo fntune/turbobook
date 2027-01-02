@@ -367,7 +367,12 @@ impl Notebook {
                     .into_any_element(),
             );
         }
-        let id = e.latest.get(cell)?.clone();
+        let id = e.latest.get(cell)?;
+        let edit = e.entries.iter().find(|entry| entry.id == *id)?;
+        if edit.actor.kind == ActorKind::Mac {
+            return None;
+        }
+        let id = id.clone();
         Some(
             row()
                 .child(action(
