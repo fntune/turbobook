@@ -624,7 +624,7 @@ fn cli_drive_sync_exits_2_on_committed_with_error_and_0_on_synced() {
     let listener = UnixListener::bind(&sock_path).unwrap();
 
     let outcome = turbobook::drive::DriveSyncOutcome {
-        action: "pulled".into(),
+        action: turbobook::drive::DriveSyncAction::Pulled,
         conflict: false,
         local_path: work_dir.join("demo.ipynb"),
         drive: turbobook::drive::DriveSyncMeta {

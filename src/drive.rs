@@ -131,17 +131,6 @@ impl PartialEq<str> for DriveSyncAction {
     }
 }
 
-impl From<&str> for DriveSyncAction {
-    fn from(value: &str) -> Self {
-        match value {
-            "pushed" => Self::Pushed,
-            "pulled" => Self::Pulled,
-            "conflict" => Self::Conflict,
-            other => panic!("unknown DriveSyncAction: {other:?}"),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DriveSyncOutcome {
     pub action: DriveSyncAction,
@@ -337,7 +326,7 @@ pub fn load_manifest(local_path: &Path) -> Result<Option<DriveSyncManifest>> {
     Ok(Some(manifest))
 }
 
-fn lock_manifest(local_path: &Path) -> Result<(PathBuf, fs::File)> {
+fn lock_manifest(local_path: &Path) -> Result<(PathBuf, storage::FileLock)> {
     let path = manifest_path_for(local_path).with_context(|| {
         format!(
             "cannot derive Drive manifest path for {}",
@@ -353,14 +342,14 @@ fn lock_manifest(local_path: &Path) -> Result<(PathBuf, fs::File)> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let lock = storage::lock(&lock_path)?;
+    let lock = storage::lock_guard(&lock_path)?;
     Ok((path, lock))
 }
 
 fn write_manifest_with_guard(
     manifest_path: &Path,
     manifest: &DriveSyncManifest,
-    _lock: &fs::File,
+    _lock: &storage::FileLock,
 ) -> Result<()> {
     let mut sanitized = manifest.clone();
     sanitized.web_view_link = sanitized
@@ -372,7 +361,7 @@ fn write_manifest_with_guard(
 
 fn read_manifest_with_guard(
     manifest_path: &Path,
-    _lock: &fs::File,
+    _lock: &storage::FileLock,
 ) -> Result<Option<DriveSyncManifest>> {
     let Some(mut manifest): Option<DriveSyncManifest> = storage::read_optional(manifest_path)?
     else {
@@ -465,7 +454,7 @@ fn verify_manifest_linked_with_guard(
     local_path: &Path,
     expected_file_id: &str,
     allow_missing: bool,
-    _lock: &fs::File,
+    _lock: &storage::FileLock,
 ) -> Result<()> {
     match storage::read_optional::<DriveSyncManifest>(manifest_path) {
         Ok(Some(current)) if current.file_id == expected_file_id => Ok(()),
@@ -619,7 +608,7 @@ fn ensure_open_destination_safe_locked(
     abs_path: &Path,
     manifest_path: &Path,
     expected_file_id: &str,
-    manifest_lock: &fs::File,
+    manifest_lock: &storage::FileLock,
 ) -> Result<Option<String>> {
     if ipc::lookup_live_session_id(runtime_root, abs_path)?.is_some() {
         return Err(open_destination_open_error(abs_path));
@@ -2673,7 +2662,7 @@ mod tests {
         );
 
         // `save_manifest` serializes through `manifest_lock_path_for`.
-        let held_lock = storage::lock(&manifest_lock_path_for(&nb_path).expect("lock path"))?;
+        let held_lock = storage::lock_guard(&manifest_lock_path_for(&nb_path).expect("lock path"))?;
         let nb_for_thread = nb_path.clone();
         let updated_b = DriveSyncManifest {
             head_revision_id: Some("rev-b2".into()),

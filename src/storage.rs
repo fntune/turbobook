@@ -963,7 +963,7 @@ pub(crate) fn lock_guard_with_deadline(
     lock_with_deadline(path, deadline).map(FileLock)
 }
 
-pub(crate) fn lock(path: &Path) -> Result<File> {
+fn lock(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -975,7 +975,7 @@ pub(crate) fn lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub(crate) fn lock_with_deadline(path: &Path, deadline: std::time::Instant) -> Result<File> {
+fn lock_with_deadline(path: &Path, deadline: std::time::Instant) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)

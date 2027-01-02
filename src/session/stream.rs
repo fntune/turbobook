@@ -1,5 +1,5 @@
 use super::{Fault, Message, Session};
-use crate::{client, protocol::*, storage::StoredCell};
+use crate::{ipc, protocol::*, storage::StoredCell};
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{
@@ -53,7 +53,7 @@ impl Batch {
             }
             Self::Resumed(cursor) => {
                 let sequence = cursor.sequence;
-                client::send(stream, &SubscriptionFrame::Resumed(cursor))?;
+                ipc::send(stream, &SubscriptionFrame::Resumed(cursor))?;
                 Ok(sequence)
             }
         }
@@ -78,7 +78,7 @@ impl<'a> ProjectionWriter<'a> {
     }
 
     fn send_chunk(&mut self) -> Result<()> {
-        client::send(
+        ipc::send(
             self.stream,
             &SubscriptionFrame::ProjectionChunk(STANDARD.encode(&self.bytes)),
         )?;
@@ -89,7 +89,7 @@ impl<'a> ProjectionWriter<'a> {
     fn finish(mut self) -> Result<()> {
         if self.fragmented {
             self.send_chunk()?;
-            client::send(self.stream, &SubscriptionFrame::ProjectionEnd)
+            ipc::send(self.stream, &SubscriptionFrame::ProjectionEnd)
         } else {
             self.bytes.push(b'\n');
             self.stream.write_all(&self.bytes)?;
@@ -102,7 +102,7 @@ impl Write for ProjectionWriter<'_> {
     fn write(&mut self, source: &[u8]) -> io::Result<usize> {
         if self.bytes.len() == PROJECTION_CHUNK_BYTES && !source.is_empty() {
             if !self.fragmented {
-                client::send(
+                ipc::send(
                     self.stream,
                     &SubscriptionFrame::ProjectionStart(self.cursor.clone()),
                 )
@@ -131,7 +131,7 @@ pub(super) struct Replay {
 impl Replay {
     pub(super) fn record(&mut self, change: SessionChange) {
         let sequence = change.cursor.sequence;
-        match client::encode_with_limit(
+        match ipc::encode_with_limit(
             &SubscriptionFrame::Change(Box::new(change)),
             MAX_REPLAY_BYTES,
         ) {
@@ -714,7 +714,7 @@ fn preview_outputs(outputs: &[Output], limit: usize) -> Vec<OutputPreview> {
                     .data
                     .values()
                     .any(|text| text.len() >= MAX_PREVIEW_BYTES);
-            if !oversized && client::encoded_size(output, MAX_PREVIEW_BYTES).is_ok() {
+            if !oversized && ipc::encoded_size(output, MAX_PREVIEW_BYTES).is_ok() {
                 return OutputPreview::Complete {
                     output: output.clone(),
                 };
@@ -827,7 +827,7 @@ mod tests {
             );
             Batch::Resumed(next).write(&mut writer)
         });
-        let mut reading = client::SessionSubscription::from_stream(reader);
+        let mut reading = crate::client::SessionSubscription::from_stream(reader);
         let Some(StreamFrame::Projection(projection)) = reading.recv()? else {
             anyhow::bail!("expected a complete projection");
         };

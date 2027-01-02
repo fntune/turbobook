@@ -1485,7 +1485,7 @@ mod tests {
     #[test]
     fn drive_sync_committed_with_error_round_trips_and_checked_maps_to_refusal() {
         let outcome = crate::drive::DriveSyncOutcome {
-            action: "pulled".into(),
+            action: crate::drive::DriveSyncAction::Pulled,
             conflict: false,
             local_path: PathBuf::from("/tmp/demo.ipynb"),
             drive: crate::drive::DriveSyncMeta {

@@ -932,7 +932,7 @@ fn structural_undo_redo_preserve_output_generations_result_revisions_and_previou
     let saved_empty = s_empty.notebook.clone();
 
     let fake_outcome = crate::drive::DriveSyncOutcome {
-        action: "pulled".into(),
+        action: crate::drive::DriveSyncAction::Pulled,
         conflict: false,
         local_path: nb_empty,
         drive: crate::drive::DriveSyncMeta {

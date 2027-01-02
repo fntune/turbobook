@@ -4,7 +4,6 @@ use crate::{protocol::Lifetime, python::find_python_candidate, storage};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    fs::File,
     io::{self, BufRead, Read, Write},
     os::unix::{ffi::OsStrExt, net::UnixStream},
     path::{Path, PathBuf},
@@ -174,8 +173,8 @@ pub(crate) fn root() -> Result<PathBuf> {
     Ok(root)
 }
 
-pub(crate) fn registry_lock(root: &Path) -> Result<File> {
-    storage::lock(&root.join("registry.lock"))
+pub(crate) fn registry_lock(root: &Path) -> Result<storage::FileLock> {
+    storage::lock_guard(&root.join("registry.lock"))
 }
 
 pub(crate) fn binding(root: &Path, path: &Path) -> PathBuf {

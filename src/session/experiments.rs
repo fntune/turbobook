@@ -1,5 +1,5 @@
 use crate::{
-    client,
+    ipc,
     protocol::{ExperimentEvidence, ExperimentRef, Run},
     storage::{self, Notebook},
 };
@@ -98,7 +98,7 @@ impl<'a> History<'a> {
             session,
             run,
         };
-        let bytes = client::encode_with_limit(&receipt, MAX_RECEIPT_BYTES)
+        let bytes = ipc::encode_with_limit(&receipt, MAX_RECEIPT_BYTES)
             .context("encode experiment receipt within the 16 MiB limit")?;
         self.create_directories()?;
         storage::write_atomic(&self.path(&run.id), &bytes)

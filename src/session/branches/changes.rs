@@ -63,7 +63,7 @@ impl Session {
         // A closing peer can disappear at any time. On reconnect a full projection
         // already reloads the catalog. Keep delivery off the session's event loop.
         thread::spawn(move || {
-            let message = client::encode(&Envelope {
+            let message = ipc::encode(&Envelope {
                 version: 1,
                 actor: "branch-server".into(),
                 request: Request::BranchCatalogChanged { family },
@@ -73,7 +73,7 @@ impl Session {
                 let id = match peer {
                     Peer::Notebook(path) => {
                         let Ok(Some(id)) =
-                            storage::read_optional::<String>(&client::binding(&root, &path))
+                            storage::read_optional::<String>(&ipc::binding(&root, &path))
                         else {
                             continue;
                         };
@@ -84,13 +84,13 @@ impl Session {
                 // Keep the socket open until the peer accepts the message. Closing
                 // immediately after the write can lose the notification on macOS.
                 if executions::valid_id(&id)
-                    && let Ok(mut socket) = UnixStream::connect(client::session_socket(&root, &id))
+                    && let Ok(mut socket) = UnixStream::connect(ipc::session_socket(&root, &id))
                     && socket
                         .set_read_timeout(Some(Duration::from_secs(1)))
                         .is_ok()
                     && socket.write_all(&message).is_ok()
                 {
-                    let _ = client::receive::<Reply>(&mut BufReader::new(socket));
+                    let _ = ipc::receive::<Reply>(&mut BufReader::new(socket));
                 }
             }
         });

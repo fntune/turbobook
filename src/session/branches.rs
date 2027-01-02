@@ -480,7 +480,7 @@ pub(super) struct Branch {
     notice: Option<String>,
     changes: Option<changes::CatalogChange>,
     preview: Option<Preview>,
-    lease: Option<File>,
+    lease: Option<storage::FileLock>,
     queue_cleanup_pending: bool,
     active_point_ops: HashMap<String, ActivePointOp>,
     deferred: DeferredCatalogQueue,
@@ -1499,11 +1499,9 @@ impl Session {
                     info.session = Some(self.config.id.clone());
                     info.compute = label(&self.supervisor.backend);
                 } else if let Some(path) = &info.path {
-                    info.session = storage::read_optional::<String>(&client::binding(
-                        &self.config.root,
-                        path,
-                    ))?
-                    .filter(|id| session_socket_alive(&self.config.root, id));
+                    info.session =
+                        storage::read_optional::<String>(&ipc::binding(&self.config.root, path))?
+                            .filter(|id| session_socket_alive(&self.config.root, id));
                 }
                 if info.parent.is_some() {
                     info.available &= self.available(family.inputs(&info.id)?);
@@ -1903,6 +1901,20 @@ impl Session {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Branch {
+    pub(super) fn has_deferred_download_clear(&self, id: &str) -> bool {
+        self.deferred.download_clears.iter().any(|(cp, _)| cp == id)
+    }
+
+    pub(super) fn has_deferred_download_cleanup(&self, id: &str) -> bool {
+        self.deferred
+            .download_cleanups
+            .iter()
+            .any(|(cp, _)| cp == id)
     }
 }
 

@@ -1825,3 +1825,803 @@ fn failed_capture_publication_and_remote_receipts_complete_without_blocking_on_l
     let fam_final: Value = storage::read_optional(&family_path).unwrap().unwrap();
     assert!(fam_final["points"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn failed_download_verification_under_held_catalog_lock_schedules_both_deferred_cleanup_sets() {
+    let dir = tempfile::tempdir().unwrap();
+    let nb_path = dir.path().join("dl_verify_defer.tb");
+    storage::write_notebook(
+        &nb_path,
+        &mut Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        },
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel();
+    let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+    session.init_family().unwrap();
+
+    let cp_id = "b2000000000000000000000000000001";
+    let op_id = "op-dl-verify-fail";
+    session.supervisor.backend = colab_backend("dl-verify-rt");
+
+    let dl_dir = session.branch.data().join(cp_id);
+    let (manifest_sha, _) =
+        write_verified_checkpoint_dir(&dl_dir, cp_id, br#"{"kind":"python","value":42}"#);
+    let sid = session.config.id.clone();
+    let (family_path, _) = seed_colab_checkpoint(
+        &mut session,
+        cp_id,
+        "dl-verify-rt",
+        false,
+        Some(serde_json::json!({
+            "kind": "downloading",
+            "session": sid,
+            "unresolved": false,
+            "op_id": op_id
+        })),
+    );
+    let mut raw_family: Value = storage::read_optional(&family_path).unwrap().unwrap();
+    raw_family["points"][0]["manifest"] = Value::String(manifest_sha);
+    storage::write_json(&family_path, &raw_family).unwrap();
+
+    // Queue a helper thread on `family.lock` during the post-persist sync fault so the
+    // post-replace verification read fails deterministically past `deadline`.
+    let lock_path = branch_dir(&session).join("family.lock");
+    let (trigger_tx, trigger_rx) = mpsc::channel::<()>();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let holder = thread::spawn(move || {
+        trigger_rx.recv().unwrap();
+        let _ = entered_tx.send(());
+        let _held = storage::lock_guard(&lock_path).unwrap();
+        let _ = release_rx.recv();
+    });
+    let deadline = Instant::now() + Duration::from_millis(150);
+    storage::inject_post_persist_sync_fault_with_hook(family_path.clone(), move || {
+        let _ = trigger_tx.send(());
+        let _ = entered_rx.recv();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep((remaining + Duration::from_millis(25)).max(Duration::from_millis(60)));
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let reply = session.finish_async_download(
+        cp_id,
+        Some(op_id),
+        serde_json::json!({"checkpoint_id": cp_id}),
+        None,
+        Some(deadline),
+    );
+    assert!(matches!(reply, Reply::Error { .. }), "{reply:?}");
+    assert!(session.branch.has_deferred_download_clear(cp_id));
+    assert!(session.branch.has_deferred_download_cleanup(cp_id));
+
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+
+    // Once unlocked, reconciliation observes `downloaded: true`, preserves data, and clears both sets.
+    session
+        .branch
+        .reconcile_deferred_ops(&session.config.id, None)
+        .unwrap();
+    assert!(!session.branch.has_deferred_download_clear(cp_id));
+    assert!(!session.branch.has_deferred_download_cleanup(cp_id));
+    assert!(dl_dir.join("0.json").is_file() && dl_dir.join("manifest.json").is_file());
+}
+
+#[test]
+fn deferred_download_cleanup_preserves_other_sessions_completed_data_and_cleans_uncommitted_on_unlock()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let nb_path = dir.path().join("dl_defer_cleanup.tb");
+    storage::write_notebook(
+        &nb_path,
+        &mut Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        },
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel();
+    let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+    session.init_family().unwrap();
+    session.supervisor.backend = colab_backend("dl-defer-rt");
+
+    let fdir = branch_dir(&session);
+    let family_path = fdir.join("family.json");
+    let family_lock_path = fdir.join("family.lock");
+    let budget_lock_path = fdir.parent().unwrap().join("budget.lock");
+    let sid = session.config.id.clone();
+
+    let cp_other = "b1111111111111111111111111111111";
+    let cp_cap = "a1111111111111111111111111111111";
+    let cp_dl = "a2222222222222222222222222222222";
+    let cp_late = "a3333333333333333333333333333333";
+    let cp_del = "a4444444444444444444444444444444";
+
+    for (cp, pending) in [
+        (
+            cp_other,
+            serde_json::json!({"kind": "downloading", "session": sid, "unresolved": false}),
+        ),
+        (
+            cp_dl,
+            serde_json::json!({"kind": "downloading", "session": sid, "unresolved": false}),
+        ),
+        (
+            cp_late,
+            serde_json::json!({"kind": "downloading", "session": sid, "unresolved": false}),
+        ),
+        (
+            cp_del,
+            serde_json::json!({"kind": "deleting", "session": sid, "unresolved": true}),
+        ),
+    ] {
+        seed_colab_checkpoint(&mut session, cp, "dl-defer-rt", false, Some(pending));
+    }
+    session.branch.mark_unresolved_delete(cp_del);
+
+    // 1. Capture publication under held `budget.lock` respects `op_deadline` and retains remote cleanup.
+    {
+        let _held_budget = storage::lock_guard(&budget_lock_path).unwrap();
+        let t0 = Instant::now();
+        let cap_reply = session.finish_async_capture(
+            branches::PendingCapture {
+                checkpoint_id: cp_cap.into(),
+                cell: session.notebook.cells[0].id.clone(),
+                run: "run-1".into(),
+                names: vec!["x".into()],
+                frozen_cells: session.notebook.cells.clone(),
+                parent_hash: "e".repeat(64),
+                backend: colab_backend("dl-defer-rt"),
+                review: None,
+            },
+            serde_json::json!({
+                "checkpoint_id": cp_cap,
+                "manifest_sha256": "f".repeat(64),
+                "size_bytes": 64
+            }),
+            None,
+            Some(Instant::now() + Duration::from_millis(70)),
+        );
+        assert!(t0.elapsed() < Duration::from_millis(600));
+        assert!(matches!(
+            cap_reply,
+            Reply::Error {
+                ref code,
+                cause: Some(ErrorCause::Disconnected),
+                ..
+            } if code == "unavailable"
+        ));
+        assert!(session.remote_cleanups.has_dirty() || session.remote_cleanups.has_synced());
+    }
+    session.flush_deferred_local_work_nonblocking();
+    assert!(
+        session
+            .branch
+            .load_remote_capture_cleanups()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.checkpoint_id == cp_cap)
+    );
+
+    // 2. Under held `family.lock`:
+    //    - Another session completes `cp_other` (`downloaded: true`, `pending_op: null`);
+    //    - Live session fails to commit `cp_other` and `cp_dl`, plus handles expired `cp_late` download
+    //      and expired `cp_del` delete error without blocking or removing dirs without lock ownership.
+    let other_dir = session.branch.data().join(cp_other);
+    fs::create_dir_all(&other_dir).unwrap();
+    let other_payload = other_dir.join("checkpoint.bin");
+    fs::write(&other_payload, b"session-2-completed-payload").unwrap();
+
+    let dl_dir = session.branch.data().join(cp_dl);
+    fs::create_dir_all(&dl_dir).unwrap();
+    fs::write(dl_dir.join("data.bin"), b"partial").unwrap();
+
+    let late_dir = session.branch.data().join(cp_late);
+    fs::create_dir_all(&late_dir).unwrap();
+    fs::write(late_dir.join("late.bin"), b"late-bytes").unwrap();
+
+    let held_family = storage::lock_guard(&family_lock_path).unwrap();
+    let mut fam: Value = storage::read_optional(&family_path).unwrap().unwrap();
+    let other_pt = fam["points"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["info"]["id"] == cp_other)
+        .unwrap();
+    other_pt["info"]["downloaded"] = Value::Bool(true);
+    other_pt["pending_op"] = Value::Null;
+    storage::write_json(&family_path, &fam).unwrap();
+
+    assert!(!session.stop);
+    let other_reply = session.finish_async_download(
+        cp_other,
+        None,
+        serde_json::json!({"checkpoint_id": cp_other}),
+        None,
+        Some(Instant::now() + Duration::from_millis(50)),
+    );
+    assert!(matches!(
+        other_reply,
+        Reply::Error {
+            ref code,
+            cause: Some(ErrorCause::Disconnected),
+            ..
+        } if code == "unavailable"
+    ));
+    assert_eq!(
+        fs::read(&other_payload).unwrap(),
+        b"session-2-completed-payload"
+    );
+
+    let t1 = Instant::now();
+    let dl_reply = session.finish_async_download(
+        cp_dl,
+        None,
+        serde_json::json!({"checkpoint_id": cp_dl}),
+        None,
+        Some(Instant::now() + Duration::from_millis(70)),
+    );
+    assert!(t1.elapsed() < Duration::from_millis(600));
+    assert!(matches!(
+        dl_reply,
+        Reply::Error {
+            ref code,
+            cause: Some(ErrorCause::Disconnected),
+            ..
+        } if code == "unavailable"
+    ));
+    assert!(dl_dir.exists());
+    assert!(session.branch.has_deferred_download_clear(cp_dl));
+    assert!(session.branch.has_deferred_download_cleanup(cp_dl));
+
+    let t2 = Instant::now();
+    session.handle_expired_checkpoint_event(
+        ExpiredCheckpointOp::Download {
+            checkpoint_id: cp_late.into(),
+            op_id: None,
+            worker_generation: 1,
+            deadline: Instant::now() - Duration::from_millis(10),
+        },
+        serde_json::json!({"checkpoint_id": cp_late}),
+        None,
+    );
+    assert!(t2.elapsed() < Duration::from_millis(400));
+    assert!(late_dir.exists());
+    assert!(session.branch.has_deferred_download_cleanup(cp_late));
+
+    let t3 = Instant::now();
+    session.handle_expired_checkpoint_event(
+        ExpiredCheckpointOp::Delete {
+            checkpoint_id: cp_del.into(),
+            op_id: None,
+            worker_generation: 1,
+            deadline: Instant::now() - Duration::from_millis(10),
+        },
+        Value::Null,
+        Some("remote 503".into()),
+    );
+    assert!(t3.elapsed() < Duration::from_millis(400));
+    drop(held_family);
+
+    // 3. On unlock, reconcile preserves `cp_other`'s `downloaded: true` data while removing
+    //    uncommitted `dl_dir` and `late_dir` and clearing their `pending_op` markers.
+    session
+        .branch
+        .reconcile_deferred_ops(&session.config.id, None)
+        .unwrap();
+    assert_eq!(
+        fs::read(&other_payload).unwrap(),
+        b"session-2-completed-payload"
+    );
+    assert!(!dl_dir.exists());
+    assert!(!late_dir.exists());
+    assert!(!session.branch.has_deferred_download_cleanup(cp_dl));
+    assert!(!session.branch.has_deferred_download_cleanup(cp_late));
+    let fam_after: Value = storage::read_optional(&family_path).unwrap().unwrap();
+    for cp in [cp_dl, cp_late] {
+        let pt = fam_after["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["info"]["id"] == cp)
+            .unwrap();
+        assert!(pt["pending_op"].is_null());
+    }
+
+    // 4. Confirmed delayed remote delete still reconciles and removes `cp_del`.
+    session.handle_expired_checkpoint_event(
+        ExpiredCheckpointOp::Delete {
+            checkpoint_id: cp_del.into(),
+            op_id: None,
+            worker_generation: 1,
+            deadline: Instant::now() - Duration::from_millis(10),
+        },
+        serde_json::json!({"checkpoint_id": cp_del}),
+        None,
+    );
+    let fam_final: Value = storage::read_optional(&family_path).unwrap().unwrap();
+    assert!(
+        fam_final["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["info"]["id"] != cp_del)
+    );
+}
+
+#[test]
+fn checkpoint_timeout_and_child_restore_status_defer_under_held_catalog_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let nb_path = dir.path().join("cp_timeout_lock.tb");
+    storage::write_notebook(
+        &nb_path,
+        &mut Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        },
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel();
+    let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+    session.init_family().unwrap();
+
+    let cp_dl = "91111111111111111111111111111111";
+    let cp_del = "92222222222222222222222222222222";
+    let backend = colab_backend("cp-timeout-rt");
+    session.supervisor.backend = backend.clone();
+    let (family_path, _) = seed_colab_checkpoint(&mut session, cp_dl, "cp-timeout-rt", false, None);
+    seed_colab_checkpoint(&mut session, cp_del, "cp-timeout-rt", false, None);
+    let lock_path = branch_dir(&session).join("family.lock");
+
+    let (wtx, _wrx) = mpsc::channel();
+    session.supervisor.worker_generation = 1;
+    install_worker(&mut session, FakeWorker::silent(dir.path(), wtx));
+
+    // (A) Download timeout under held `family.lock` replies immediately and reconciles on unlock.
+    let (dl_tx, dl_rx) = mpsc::sync_channel(1);
+    assert!(
+        session
+            .try_defer_async_request(
+                &Request::Branch {
+                    action: BranchRequest::DownloadCheckpoint {
+                        checkpoint: cp_dl.into(),
+                    },
+                },
+                "cli",
+                dl_tx,
+                Some(Instant::now() + Duration::from_secs(5)),
+            )
+            .is_none()
+    );
+    let dl_req_id = session
+        .supervisor
+        .pending_worker_rpcs
+        .keys()
+        .next()
+        .cloned()
+        .unwrap();
+    session
+        .supervisor
+        .pending_worker_rpcs
+        .get_mut(&dl_req_id)
+        .unwrap()
+        .deadline = Instant::now() - Duration::from_millis(10);
+    {
+        let _held = storage::lock_guard(&lock_path).unwrap();
+        let t0 = Instant::now();
+        assert!(session.expire_worker_rpcs());
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert!(matches!(
+            dl_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Reply::Error {
+                cause: Some(ErrorCause::Disconnected),
+                ..
+            }
+        ));
+    }
+    session
+        .branch
+        .reconcile_deferred_ops(&session.config.id, None)
+        .unwrap();
+    let fam_after_dl: Value = storage::read_optional(&family_path).unwrap().unwrap();
+    assert!(
+        fam_after_dl["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["info"]["id"] == cp_dl)
+            .unwrap()["pending_op"]
+            .is_null()
+    );
+
+    // (B) Delete timeout under held `family.lock` replies immediately, keeps `unresolved: true`,
+    //     and confirmed late delete still removes the checkpoint.
+    let (del_tx, del_rx) = mpsc::sync_channel(1);
+    assert!(
+        session
+            .try_defer_async_request(
+                &Request::Branch {
+                    action: BranchRequest::DeleteCheckpoint {
+                        checkpoint: cp_del.into(),
+                    },
+                },
+                "cli",
+                del_tx,
+                Some(Instant::now() + Duration::from_secs(5)),
+            )
+            .is_none()
+    );
+    let del_req_id = session
+        .supervisor
+        .pending_worker_rpcs
+        .keys()
+        .next()
+        .cloned()
+        .unwrap();
+    session
+        .supervisor
+        .pending_worker_rpcs
+        .get_mut(&del_req_id)
+        .unwrap()
+        .deadline = Instant::now() - Duration::from_millis(10);
+    {
+        let _held = storage::lock_guard(&lock_path).unwrap();
+        let t0 = Instant::now();
+        assert!(session.expire_worker_rpcs());
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert!(matches!(
+            del_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Reply::Error {
+                cause: Some(ErrorCause::Disconnected),
+                ..
+            }
+        ));
+    }
+    let fam_tmo: Value = storage::read_optional(&family_path).unwrap().unwrap();
+    let del_pt = fam_tmo["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["info"]["id"] == cp_del)
+        .unwrap();
+    assert_eq!(del_pt["pending_op"]["kind"], "deleting");
+    assert_eq!(del_pt["pending_op"]["unresolved"], true);
+    session.on_worker(
+        1,
+        WorkerEvent::Checkpoint {
+            request_id: del_req_id,
+            result: serde_json::json!({"checkpoint_id": cp_del}),
+            error: None,
+        },
+    );
+    let fam_del_done: Value = storage::read_optional(&family_path).unwrap().unwrap();
+    assert!(
+        fam_del_done["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["info"]["id"] != cp_del)
+    );
+
+    // (C) Child branch reconnect failure under held `family.lock` defers `restore_status(false)`
+    //     without blocking and commits `available = false` once unlocked.
+    let child_id = "93333333333333333333333333333333";
+    let child_dir = branch_dir(&session).join(child_id);
+    fs::create_dir_all(&child_dir).unwrap();
+    let child_nb_path = child_dir.join("notebook.tb");
+    let mut child_nb = session.notebook.clone();
+    storage::write_notebook(&child_nb_path, &mut child_nb).unwrap();
+    let mut raw_family: Value = storage::read_optional(&family_path).unwrap().unwrap();
+    let parent_id = raw_family["nodes"][0]["info"]["id"].clone();
+    raw_family["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "info": {
+                "id": child_id,
+                "name": "child",
+                "path": child_nb_path,
+                "parent": parent_id,
+                "checkpoint": cp_dl,
+                "inherited": 1,
+                "session": null,
+                "available": true,
+                "last_run": null,
+                "compute": "Colab · T4"
+            },
+            "marks": {},
+            "local_copy": null
+        }));
+    storage::write_json(&family_path, &raw_family).unwrap();
+
+    let (ctx, _crx) = mpsc::channel();
+    let mut child_session = dummy_session_with(dir.path(), Some(child_nb_path), ctx);
+    assert!(child_session.branch.child());
+    child_session.supervisor.backend = backend.clone();
+    child_session.supervisor.worker_generation = 0;
+
+    {
+        let _held = storage::lock_guard(&lock_path).unwrap();
+        let (rec_tx, rec_rx) = mpsc::sync_channel(1);
+        let t0 = Instant::now();
+        child_session.finish_checkpoint_worker_reconnect(
+            branches::PendingReconnectCheckpoint::Download {
+                checkpoint_id: cp_dl.into(),
+                manifest: "c".repeat(64),
+                op_id: None,
+            },
+            0,
+            backend,
+            Instant::now() - Duration::from_millis(10),
+            branches::ReconnectWorkerOutcome::LaunchFailed(anyhow::anyhow!(
+                "simulated reconnect failure"
+            )),
+            None,
+            rec_tx,
+        );
+        assert!(t0.elapsed() < Duration::from_millis(400));
+        assert!(matches!(
+            rec_rx.recv_timeout(Duration::from_millis(200)).unwrap(),
+            Reply::Error { .. }
+        ));
+        assert!(child_session.branch.has_pending_deferred_reconciliation());
+        let fam_locked: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert_eq!(fam_locked["nodes"][1]["info"]["available"], true);
+    }
+
+    child_session
+        .branch
+        .reconcile_deferred_ops(&child_session.config.id, None)
+        .unwrap();
+    assert!(!child_session.branch.has_pending_deferred_reconciliation());
+    let fam_child: Value = storage::read_optional(&family_path).unwrap().unwrap();
+    let child_node = fam_child["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["info"]["id"] == child_id)
+        .unwrap();
+    assert_eq!(child_node["info"]["available"], false);
+}
+
+#[test]
+fn failed_inspection_child_branch_restore_retires_colab_worker_in_background() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_py = test_python(dir.path());
+    let nb_path = dir.path().join("child_colab_restore.tb");
+    storage::write_notebook(
+        &nb_path,
+        &mut Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        },
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel();
+    let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+    session.init_family().unwrap();
+
+    let cp_id = "d1111111111111111111111111111111";
+    let (family_path, _) =
+        seed_colab_checkpoint(&mut session, cp_id, "restore-timeout-rt", false, None);
+    let mut raw_family: Value = storage::read_optional(&family_path).unwrap().unwrap();
+    raw_family["nodes"][0]["info"]["checkpoint"] = Value::String(cp_id.into());
+    raw_family["nodes"][0]["info"]["inherited"] = Value::from(1);
+    storage::write_json(&family_path, &raw_family).unwrap();
+
+    // Executable wrapper around real Python: announces ready (v2), logs `checkpoint_restore`
+    // without replying so restore times out at 500ms, then sleeps 3.0s after EOF before exit.
+    let restore_log = dir.path().join("restore_received.log");
+    let slow_drop_py = dir.path().join("slow_drop_worker_py.sh");
+    let script = format!(
+        "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != \"-c\" ]; do shift; done\nshift\nshift\nfd=\"$1\"\nexec \"{}\" -c 'import json, os, socket, sys, time\nwith socket.socket(fileno=int(sys.argv[1])) as sock:\n    sock.sendall((json.dumps({{\"event\":\"ready\",\"version\":2,\"pid\":os.getpid(),\"python_version\":\"3.12.0\",\"rss_bytes\":1024}}) + \"\\n\").encode(\"utf-8\"))\n    with sock.makefile(\"rb\") as ch:\n        for line in ch:\n            with open(r\"{}\", \"ab\") as f:\n                f.write(line)\ntime.sleep(3.0)\n' \"$fd\"\n",
+        real_py.display(),
+        restore_log.display(),
+    );
+    fs::write(&slow_drop_py, script).unwrap();
+    fs::set_permissions(&slow_drop_py, fs::Permissions::from_mode(0o700)).unwrap();
+
+    session.branch.inherited = 1;
+    session.supervisor.backend = crate::colab::KernelBackend::Local;
+    session.config.python = slow_drop_py;
+    session.supervisor.python_verified = true;
+    assert!(session.supervisor.worker.is_none());
+
+    let t0 = Instant::now();
+    let res = session
+        .try_defer_worker_rpc(
+            &Request::Variables,
+            "cli",
+            Some(Instant::now() + Duration::from_millis(500)),
+        )
+        .unwrap();
+    let elapsed = t0.elapsed();
+    let err = res.err().expect("timed-out restore must return Err");
+    assert!(
+        elapsed < Duration::from_millis(1800),
+        "failed restore must retire ready worker in background instead of blocking 3s+ (took {elapsed:?}, err={})",
+        err.message
+    );
+    assert!(session.supervisor.worker.is_none());
+    assert!(!session.supervisor.background_release_tasks.is_empty());
+    assert!(
+        fs::read_to_string(&restore_log)
+            .unwrap_or_default()
+            .contains("checkpoint_restore")
+    );
+    session.join_background_tasks();
+}
+
+#[test]
+fn checkpoint_reconnect_task_tracked_canceled_and_joined_through_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let nb_path = dir.path().join("reconnect_track.tb");
+    storage::write_notebook(
+        &nb_path,
+        &mut Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        },
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut session = dummy_session_with(dir.path(), Some(nb_path), tx.clone());
+    session.init_family().unwrap();
+
+    let cp_dl = "e1111111111111111111111111111111";
+    let backend = colab_backend("reconnect-track-rt");
+    session.supervisor.backend = backend.clone();
+    let sid = session.config.id.clone();
+    let (family_path, _) = seed_colab_checkpoint(
+        &mut session,
+        cp_dl,
+        "reconnect-track-rt",
+        false,
+        Some(serde_json::json!({"kind": "downloading", "session": sid, "unresolved": false})),
+    );
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let saw_cancel_bg = saw_cancel.clone();
+    let task_finished = Arc::new(AtomicBool::new(false));
+    let task_finished_bg = task_finished.clone();
+    let worker_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let worker_pid_bg = worker_pid.clone();
+    let commands_bg = tx.clone();
+    let cwd_bg = dir.path().to_path_buf();
+    let (rc_resp_tx, rc_resp_rx) = mpsc::sync_channel(1);
+
+    let handle = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !cancel_bg.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        saw_cancel_bg.store(cancel_bg.load(Ordering::SeqCst), Ordering::SeqCst);
+        let (wtx, wrx) = mpsc::channel();
+        let worker = FakeWorker::silent(&cwd_bg, wtx);
+        worker_pid_bg.store(worker.info().pid, Ordering::SeqCst);
+        let _ = commands_bg.send(Message::Async(Box::new(
+            AsyncResult::CheckpointWorkerReconnected {
+                action: branches::PendingReconnectCheckpoint::Download {
+                    checkpoint_id: cp_dl.into(),
+                    manifest: "c".repeat(64),
+                    op_id: None,
+                },
+                expected_generation: 0,
+                expected_backend: backend,
+                deadline: Instant::now() + Duration::from_secs(10),
+                outcome: branches::ReconnectWorkerOutcome::Ready {
+                    worker: Box::new(worker),
+                    rx: wrx,
+                    restored: false,
+                },
+                colab_probe: None,
+                respond: rc_resp_tx,
+            },
+        )));
+        task_finished_bg.store(true, Ordering::SeqCst);
+    });
+    session.exclusive_op = ExclusiveOp::CheckpointReconnect {
+        cancel,
+        task: Some(handle),
+    };
+
+    let t0 = Instant::now();
+    assert_eq!(
+        send_request(&mut session, Request::Stop { force: true }, "cli"),
+        Reply::Ok
+    );
+    assert!(t0.elapsed() < Duration::from_millis(500));
+
+    drop(tx);
+    session.finish_shutdown(rx, Duration::from_secs(2));
+
+    assert!(saw_cancel.load(Ordering::SeqCst));
+    assert!(task_finished.load(Ordering::SeqCst));
+    assert!(matches!(
+        rc_resp_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        Reply::Error { ref code, .. } if code == "conflict"
+    ));
+    assert!(session.supervisor.worker.is_none());
+    let pid = worker_pid.load(Ordering::SeqCst);
+    assert!(pid > 0);
+    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    assert!(!alive, "late worker child pid {pid} must be reaped");
+    let raw_after: Value = storage::read_optional(&family_path).unwrap().unwrap();
+    assert!(raw_after["points"][0]["pending_op"].is_null());
+}
+
+#[test]
+fn checkpoint_reconnect_interpreter_discovery_uses_remaining_op_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let nb_path = dir.path().join("reconnect_py_deadline.tb");
+    storage::write_notebook(
+        &nb_path,
+        &mut Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        },
+    )
+    .unwrap();
+
+    let slow_py = dir.path().join("slow_python.sh");
+    fs::write(&slow_py, "#!/bin/sh\nsleep 5\n").unwrap();
+    fs::set_permissions(&slow_py, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (tx, _rx) = mpsc::channel();
+    let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+    session.config.explicit_python = Some(slow_py.clone());
+    session.config.python = slow_py;
+    session.supervisor.python_verified = false;
+    session.init_family().unwrap();
+
+    let cp_id = "b1111111111111111111111111111111";
+    session.supervisor.backend = colab_backend("reconnect-py-rt");
+    let (family_path, _) =
+        seed_colab_checkpoint(&mut session, cp_id, "reconnect-py-rt", false, None);
+
+    // DownloadCheckpoint reconnect path bounds interpreter verification by remaining `op_deadline`.
+    let t0 = Instant::now();
+    let err = session
+        .start_deferred_branch_op(
+            &BranchRequest::DownloadCheckpoint {
+                checkpoint: cp_id.into(),
+            },
+            "cli",
+            Instant::now() + Duration::from_millis(250),
+        )
+        .err()
+        .expect("slow interpreter probe must fail at op_deadline");
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert_eq!(err.code, "unavailable");
+    assert!(err.message.contains("timed out"), "{}", err.message);
+    let fam_after_dl: Value = storage::read_optional(&family_path).unwrap().unwrap();
+    assert!(fam_after_dl["points"][0]["pending_op"].is_null());
+
+    // DeleteCheckpoint reconnect path likewise honors remaining `op_deadline`.
+    let t1 = Instant::now();
+    let err_del = session
+        .start_deferred_branch_op(
+            &BranchRequest::DeleteCheckpoint {
+                checkpoint: cp_id.into(),
+            },
+            "cli",
+            Instant::now() + Duration::from_millis(250),
+        )
+        .err()
+        .expect("delete reconnect interpreter probe must fail at op_deadline");
+    assert!(t1.elapsed() < Duration::from_secs(2));
+    assert_eq!(err_del.code, "unavailable");
+    assert!(err_del.message.contains("timed out"), "{}", err_del.message);
+}

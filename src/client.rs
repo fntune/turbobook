@@ -1,6 +1,9 @@
 use crate::{
     hosting::{HostSession, SshConnection, SshTransport},
-    ipc::{self, Config, cleanup_session_files, compact_sockets, config_path, validate_id},
+    ipc::{
+        self, Config, cleanup_session_files, compact_sockets, config_path, receive_with_limit,
+        registry_lock, validate_id, write_binding,
+    },
     protocol::*,
     storage,
 };
@@ -17,10 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) use crate::ipc::{
-    binding, encode, encode_with_limit, encoded_size, receive, receive_with_limit, registry_lock,
-    root, send, session_socket, write_binding,
-};
+pub(crate) use crate::ipc::{encode, receive, root, send, session_socket};
 pub use crate::python::{
     DiscoveredPython, discover_pythons, find_python_candidate, resolve_python,
 };
@@ -921,7 +921,7 @@ fn claim_untitled(client: &Client) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn lookup(root: &Path, path: &Path) -> Result<Option<Client>> {
+fn lookup(root: &Path, path: &Path) -> Result<Option<Client>> {
     Ok(ipc::lookup_live_session_id(root, path)?.map(|id| Client {
         root: root.into(),
         id,

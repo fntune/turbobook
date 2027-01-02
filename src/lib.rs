@@ -5,10 +5,7 @@ pub mod branches;
 mod client_impl;
 pub mod client {
     pub use crate::client_impl::*;
-    pub(crate) use crate::client_impl::{
-        binding, encode, encode_with_limit, encoded_size, lookup, receive, registry_lock, root,
-        send, session_socket,
-    };
+    pub(crate) use crate::client_impl::{encode, receive, root, send, session_socket};
     pub use crate::session::serve_if_requested;
 }
 pub mod colab;

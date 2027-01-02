@@ -544,12 +544,12 @@ fn default_timeout_for_action(action: &str) -> Duration {
     }
 }
 
-/// Invoke `colab_worker.py --api` passing `{"action", "params"}` via stdin (never argv).
+/// Invoke `colab_api.py --api` (paired with `colab_http.py`) passing `{"action", "params"}` via stdin (never argv).
 pub fn call_colab_api(python: Option<&Path>, action: &str, params: Value) -> Result<Value> {
     call_colab_api_with_timeout(python, action, params, default_timeout_for_action(action))
 }
 
-/// Invoke `colab_worker.py --api` with an explicit process-group timeout.
+/// Invoke `colab_api.py --api` (paired with `colab_http.py`) with an explicit process-group timeout.
 pub fn call_colab_api_with_timeout(
     python: Option<&Path>,
     action: &str,
@@ -559,7 +559,7 @@ pub fn call_colab_api_with_timeout(
     call_colab_api_with_deadline(python, action, params, Instant::now() + timeout, timeout)
 }
 
-/// Invoke `colab_worker.py --api` under a single absolute deadline (propagating `TB_DEADLINE_EPOCH_MS`).
+/// Invoke `colab_api.py --api` (paired with `colab_http.py`) under a single absolute deadline (propagating `TB_DEADLINE_EPOCH_MS`).
 pub(crate) fn call_colab_api_with_deadline(
     python: Option<&Path>,
     action: &str,
@@ -925,7 +925,7 @@ pub enum RuntimeProbe {
 
 /// Parse a `get_runtime` API result into a strict `RuntimeProbe`.
 ///
-/// Contract with `colab_worker.py`: `ConfirmedNotFound` is returned ONLY when the JSON payload
+/// Contract with `colab_http.py` / `colab_api.py`: `ConfirmedNotFound` is returned ONLY when the JSON payload
 /// explicitly reports `found == false && runtime_not_found == true && runtime_name == requested`.
 /// Any error envelope (including HTTP 503 `UPSTREAM_NOT_FOUND`, auth failures, or intermediate
 /// account/assignment 404s) returns `AmbiguousError`.
