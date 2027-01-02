@@ -2035,7 +2035,6 @@ impl Notebook {
                 cx,
             )
         });
-        let edits = self.render_edits(&id, window, cx);
         let completion_popover = (!cell_collapsed && active)
             .then(|| self.render_completion_popover(&id, colors, cx))
             .flatten();
@@ -2103,9 +2102,6 @@ impl Notebook {
             )
             .children(conflict_body.map(|body| div().px_3().pb_2().child(body)))
             .children(output_well)
-            .when(edits.is_some(), |card| {
-                card.child(column().px_3().pb_2().children(edits))
-            })
             .when_some(
                 diag_rail_color.or_else(|| (active || selected).then_some(colors.accent)),
                 |cell, rail| {

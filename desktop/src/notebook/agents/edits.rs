@@ -9,7 +9,6 @@ const PAGE: usize = 24;
 #[derive(Default)]
 pub(super) struct Edits {
     entries: Vec<EditRef>,
-    latest: HashMap<String, String>,
     ids: HashSet<String>,
     more: bool,
     loading: bool,
@@ -21,7 +20,6 @@ pub(super) struct Edits {
 
 #[derive(Clone, Copy)]
 pub(super) enum DiffSurface {
-    Cell,
     Activity,
     Review,
 }
@@ -34,8 +32,8 @@ pub(super) struct Diff {
     before_revision: Option<u64>,
     after_revision: Option<u64>,
     lines: Vec<(similar::ChangeTag, String)>,
-    selection: [TextSelectionScopeId; 3],
-    scroll: [ScrollHandle; 3],
+    selection: [TextSelectionScopeId; 2],
+    scroll: [ScrollHandle; 2],
 }
 
 fn actor_display_name(actor: &turbobook::protocol::Actor) -> &'static str {
@@ -62,7 +60,6 @@ impl Notebook {
         if !e.ids.insert(edit.id.clone()) {
             return;
         }
-        e.latest.insert(edit.cell.clone(), edit.id.clone());
         e.entries.insert(0, edit);
     }
     pub(in crate::notebook) fn load_edit_index(
@@ -113,21 +110,12 @@ impl Notebook {
                                 .unwrap_or(e.entries.len());
                             e.entries.truncate(cutoff);
                             e.ids = e.entries.iter().map(|entry| entry.id.clone()).collect();
-                            e.latest = e
-                                .entries
-                                .iter()
-                                .rev()
-                                .map(|r| (r.cell.clone(), r.id.clone()))
-                                .collect();
                         }
                         e.more = rows.len() == PAGE;
                         for edit in rows {
                             if !e.ids.insert(edit.id.clone()) {
                                 continue;
                             }
-                            e.latest
-                                .entry(edit.cell.clone())
-                                .or_insert_with(|| edit.id.clone());
                             e.entries.push(edit);
                         }
                     }
@@ -147,9 +135,7 @@ impl Notebook {
 
     pub(super) fn show_edit(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.agents.edits.selected = Some(id.clone());
-        if let Some(diff) = self.agents.edits.diff.take() {
-            self.remeasure(&diff.cell);
-        }
+        self.agents.edits.diff = None;
         self.agents.edits.shown = 40;
         self.load_diff(id, false, window, cx);
     }
@@ -227,10 +213,7 @@ impl Notebook {
                     return;
                 }
                 match result {
-                    Ok(diff) => {
-                        n.remeasure(&diff.cell);
-                        n.agents.edits.diff = Some(diff);
-                    }
+                    Ok(diff) => n.agents.edits.diff = Some(diff),
                     Err(e) => {
                         n.message = Some(crate::agent_runtime::user_error(
                             &e,
@@ -259,35 +242,32 @@ impl Notebook {
             .border_color(colors.border)
             .pl_2()
             .child(diff.header.clone());
-        if !matches!(surface, DiffSurface::Cell) {
-            let mut details = format!(
-                "Actor ID: {}\nEdit ID: {}\nCell ID: {}",
-                diff.actor, diff.id, diff.cell
-            );
-            if let Some(before) = diff.before_revision {
-                details.push_str(&format!("\nPrevious revision: {before}"));
-            }
-            if let Some(after) = diff.after_revision {
-                details.push_str(&format!("\nUpdated revision: {after}"));
-            }
-            pane = pane.child(row().child(action(
-                "edit-details",
-                "Technical details…",
-                move |_, window, cx| {
-                    crate::view::technical_details(
-                        "Edit technical details",
-                        details.clone(),
-                        window,
-                        cx,
-                    );
-                },
-                cx,
-            )));
+        let mut details = format!(
+            "Actor ID: {}\nEdit ID: {}\nCell ID: {}",
+            diff.actor, diff.id, diff.cell
+        );
+        if let Some(before) = diff.before_revision {
+            details.push_str(&format!("\nPrevious revision: {before}"));
         }
+        if let Some(after) = diff.after_revision {
+            details.push_str(&format!("\nUpdated revision: {after}"));
+        }
+        pane = pane.child(row().child(action(
+            "edit-details",
+            "Technical details…",
+            move |_, window, cx| {
+                crate::view::technical_details(
+                    "Edit technical details",
+                    details.clone(),
+                    window,
+                    cx,
+                );
+            },
+            cx,
+        )));
         let scroll = &diff.scroll[surface as usize];
         let mut lines = div()
             .id(match surface {
-                DiffSurface::Cell => "cell-diff-lines",
                 DiffSurface::Activity => "activity-diff-lines",
                 DiffSurface::Review => "review-diff-lines",
             })
@@ -340,52 +320,9 @@ impl Notebook {
     }
 
     fn close_edit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(diff) = self.agents.edits.diff.take() {
-            self.remeasure(&diff.cell);
-        }
+        self.agents.edits.diff = None;
         self.agents.edits.selected = None;
         cx.notify();
-    }
-
-    pub(crate) fn render_edits(
-        &self,
-        cell: &str,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let e = &self.agents.edits;
-        if let Some(diff) = e.diff.as_ref().filter(|d| d.cell == cell) {
-            return Some(
-                stack()
-                    .child(self.diff_view(diff, DiffSurface::Cell, e.shown, cx))
-                    .child(row().child(action(
-                        "close-cell-diff",
-                        "Close change",
-                        Self::close_edit,
-                        cx,
-                    )))
-                    .into_any_element(),
-            );
-        }
-        let id = e.latest.get(cell)?;
-        let edit = e.entries.iter().find(|entry| entry.id == *id)?;
-        if edit.actor.kind == ActorKind::Mac {
-            return None;
-        }
-        let id = id.clone();
-        Some(
-            row()
-                .child(action(
-                    (
-                        ElementId::from("cell-edit"),
-                        SharedString::from(cell.to_owned()),
-                    ),
-                    "View change",
-                    move |n, w, cx| n.show_edit(id.clone(), w, cx),
-                    cx,
-                ))
-                .into_any_element(),
-        )
     }
 
     pub(crate) fn render_edit_activity(
