@@ -1306,4 +1306,70 @@ mod tests {
         assert_eq!(pending["proposal"], "rev-explore-cells");
         Ok(())
     }
+
+    #[test]
+    fn wait_for_decision_queries_get_review_rather_than_review_status() -> Result<()> {
+        let get_review_calls = Arc::new(AtomicUsize::new(0));
+        let get_review_s = get_review_calls.clone();
+        let review_status_calls = Arc::new(AtomicUsize::new(0));
+        let review_status_s = review_status_calls.clone();
+        let submitted = Mutex::new(None::<Submission>);
+        let server = MockGuidedServer::start(move |env, _| match env.request {
+            Request::SubmitReview { item } => {
+                *submitted.lock().unwrap() = Some(item.clone());
+                ServerAction::reply(Reply::Review(Review {
+                    id: "rev-decided-after-evict".into(),
+                    actor: env.actor,
+                    item,
+                    decision: None,
+                    runs: vec![],
+                    cells: vec![],
+                }))
+            }
+            Request::ReviewStatus { .. } => {
+                review_status_s.fetch_add(1, Ordering::SeqCst);
+                ServerAction::reply(Reply::Error {
+                    code: "not_found".into(),
+                    message: "review cleared from active reviews".into(),
+                    cause: None,
+                })
+            }
+            Request::GetReview { id } => {
+                get_review_s.fetch_add(1, Ordering::SeqCst);
+                let item = submitted.lock().unwrap().clone().unwrap();
+                ServerAction::reply(Reply::Review(Review {
+                    id,
+                    actor: env.actor,
+                    item,
+                    decision: Some(Decision::Allow),
+                    runs: vec![],
+                    cells: vec![],
+                }))
+            }
+            _ => ServerAction::reply(Reply::Ok),
+        })?;
+
+        let dir = tempfile::tempdir()?;
+        let (scope_file, _owner) = write_scope(
+            dir.path(),
+            &server.session_id,
+            "agent:guided-test",
+            json!({"mode": "live", "explore_turbo": false, "live_turbo": false}),
+            None,
+        )?;
+        let result = call(
+            &json!({
+                "name": "create_checkpoint",
+                "arguments": {
+                    "request_id": "req-cp-get-review",
+                    "names": ["x"]
+                }
+            }),
+            &scope_file,
+        )?;
+        assert_eq!(result["decision"], "allow");
+        assert_eq!(review_status_calls.load(Ordering::SeqCst), 0);
+        assert!(get_review_calls.load(Ordering::SeqCst) >= 1);
+        Ok(())
+    }
 }

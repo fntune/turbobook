@@ -190,7 +190,6 @@ export async function run(): Promise<void> {
     savedRevisionVerified: true,
     outputs,
     run: record,
-    refreshOrdering: true,
     ...(savedCellId ? { savedPreview: true } : {}),
     ...(python ? { staleRunRejected: true, refreshed: true, restartIsolated: true } : {}),
   }, null, 2) + "\n");

@@ -20,10 +20,7 @@ enum ReviewPhase {
         variables: u64,
         deletion: Option<Box<Result<branches::DeletionTarget>>>,
     },
-    Resolving {
-        #[allow(dead_code)]
-        decision: Decision,
-    },
+    Resolving,
     Decided(Decision),
 }
 
@@ -40,13 +37,13 @@ impl Entry {
     }
 
     fn is_resolving(&self) -> bool {
-        matches!(self.phase, ReviewPhase::Resolving { .. })
+        matches!(self.phase, ReviewPhase::Resolving)
     }
 
     fn decided(&self) -> Option<Decision> {
         match self.phase {
             ReviewPhase::Decided(decision) => Some(decision),
-            ReviewPhase::Pending { .. } | ReviewPhase::Resolving { .. } => None,
+            ReviewPhase::Pending { .. } | ReviewPhase::Resolving => None,
         }
     }
 
@@ -828,7 +825,7 @@ impl Session {
     ) -> Result<Option<branches::DeferredBranchOp>, Fault> {
         let entry = self.guided.review_entry(id)?;
         let (entry_revision, entry_variables) = match &entry.phase {
-            ReviewPhase::Resolving { .. } => {
+            ReviewPhase::Resolving => {
                 return Err(Fault::conflict("This request is already being resolved."));
             }
             ReviewPhase::Decided(_) => return Ok(None),
@@ -868,9 +865,7 @@ impl Session {
         // Reserve the review in an explicit in-progress state BEFORE dispatching async capture
         // so concurrent ResolveReview or EndAgentTurn cannot flip or duplicate its decision.
         if let Some(entry) = self.guided.reviews.iter_mut().find(|e| e.review.id == id) {
-            entry.phase = ReviewPhase::Resolving {
-                decision: Decision::Allow,
-            };
+            entry.phase = ReviewPhase::Resolving;
         }
         match self.start_async_capture(
             names,
@@ -894,7 +889,7 @@ impl Session {
     ) -> Response {
         let entry = self.guided.review_entry(id)?;
         let (entry_revision, entry_variables) = match &entry.phase {
-            ReviewPhase::Resolving { .. } => {
+            ReviewPhase::Resolving => {
                 return Err(Fault::conflict("This request is already being resolved."));
             }
             ReviewPhase::Decided(done) => {
