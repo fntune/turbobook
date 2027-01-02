@@ -1603,10 +1603,10 @@ class _Worker:
                 self._execute(message["run"], message["source"])
             elif cmd == "execute_sql":
                 self._execute_sql(message["run"], message.get("sql", ""), message.get("connection"), message.get("into"))
-            elif cmd in _INSP_TTL:
+            elif cmd in INSPECTION_TIMEOUTS:
                 rid, dl = message.get("request_id", ""), message.get("_dl")
                 if dl is not None and time.monotonic() >= dl:
-                    self.events.put(_insp_exp(cmd, rid))
+                    self.events.put(_expired_inspection_event(cmd, rid))
                 elif cmd == "inspect_vars":
                     self._handle_inspect_vars(rid)
                 elif cmd == "complete":
@@ -1686,10 +1686,10 @@ class _Worker:
                     message = json.loads(frame)
                     cmd = message.get("command")
                     if cmd in queued:
-                        if cmd in _INSP_TTL:
-                            dl = _insp_dl(message, _INSP_TTL[cmd], self._t0)
+                        if cmd in INSPECTION_TIMEOUTS:
+                            dl = _inspection_deadline(message, INSPECTION_TIMEOUTS[cmd], self._t0)
                             if time.monotonic() >= dl:
-                                self.events.put(_insp_exp(cmd, message.get("request_id", "")))
+                                self.events.put(_expired_inspection_event(cmd, message.get("request_id", "")))
                                 continue
                             message["_dl"] = dl
                         self.commands.put(message)
@@ -1903,13 +1903,7 @@ def main() -> None:
             )
             raise SystemExit(1)
         launch = None
-        extension: dict[str, Any] = {
-            "__name__": "_turbobook_exploration",
-            "_INSPECTION_TIMEOUTS": _INSP_TTL,
-            "_finite_num": _fin,
-            "_inspection_deadline": _insp_dl,
-            "_expired_inspection_event": _insp_exp,
-        }
+        extension: dict[str, Any] = {"__name__": "_turbobook_exploration"}
         mode = sys.argv[4] if len(sys.argv) > 4 else ""
         if len(sys.argv) >= 4:
             args = sys.orig_argv

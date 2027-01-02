@@ -383,9 +383,9 @@ def _execute_sqlite_statements(conn: Any, statements: Sequence[str], *, bind_int
 
 def _execute_duckdb_statements(conn: Any, sql: str, namespace: dict[str, Any], registry: dict[int, set[str]], *, bind_into: bool, track_views: bool, max_rows: int = 100) -> _SqlResult:
     res = _SqlResult()
-    _sync_duckdb_registry(conn, registry, namespace, track=track_views)
-    in_tx = track_views and _duckdb_in_tx(conn)
     try:
+        _sync_duckdb_registry(conn, registry, namespace, track=track_views)
+        in_tx = track_views and _duckdb_in_tx(conn)
         parsed = [(st.query, getattr(getattr(st, "type", None), "name", "")) for st in conn.extract_statements(sql)] if callable(getattr(conn, "extract_statements", None)) else [(st, "") for st in _split_sql_statements(sql)]
         if not parsed:
             return res

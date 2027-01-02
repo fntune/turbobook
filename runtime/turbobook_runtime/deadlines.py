@@ -41,8 +41,3 @@ def _expired_inspection_event(command: str, request_id: str) -> dict[str, Any]:
     if command == "complete":
         return {"event": "completions", "request_id": request_id, "items": []}
     return {"event": "schema", "request_id": request_id, "tables": [], "error": INSPECTION_TIMEOUT_ERROR}
-
-
-_INSP_TTL, _INSP_TO = INSPECTION_TIMEOUTS, INSPECTION_TIMEOUT_ERROR
-_fin = _finite_num = _finite_float
-_insp_dl, _insp_exp = _inspection_deadline, _expired_inspection_event

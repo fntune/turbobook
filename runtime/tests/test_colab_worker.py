@@ -836,6 +836,19 @@ def test_colab_sql_duckdb_tx_rollback_schema_and_keywords() -> None:
         c.exec_ok("sc-upd", 'keep = pd.DataFrame({"y": [456]})')
         assert c.sql_table("sc-rb2", "ROLLBACK; CREATE TABLE saved_k AS SELECT * FROM keep; SELECT * FROM saved_k", ddb_b)["rows"] == [[456]]
 
+        # An aborted DuckDB transaction (e.g., via Python touching __turbobook_sql_conns__)
+        # rolls back inside _execute_duckdb_statements instead of permanently wedging ddb_b.
+        assert c.sql("ab-b", "BEGIN", ddb_b)[1] == "succeeded"
+        c.exec_ok(
+            "ab-poison",
+            "import hashlib\n"
+            "_cid = hashlib.sha256(b'ddb_b').hexdigest()[:24]\n"
+            "try:\n    __turbobook_sql_conns__[('duckdb', _cid)].execute('SELECT * FROM missing_aborted_tbl')\n"
+            "except Exception:\n    pass\n",
+        )
+        assert c.sql("ab-fail", "SELECT * FROM keep", ddb_b)[1] == "failed"
+        assert c.sql_table("ab-ok", "SELECT * FROM keep", ddb_b)["rows"] == [[456]]
+
 
 # ---------------------------------------------------------------------------
 # Keychain ctypes / secret-tool / PKCE OAuth / clock rollback
@@ -2039,7 +2052,7 @@ def test_expired_kernel_inspections_and_timeout_ms_propagation_during_input(
 
 
 def test_colab_worker_host_anchored_deadline_offset_384k_stdin_reply_cpu_work(tmp_path: Path) -> None:
-    assert_deadline_helper_edge_cases(colab_worker._insp_dl)
+    assert_deadline_helper_edge_cases(colab_worker._inspection_deadline)
     _, sqlite_conn = make_sqlite_db(tmp_path, "colab.sqlite", conn_id=None)
     orig_sqlite_connect = sqlite3.connect
     sent_inspections: list[str] = []
@@ -2550,3 +2563,35 @@ def test_colab_worker_facade_cli_and_shared_sql_vars_parity() -> None:
     vars_map = {v["name"]: v for v in json.loads(marker[len("__TB_VARS__") :])}
     assert vars_map["items"]["shape"] == "3" and vars_map["mapping"]["shape"] == "2"
     assert isinstance(vars_map["items"].get("size_bytes"), int) and vars_map["items"]["size_bytes"] > 0
+
+
+def test_read_bounded_chunks_enforces_deadline_in_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = {"t": 100.0}
+    monkeypatch.setattr(colab_worker, "_now", lambda: clock["t"])
+
+    class _SlowChunkStream:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def read1(self, _n: int, **_kw: Any) -> bytes:
+            self.calls += 1
+            clock["t"] += 0.6
+            return b"chunk"
+
+    stream = _SlowChunkStream()
+    with pytest.raises(TimeoutError, match="deadline"):
+        colab_worker._read_bounded_chunks(stream, end=101.0)
+    assert stream.calls == 2
+
+    class _PlainStream:
+        def __init__(self) -> None:
+            self.called = False
+
+        def read(self, _n: int = -1) -> bytes:
+            self.called = True
+            return b"never"
+
+    plain = _PlainStream()
+    with pytest.raises(TimeoutError, match="deadline"):
+        colab_worker._read_bounded_chunks(plain, end=101.0)
+    assert plain.called is False

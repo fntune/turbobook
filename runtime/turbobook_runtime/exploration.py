@@ -1,7 +1,6 @@
 """Run exploration code in a separate interpreter with selected inputs."""
 
 import contextlib
-import math
 import os
 import queue
 import select
@@ -408,20 +407,16 @@ _SPECIAL_FRAME_TOKENS = (
 if "_inspection_deadline" not in globals():
     if __package__:
         from .deadlines import (
-            INSPECTION_TIMEOUTS as _INSPECTION_TIMEOUTS,
+            INSPECTION_TIMEOUTS,
             _expired_inspection_event,
-            _finite_float as _finite_num,
             _inspection_deadline,
         )
     else:
         from runtime.turbobook_runtime.deadlines import (
-            INSPECTION_TIMEOUTS as _INSPECTION_TIMEOUTS,
+            INSPECTION_TIMEOUTS,
             _expired_inspection_event,
-            _finite_float as _finite_num,
             _inspection_deadline,
         )
-elif "_INSPECTION_TIMEOUTS" not in globals():
-    _INSPECTION_TIMEOUTS = INSPECTION_TIMEOUTS  # type: ignore[name-defined]
 
 
 def _utf8_json_bytes(value: object) -> bytes:
@@ -563,8 +558,8 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
                         if cmd in _OOB_COMMANDS:
                             peer.send_raw(frame, deadline=time.monotonic() + _DISCARD_TIMEOUT)
                             continue
-                        if cmd in _INSPECTION_TIMEOUTS:
-                            dl = _inspection_deadline(message, _INSPECTION_TIMEOUTS[cmd], proxy_t0)
+                        if cmd in INSPECTION_TIMEOUTS:
+                            dl = _inspection_deadline(message, INSPECTION_TIMEOUTS[cmd], proxy_t0)
                             if time.monotonic() >= dl:
                                 send(_json_bytes(_expired_inspection_event(cmd, message.get("request_id", ""))) + b"\n")
                                 continue

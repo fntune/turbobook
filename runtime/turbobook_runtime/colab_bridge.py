@@ -779,7 +779,7 @@ class _ColabKernelBridge:
                 self._interrupt_unconfirmed = True
             if self._drain_interrupt and not self._interrupt_unconfirmed:
                 if wait_deadline is not None and _now() >= wait_deadline:
-                    raise TimeoutError(_INSP_TO)
+                    raise TimeoutError(INSPECTION_TIMEOUT_ERROR)
                 need_drain, self._drain_interrupt = True, False
                 self._inflight_interrupts += 1
             else:
@@ -1158,15 +1158,15 @@ class _ColabKernelBridge:
         try:
             _chk()
             if (rem := dl - _now()) <= 0 or not self._kernel_op_lock.acquire(timeout=rem):
-                raise TimeoutError(_INSP_TO)
+                raise TimeoutError(INSPECTION_TIMEOUT_ERROR)
             acq = True
             if dl - _now() <= 0:
-                raise TimeoutError(_INSP_TO)
+                raise TimeoutError(INSPECTION_TIMEOUT_ERROR)
             _chk()
             self._check_kernel_usable(wait_deadline=dl)
             _chk()
             if (rem := dl - _now()) <= 0:
-                raise TimeoutError(_INSP_TO)
+                raise TimeoutError(INSPECTION_TIMEOUT_ERROR)
             yield rem
         finally:
             if acq:
@@ -1259,7 +1259,7 @@ class _ColabKernelBridge:
     def _dispatch_inspection_cmd(self, kind, cmd):
         rid = str(cmd["request_id"])
         default_s = INSPECT_VARS_TIMEOUT if kind == "inspect_vars" else (COMPLETE_TIMEOUT if kind == "complete" else SCHEMA_TIMEOUT)
-        dl = _insp_dl(cmd, default_s, self._t0)
+        dl = _inspection_deadline(cmd, default_s, self._t0)
         if dl <= _now():
             self._emit(_expired_inspection_event(kind, rid))
             return

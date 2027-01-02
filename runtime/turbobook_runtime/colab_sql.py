@@ -5,10 +5,6 @@ import os as _os
 import urllib.parse as _urllib_parse
 
 
-def _reconcile_ddb(conn, ns, clear_all=False):
-    _reconcile_duckdb_registry(conn, ns.setdefault("__turbobook_duckdb_reg__", {}), ns, clear_all=clear_all)
-
-
 def _sync_ddb(conn, ns, track=True):
     _sync_duckdb_registry(conn, ns.setdefault("__turbobook_duckdb_reg__", {}), ns, track=track)
 
@@ -99,13 +95,3 @@ def _introspect_remote_sql(spec_json, notebook_ns):
             if conn is not None and should_close:
                 conn.close()
     print("__TB_SCHEMA__" + _json.dumps(tables))
-
-
-# Short aliases preserved for existing remote SQL unit tests.
-_sql_st, _split_sq, _infer_t, _ns_dfs, _fmt_tbl = (
-    _sql_tail_state,
-    _split_sqlite_statements,
-    _infer_column_types,
-    _namespace_dataframes,
-    _format_sql_table_name,
-)

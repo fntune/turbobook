@@ -477,9 +477,13 @@ def _check_complete(obj: Any, data: bytes) -> None:
 def _read_bounded_chunks(stream, end: float | None, *, max_bytes: int | None = None, decode_content: bool = False) -> bytes:
     read1 = getattr(stream, "read1", None)
     if not callable(read1):
+        if end is not None and _now() >= end:
+            _raise_deadline()
         return stream.read() if max_bytes is None else stream.read(max_bytes)
     chunks, got = [], 0
     while max_bytes is None or got < max_bytes:
+        if end is not None and _now() >= end:
+            _raise_deadline()
         want = 16384 if max_bytes is None else min(16384, max_bytes - got)
         chunk = read1(want, decode_content=True) if decode_content else read1(want)
         if not chunk:

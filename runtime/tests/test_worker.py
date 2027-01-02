@@ -422,7 +422,7 @@ def test_worker_direct_host_anchored_deadline_offset_384k_stdin_reply_cpu_work(
 ) -> None:
     from runtime.turbobook_runtime import worker as worker_mod
 
-    assert_deadline_helper_edge_cases(worker_mod._insp_dl)
+    assert_deadline_helper_edge_cases(worker_mod._inspection_deadline)
     _, sqlite_conn = make_sqlite_db(tmp_path, "direct.sqlite", conn_id="direct-spy-db")
 
     with spawn_local_worker(tmp_path, timeout=15.0, sock_buf=16384, kill_on_exit=True) as client:
@@ -440,3 +440,67 @@ def test_tables_scalar_handles_decimal_bytearray_and_memoryview() -> None:
     assert tables._scalar(memoryview(b"hello")) == ("b'hello'", False)
     val, truncated = tables._scalar(bytearray(b"x" * 512))
     assert truncated is True and isinstance(val, str) and val.startswith("b'")
+
+
+def test_duckdb_aborted_transaction_rolls_back_and_recovers() -> None:
+    duckdb = pytest.importorskip("duckdb")
+    pd = pytest.importorskip("pandas")
+    from runtime.turbobook_runtime import sql_core
+
+    conn = duckdb.connect(":memory:")
+    try:
+        ns: dict[str, Any] = {"df": pd.DataFrame({"x": [41]})}
+        reg: dict[int, set[str]] = {}
+
+        res = sql_core._execute_duckdb_statements(
+            conn, "SELECT * FROM df", ns, reg, bind_into=False, track_views=True,
+        )
+        assert res.rows == [(41,)] and reg[id(conn)] == {"df"}
+
+        sql_core._execute_duckdb_statements(
+            conn, "BEGIN", ns, reg, bind_into=False, track_views=True,
+        )
+        with pytest.raises(Exception):
+            conn.execute("SELECT * FROM missing_aborted_tx_tbl")
+
+        # Next SQL cell hits aborted tx during _sync_duckdb_registry; rollback clears the wedge.
+        with pytest.raises(RuntimeError, match="Failed to synchronize DuckDB DataFrame view 'df'"):
+            sql_core._execute_duckdb_statements(
+                conn, "SELECT * FROM df", ns, reg, bind_into=False, track_views=True,
+            )
+        assert not sql_core._duckdb_in_tx(conn) and id(conn) not in reg
+
+        recovered = sql_core._execute_duckdb_statements(
+            conn, "SELECT * FROM df", ns, reg, bind_into=False, track_views=True,
+        )
+        assert recovered.rows == [(41,)] and reg[id(conn)] == {"df"}
+    finally:
+        conn.close()
+
+    # Preserve FlakyDuckDBConn behavior when rollback() is absent and sync fails.
+    class FlakyNoRollbackConn:
+        def __init__(self) -> None:
+            self.fail_unreg = True
+            self.fail_reg = False
+            self.views: set[str] = set()
+
+        def register(self, name: str, _obj: Any) -> None:
+            if self.fail_reg:
+                raise RuntimeError("empty df")
+            self.views.add(name)
+
+        def unregister(self, name: str) -> None:
+            if self.fail_unreg:
+                raise RuntimeError("transient unregister error")
+            self.views.discard(name)
+
+    flaky = FlakyNoRollbackConn()
+    flaky_ns: dict[str, Any] = {"df": pd.DataFrame({"x": [1]})}
+    flaky_reg: dict[int, set[str]] = {}
+    sql_core._sync_duckdb_registry(flaky, flaky_reg, flaky_ns, track=True)
+    flaky.fail_reg = True
+    with pytest.raises(RuntimeError, match="Failed to synchronize DuckDB DataFrame view 'df'"):
+        sql_core._execute_duckdb_statements(
+            flaky, "SELECT * FROM df", flaky_ns, flaky_reg, bind_into=False, track_views=True,
+        )
+    assert flaky_reg[id(flaky)] == {"df"} and "df" in flaky.views

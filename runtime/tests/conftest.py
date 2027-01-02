@@ -34,9 +34,10 @@ TABLE_MIME = "application/vnd.turbobook.table+json"
 WIDGET_MIME = "application/vnd.turbobook.widget+json"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
+DEADLINES_SRC = (RUNTIME / "deadlines.py").read_text(encoding="utf-8")
 EXPLORATION_STATE_SRC = (RUNTIME / "exploration_state.py").read_text(encoding="utf-8")
 CHECKPOINTS_SRC = (RUNTIME / "checkpoints.py").read_text(encoding="utf-8")
-EXPLORATION_SRC = (RUNTIME / "exploration.py").read_text(encoding="utf-8")
+EXPLORATION_SRC = DEADLINES_SRC + "\n" + (RUNTIME / "exploration.py").read_text(encoding="utf-8")
 SNAPSHOT_CODEC_SRC = EXPLORATION_STATE_SRC + "\n" + CHECKPOINTS_SRC
 
 
