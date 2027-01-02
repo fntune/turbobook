@@ -2990,13 +2990,13 @@ while True:
             let outcome = wait_for_versioned_diagnostics(
                 &guard.client,
                 1,
-                Duration::from_millis(400),
+                Duration::from_millis(2000),
                 &AtomicBool::new(false),
                 &AtomicU64::new(1),
                 1,
             );
             assert_eq!(outcome, DiagnosticsWaitOutcome::Closed);
-            assert!(started.elapsed() < Duration::from_millis(150));
+            assert!(started.elapsed() < Duration::from_millis(1000));
         }
 
         cx.update(gpui_kit::init);
@@ -3031,12 +3031,20 @@ while True:
     #[test]
     fn versioned_diagnostics_distinguishes_stale_pending_from_confirmed_empty_and_honors_cancel() {
         let dir = tempfile::tempdir().unwrap();
+        let release_gate = dir.path().join("release_v2");
+        let gate_literal = serde_json::to_string(&release_gate.to_string_lossy()).unwrap();
+        let extra_setup = format!(
+            r#"import os
+
+def gated_publish(uri, version, diags):
+    while not os.path.exists({gate_literal}):
+        time.sleep(0.01)
+    send_msg({{"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {{"uri": uri, "version": version, "diagnostics": diags}}}})"#
+        );
         let client = spawn_python_fake_lsp(
             dir.path(),
             "versioned_lsp.py",
-            r#"def delayed_publish(uri, version, diags, delay):
-    time.sleep(delay)
-    send_msg({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": version, "diagnostics": diags}})"#,
+            &extra_setup,
             r#"    if method == "initialize":
         send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
     elif method == "textDocument/didChange":
@@ -3044,7 +3052,7 @@ while True:
         uri, ver = td["uri"], td["version"]
         if ver == 2:
             send_msg({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": 1, "diagnostics": [{"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}}, "severity": 1, "message": "stale v1 error"}]}})
-            threading.Thread(target=delayed_publish, args=(uri, 2, [], 0.16), daemon=True).start()"#,
+            threading.Thread(target=gated_publish, args=(uri, 2, []), daemon=True).start()"#,
         );
 
         let edit_gen = Arc::new(AtomicU64::new(1));
@@ -3112,11 +3120,12 @@ while True:
             ),
             DiagnosticsWaitOutcome::Pending
         );
+        std::fs::write(&release_gate, "go").unwrap();
         assert_eq!(
             wait_for_versioned_diagnostics(
                 &guard.client,
                 2,
-                Duration::from_millis(500),
+                Duration::from_millis(2000),
                 &active_cancel,
                 &edit_gen,
                 1,

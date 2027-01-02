@@ -799,18 +799,18 @@ def test_slow_chunked_partial_trailer_gzip_and_redirect_error_bodies_abort_befor
         seen_paths.append(path)
         if path == "/fast-ok":
             client_ports.append(peer_port)
-            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\n\r\n{"assignments":[]}')
+            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{"assignments":[]}')
             return
         if path == "/fast-chunks":
             body = b"".join(f"{len(p):x}\r\n".encode() + p + b"\r\n" for p in chunks_payload) + b"0\r\n\r\n"
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n" + body)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + body)
             return
         if path == "/trunc-zero-sess":
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0")
             return
         if path in ("/redir-302", "/redir-307"):
             code = b"302 Found" if path.endswith("302") else b"307 Temporary Redirect"
-            conn.sendall(b"HTTP/1.1 " + code + b"\r\nLocation: /slow-chunks\r\nContent-Length: 0\r\n\r\n")
+            conn.sendall(b"HTTP/1.1 " + code + b"\r\nLocation: /slow-chunks\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         if path == "/slow-chunks":
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -976,7 +976,7 @@ def test_slow_response_headers_abort_within_deadline_all_transports_and_zero_str
                 )
                 continue
             if path == "/302-to-slow":
-                conn.sendall(b"HTTP/1.1 302 Found\r\nLocation: /slow-hdr\r\nContent-Length: 0\r\n\r\n")
+                conn.sendall(b"HTTP/1.1 302 Found\r\nLocation: /slow-hdr\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 return
             if path.startswith("/sess-"):
                 client_ports.append(peer_port)
@@ -1055,15 +1055,15 @@ def test_authorized_session_chunked_trailing_ows_rejects_incomplete_and_decodes_
         "/space-trunc": b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked \r\n\r\n2\r\n{}\r\n0",
         "/tab-trunc": b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\t\r\n\r\n2\r\n{}\r\n0",
         "/dup-te": b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked, chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
-        "/space-ok": b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked \r\n\r\n2\r\n{}\r\n0\r\n\r\n",
-        "/tab-ok": b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\t\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        "/space-ok": b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked \r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        "/tab-ok": b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\t\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
     }
 
     def handle_conn(conn: socket.socket, _peer_port: int) -> None:
         conn.settimeout(2.0)
         first = conn.recv(4096).split(b"\r\n", 1)[0].decode("latin-1")
         path = first.split(" ")[1] if len(first.split(" ")) >= 2 else "/"
-        conn.sendall(responses.get(path, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"))
+        conn.sendall(responses.get(path, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
 
     with run_raw_tcp_server(handle_conn) as (base, _port):
         sess = auth_worker._wrap_deadline_session(
