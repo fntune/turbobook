@@ -23,12 +23,12 @@ from pathlib import Path
 from typing import Any
 
 if "_http_json" not in globals():
-    if __package__:
-        from .colab_http import *  # noqa: F403
-    elif __name__ == "__main__":
-        from colab_http import *  # noqa: F403
-    else:
-        from runtime.turbobook_runtime.colab_http import *  # noqa: F403
+    import importlib
+
+    _pfx = f"{__package__}." if __package__ else ("" if __name__ == "__main__" else "runtime.turbobook_runtime.")
+    _m = importlib.import_module(f"{_pfx}colab_http")
+    globals().update({k: getattr(_m, k) for k in dir(_m) if not (k.startswith("__") and k.endswith("__"))})
+    del importlib, _pfx, _m
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email"

@@ -1430,7 +1430,18 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
             return false;
         }
 
-        let mut available_keys = newly_vacated.clone();
+        let vacatable: HashSet<String> = newly_vacated
+            .iter()
+            .filter(|key| {
+                self.key_protections
+                    .get(*key)
+                    .and_then(|prot| prot.pending_vacation.as_ref())
+                    .is_some_and(|v| self.data.entries.contains_key(&v.dest_key))
+            })
+            .cloned()
+            .collect();
+
+        let mut available_keys = vacatable.clone();
         let mut commit_mask = vec![false; self.deferred_commits.len()];
         loop {
             let mut changed = false;
@@ -1439,8 +1450,9 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
                     continue;
                 }
                 let blocked_by_vacation = self.is_pending_vacation(&commit.new_key)
-                    && !newly_vacated.contains(&commit.new_key);
-                let blocked_by_unresolved = self.is_pinned_unresolved(&commit.new_key);
+                    && !vacatable.contains(&commit.new_key);
+                let blocked_by_unresolved = self.is_pinned_unresolved(&commit.new_key)
+                    && !vacatable.contains(&commit.new_key);
                 let dest_free = available_keys.contains(&commit.new_key)
                     || !self.data.entries.contains_key(&commit.new_key);
                 if !blocked_by_vacation && !blocked_by_unresolved && dest_free {
@@ -1457,15 +1469,8 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
         }
 
         let pre_commit_entries = self.data.entries.clone();
-        for key in &newly_vacated {
-            if let Some(vacation) = self
-                .key_protections
-                .get(key)
-                .and_then(|prot| prot.pending_vacation.as_ref())
-                && self.data.entries.contains_key(&vacation.dest_key)
-            {
-                self.data.entries.remove(key);
-            }
+        for key in &vacatable {
+            self.data.entries.remove(key);
         }
         for (idx, commit) in self.deferred_commits.iter().enumerate() {
             if commit_mask[idx] && commit.blocking_recent_paths.is_empty() {
@@ -1488,7 +1493,11 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
         }
 
         for key in &newly_vacated {
-            self.clear_pending_vacation(key);
+            if vacatable.contains(key) {
+                self.key_protections.remove(key);
+            } else {
+                self.clear_pending_vacation(key);
+            }
         }
         let mut remaining_deferred = Vec::new();
         let deferred = std::mem::take(&mut self.deferred_commits);
@@ -2510,6 +2519,81 @@ mod tests {
         assert!(!store.persisted_entries().contains_key(&a));
         assert_eq!(store.persisted_entries().get(&b), Some(&b));
         assert_eq!(store.persisted_entries().get(&c), Some(&c));
+    }
+
+    #[test]
+    fn finalize_vacated_clears_unresolved_pin_and_commits_deferred_without_reresolve() {
+        let a = PathBuf::from("/tmp/vacate-while-unres/A.tb");
+        let b = PathBuf::from("/tmp/vacate-while-unres/B.tb");
+        let c = PathBuf::from("/tmp/vacate-while-unres/C.tb");
+        let d = PathBuf::from("/tmp/vacate-while-unres/D.tb");
+        let e = PathBuf::from("/tmp/vacate-while-unres/E.tb");
+        let b_key = b.to_string_lossy().into_owned();
+        let d_key = d.to_string_lossy().into_owned();
+
+        let mut store = TestBookmarkStore::new();
+        store.register_bookmark(a.clone(), b.clone());
+        store.register_bookmark(b.clone(), c.clone());
+        store.register_bookmark(d.clone(), e.clone());
+
+        // Phase 1: B -> C (with deferred A -> B) and solo D -> E both enter pending_vacation
+        // because recent entries at B and D have not migrated yet.
+        let resolved = store.resolve_saved_batch(&[
+            SavedBatchQuery {
+                path: a.clone(),
+                acquire_scope: true,
+                defer_key_reuse: false,
+            },
+            SavedBatchQuery {
+                path: b.clone(),
+                acquire_scope: false,
+                defer_key_reuse: true,
+            },
+            SavedBatchQuery {
+                path: d.clone(),
+                acquire_scope: false,
+                defer_key_reuse: true,
+            },
+        ]);
+        assert_eq!(resolved[0].resolved, b);
+        assert_eq!(resolved[1].resolved, c);
+        assert_eq!(resolved[2].resolved, e);
+
+        // Both B and D temporarily fail resolution before recent migration retries.
+        store.mark_unresolved(b.clone());
+        store.mark_unresolved(d.clone());
+        assert!(matches!(
+            store.acquire_recent(&b),
+            RecentBookmarkLookup::Unavailable(ref p) if p == &b
+        ));
+        assert!(matches!(
+            store.acquire_recent(&d),
+            RecentBookmarkLookup::Unavailable(ref p) if p == &d
+        ));
+        assert!(store.is_pinned_unresolved(&b_key));
+        assert!(store.is_pinned_unresolved(&d_key));
+
+        // Phase 2 runs BEFORE B or D re-resolve (e.g. `retry_pending_recent_migrations`
+        // gated on persisted C and E). Both vacate cleanly: A -> B commits, D is removed,
+        // and neither leaks a stale `pinned_unresolved` entry.
+        assert!(store.finalize_vacated_bookmark_keys(&[b.clone(), d.clone()]));
+        assert!(!store.persisted_entries().contains_key(&a));
+        assert_eq!(store.persisted_entries().get(&b), Some(&b));
+        assert_eq!(store.persisted_entries().get(&c), Some(&c));
+        assert!(!store.persisted_entries().contains_key(&d));
+        assert_eq!(store.persisted_entries().get(&e), Some(&e));
+        assert!(!store.is_pinned_unresolved(&b_key));
+        assert!(!store.is_pinned_unresolved(&d_key));
+        assert!(!store.key_protections.contains_key(&b_key));
+        assert!(!store.key_protections.contains_key(&d_key));
+
+        // Ordinary Save at vacated key D (and B) must NOT be permanently blocked.
+        store.clear_unresolved(&b);
+        store.clear_unresolved(&d);
+        store.record_save_path(&d);
+        assert_eq!(store.persisted_entries().get(&d), Some(&d));
+        store.record_save_path(&b);
+        assert_eq!(store.persisted_entries().get(&b), Some(&b));
     }
 
     #[cfg(all(target_os = "macos", feature = "mac-app-store"))]

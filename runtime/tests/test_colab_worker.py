@@ -2595,3 +2595,27 @@ def test_read_bounded_chunks_enforces_deadline_in_loop(monkeypatch: pytest.Monke
     with pytest.raises(TimeoutError, match="deadline"):
         colab_worker._read_bounded_chunks(plain, end=101.0)
     assert plain.called is False
+
+
+def test_colab_api_standalone_import_and_cli_entrypoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    mod = importlib.reload(importlib.import_module("runtime.turbobook_runtime.colab_api"))
+    assert callable(mod._http_json) and callable(mod._env_dl) and callable(mod._config_dir)
+    status = mod.api_auth_status({"token": "tok-standalone"})
+    assert status["authenticated"] is True and status["token_present"] is True
+
+    script = Path(colab_worker.__file__).resolve().with_name("colab_api.py")
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        input=json.dumps({"action": "auth_status", "params": {"token": "tok-cli"}}) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+        env={**os.environ, "HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "cfg")},
+    )
+    reply = json.loads(proc.stdout.strip())
+    assert reply["ok"] is True and reply["data"]["authenticated"] is True and reply["data"]["token_present"] is True
