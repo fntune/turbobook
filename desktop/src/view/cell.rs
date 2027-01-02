@@ -1770,9 +1770,7 @@ impl Notebook {
             .and_then(|state| state.active.as_ref())
             .and_then(|id| self.runs.get(id))
             .filter(|run| run.run.cell.as_deref() == Some(&id));
-        let latest = indexed
-            .and_then(|index| index.latest.as_ref())
-            .and_then(|id| self.runs.get(id));
+        let latest = self.latest_visible_run_for_cell(&id);
         let result = cell.filter(|cell| {
             cell.result_revision.is_some()
                 || cell.previous_session

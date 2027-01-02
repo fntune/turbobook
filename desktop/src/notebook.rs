@@ -2127,7 +2127,7 @@ impl Notebook {
                                 || drive_pull_committed_change
                                 || matches!(
                                     change_kind.as_str(),
-                                    "drive_sync_completed" | "reloaded"
+                                    "outputs_cleared" | "drive_sync_completed" | "reloaded"
                                 ))
                             && !cell_run_ids.is_empty()
                         {
@@ -2544,6 +2544,33 @@ impl Notebook {
             .get(cell_id)
             .filter(|range| range.count > 0)
             .cloned()
+    }
+
+    pub(crate) fn is_cell_run_detached(&self, cell_id: &str, run_id: &str) -> bool {
+        self.detached_cell_runs
+            .get(cell_id)
+            .is_some_and(|detached| detached.contains(run_id))
+    }
+
+    /// Return the cell's latest run for inline cell status/problem display, hiding runs that were
+    /// cleared by `ClearOutputs` or detached when the cell's result was replaced with an empty cell.
+    pub(crate) fn latest_visible_run_for_cell(&self, cell_id: &str) -> Option<&RunView> {
+        let latest_id = self.runs_by_cell.get(cell_id)?.latest.as_deref()?;
+        if self.is_cell_run_detached(cell_id, latest_id) {
+            return None;
+        }
+        let view = self.runs.get(latest_id)?;
+        if view.run.outcome.is_some()
+            && view.run.started
+            && self.cell(cell_id).is_some_and(|cell| {
+                cell.result_revision.is_none()
+                    && !cell.previous_session
+                    && self.cell_outputs.get(cell_id).is_none_or(|r| r.count == 0)
+            })
+        {
+            return None;
+        }
+        Some(view)
     }
 
     /// Return the cell's latest completed run ONLY when it is the cell's current producing run

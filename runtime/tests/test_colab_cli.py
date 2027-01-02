@@ -333,6 +333,68 @@ def test_failed_colab_refresh_stops_discovery(
     adc.assert_not_called()
 
 
+def test_colab_cli_keyring_refresh_writes_iso_expiry_and_normalizes_numeric_expiry(
+    auth_worker: ModuleType, keyring: Mock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, google_creds, _ = _require_google_http()
+    future_ts = time.time() + 3600
+
+    # 1. Fallback refresh (when google-colab-cli is not installed) must persist ISO-8601 UTC
+    #    expiry and no stray access_token so google.oauth2.credentials parses it cleanly later.
+    saved: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(auth_worker, "google_colab", None)
+    cli_cred_json = json.dumps({
+        "token": "expired-token",
+        "refresh_token": "fake-refresh",
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "client_id": "fake-client",
+        "client_secret": "fake-secret",
+        "expiry": "2020-01-01T00:00:00Z",
+    })
+    auth_worker._read_keyring_secret.side_effect = (
+        lambda svc, usr: cli_cred_json if (svc, usr) == auth_worker._KEYRING_CLI else None
+    )
+    auth_worker._refresh_oauth_token.side_effect = None
+    auth_worker._refresh_oauth_token.return_value = {"access_token": "refreshed-tok", "expiry": future_ts}
+    monkeypatch.setattr(auth_worker, "_write_keyring_secret", lambda svc, usr, val: saved.append((svc, usr, val)))
+
+    token, meta = auth_worker.resolve_access_token()
+    assert token == "refreshed-tok" and meta["source"] == auth_worker.COLAB_CLI_SOURCE
+    assert len(saved) == 1
+    written = json.loads(saved[0][2])
+    assert "access_token" not in written
+    assert isinstance(written["expiry"], str) and written["expiry"].endswith("Z")
+    parsed = google_creds.Credentials.from_authorized_user_info(written)
+    assert parsed.token == "refreshed-tok" and parsed.valid
+
+    # 2. Existing keyring entries containing a legacy float expiry are normalized and repaired
+    #    back to ISO-8601 when google-colab-cli is available, instead of crashing with AttributeError.
+    monkeypatch.setattr(auth_worker, "google_colab", SimpleNamespace(Client=Mock(), Prod=Mock()))
+    monkeypatch.setattr(auth_worker, "Credentials", google_creds.Credentials, raising=False)
+    monkeypatch.setattr(auth_worker, "NoKeyringError", MissingKeyring, raising=False)
+    keyring.get_password.return_value = json.dumps({
+        "token": "live-tok",
+        "access_token": "live-tok",
+        "refresh_token": "fake-refresh",
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "client_id": "fake-client",
+        "client_secret": "fake-secret",
+        "expiry": future_ts,
+    })
+    token2, meta2 = auth_worker.resolve_access_token()
+    assert token2 == "live-tok" and meta2["source"] == auth_worker.COLAB_CLI_SOURCE
+    keyring.set_password.assert_called_once()
+    repaired = json.loads(keyring.set_password.call_args.args[2])
+    assert isinstance(repaired["expiry"], str) and repaired["expiry"].endswith("Z")
+
+    # 3. Non-finite/out-of-range numeric expiry produces an actionable invalid-credential error.
+    keyring.set_password.reset_mock()
+    keyring.get_password.return_value = json.dumps({"token": "bad", "expiry": 1e30})
+    with pytest.raises(RuntimeError, match="saved Colab CLI credential is invalid"):
+        auth_worker.resolve_access_token()
+    keyring.set_password.assert_not_called()
+
+
 def test_invalid_configured_adc_does_not_switch_to_default_file(
     auth_worker: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
