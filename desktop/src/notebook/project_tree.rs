@@ -1,16 +1,23 @@
 use super::*;
-use crate::appearance::Shell;
+use crate::appearance::{Colors, Shell};
 use gpui_kit::{
-    Anchor, KeyDownEvent, MouseButton, Role, WeakEntity,
+    Anchor, Div, ElementId, InteractiveElement as _, KeyDownEvent, MouseButton, ParentElement as _,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon,
+        ActiveTheme as _, Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
         tooltip::Tooltip,
     },
+    div,
     prelude::FluentBuilder as _,
 };
+
+fn row() -> Div {
+    div().flex().items_center().flex_wrap().gap(px(5.))
+}
 
 impl Notebook {
     pub(super) fn begin_rename_file(
@@ -25,18 +32,18 @@ impl Notebook {
             .unwrap_or_default();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
         input.read(cx).focus_handle(cx).focus(window, cx);
-        self.agents.navigator.rename_file = Some((path, input));
+        self.agents.set_rename_file(path, input);
         cx.notify();
     }
 
     pub(super) fn cancel_rename_file(&mut self, cx: &mut Context<Self>) {
-        if self.agents.navigator.rename_file.take().is_some() {
+        if self.agents.take_rename_file().is_some() {
             cx.notify();
         }
     }
 
     fn commit_rename_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((old_path, input)) = self.agents.navigator.rename_file.take() else {
+        let Some((old_path, input)) = self.agents.take_rename_file() else {
             return;
         };
         let new_name = input.read(cx).value().to_string();
@@ -323,7 +330,7 @@ impl Notebook {
         if has_scratch {
             tree = self.append_scratch_section(tree, &workspace, colors, cx);
         }
-        if self.agents.project.is_none() {
+        if !self.agents.has_project() {
             tree = tree.child(
                 div()
                     .id("navigator-open-folder")

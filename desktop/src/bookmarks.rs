@@ -396,21 +396,34 @@ impl BookmarkBackend for MacOsBookmarkBackend {
     }
 }
 
-/// Per-persisted-key protection status preventing unresolved entries or un-migrated
-/// `native-recent.json` entries from being shadowed or overwritten prematurely.
 #[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
 #[derive(Clone, Debug)]
-enum KeyProtection {
+struct PendingKeyVacation {
+    blocking_recent_paths: HashSet<PathBuf>,
+    dest_key: String,
+}
+
+/// Per-persisted-key protection status preventing unresolved entries or un-migrated
+/// `native-recent.json` entries from being shadowed or overwritten prematurely.
+/// Both states are orthogonal: a key awaiting vacation can temporarily fail to resolve
+/// (e.g. unmounted volume) and later resolve again without losing its pending vacation.
+#[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
+#[derive(Clone, Debug, Default)]
+struct KeyProtection {
     /// Resolution failed (e.g. unmounted volume): never shadow with a foreign alias or
     /// overwrite on ordinary Save until the key resolves again.
-    PinnedUnresolved,
+    pinned_unresolved: bool,
     /// Phase-1 persisted the replacement bookmark at `dest_key`; keep the old key intact
     /// on disk until every listed `native-recent.json` path is durably rewritten, then
     /// Phase-2 removes/reuses it.
-    PendingVacation {
-        blocking_recent_paths: HashSet<PathBuf>,
-        dest_key: String,
-    },
+    pending_vacation: Option<PendingKeyVacation>,
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
+impl KeyProtection {
+    fn is_empty(&self) -> bool {
+        !self.pinned_unresolved && self.pending_vacation.is_none()
+    }
 }
 
 #[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
@@ -477,21 +490,59 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
     }
 
     fn is_pinned_unresolved(&self, key: &str) -> bool {
-        matches!(
-            self.key_protections.get(key),
-            Some(KeyProtection::PinnedUnresolved)
-        )
+        self.key_protections
+            .get(key)
+            .is_some_and(|prot| prot.pinned_unresolved)
     }
 
     fn is_pending_vacation(&self, key: &str) -> bool {
-        matches!(
-            self.key_protections.get(key),
-            Some(KeyProtection::PendingVacation { .. })
-        )
+        self.key_protections
+            .get(key)
+            .is_some_and(|prot| prot.pending_vacation.is_some())
+    }
+
+    fn mark_pinned_unresolved(&mut self, key: String) {
+        self.key_protections
+            .entry(key)
+            .or_default()
+            .pinned_unresolved = true;
     }
 
     fn clear_pinned_unresolved(&mut self, key: &str) {
-        if self.is_pinned_unresolved(key) {
+        let remove = if let Some(prot) = self.key_protections.get_mut(key) {
+            prot.pinned_unresolved = false;
+            prot.is_empty()
+        } else {
+            false
+        };
+        if remove {
+            self.key_protections.remove(key);
+        }
+    }
+
+    fn set_pending_vacation(
+        &mut self,
+        key: String,
+        blocking_recent_paths: HashSet<PathBuf>,
+        dest_key: String,
+    ) {
+        self.key_protections
+            .entry(key)
+            .or_default()
+            .pending_vacation = Some(PendingKeyVacation {
+            blocking_recent_paths,
+            dest_key,
+        });
+    }
+
+    fn clear_pending_vacation(&mut self, key: &str) {
+        let remove = if let Some(prot) = self.key_protections.get_mut(key) {
+            prot.pending_vacation = None;
+            prot.is_empty()
+        } else {
+            false
+        };
+        if remove {
             self.key_protections.remove(key);
         }
     }
@@ -616,8 +667,13 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
     fn is_key_pinned_for_other(&self, path: &Path, canonical: &Path) -> bool {
         let path_key = path.to_string_lossy();
         let canon_key = canonical.to_string_lossy();
-        self.key_protections.contains_key(path_key.as_ref())
-            || self.key_protections.contains_key(canon_key.as_ref())
+        self.key_protections
+            .get(path_key.as_ref())
+            .is_some_and(|prot| !prot.is_empty())
+            || self
+                .key_protections
+                .get(canon_key.as_ref())
+                .is_some_and(|prot| !prot.is_empty())
     }
 
     pub(crate) fn record_path(&mut self, path: &Path) {
@@ -873,8 +929,7 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
     ) -> RecentBookmarkLookup {
         let exact_match = Path::new(matched_key) == target;
         let Some(resolved) = self.backend.resolve_bookmark(matched_key, encoded) else {
-            self.key_protections
-                .insert(matched_key.to_owned(), KeyProtection::PinnedUnresolved);
+            self.mark_pinned_unresolved(matched_key.to_owned());
             return RecentBookmarkLookup::Unavailable(target.to_path_buf());
         };
         let resolved_path = resolved.path.clone();
@@ -1155,8 +1210,7 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
             self.clear_pinned_unresolved(key);
         }
         for key in unresolved_keys {
-            self.key_protections
-                .insert(key, KeyProtection::PinnedUnresolved);
+            self.mark_pinned_unresolved(key);
         }
 
         // Fixed-point pass 1: never overwrite ANY persisted key in `snapshot_entries`
@@ -1207,7 +1261,7 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
         let mut phase1_protected_old_keys: HashSet<String> = self
             .key_protections
             .iter()
-            .filter(|(_, prot)| matches!(prot, KeyProtection::PendingVacation { .. }))
+            .filter(|(_, prot)| prot.pending_vacation.is_some())
             .map(|(key, _)| key.clone())
             .collect();
         for r in &relocations {
@@ -1283,12 +1337,10 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
                 if r.new_key != r.old_key
                     && let Some(blocking) = deferred_recent_keys.get(&r.old_key)
                 {
-                    self.key_protections.insert(
+                    self.set_pending_vacation(
                         r.old_key.clone(),
-                        KeyProtection::PendingVacation {
-                            blocking_recent_paths: blocking.clone(),
-                            dest_key: r.new_key.clone(),
-                        },
+                        blocking.clone(),
+                        r.new_key.clone(),
                     );
                 }
                 self.session_aliases.remove(&r.new_key);
@@ -1349,7 +1401,7 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
         let has_pending_vacations = self
             .key_protections
             .values()
-            .any(|p| matches!(p, KeyProtection::PendingVacation { .. }));
+            .any(|p| p.pending_vacation.is_some());
         if migrated_recent_paths.is_empty()
             || (!has_pending_vacations && self.deferred_commits.is_empty())
         {
@@ -1358,25 +1410,20 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
         let prev_protections = self.key_protections.clone();
         let prev_deferred = self.deferred_commits.clone();
         for prot in self.key_protections.values_mut() {
-            if let KeyProtection::PendingVacation {
-                blocking_recent_paths,
-                ..
-            } = prot
-            {
+            if let Some(vacation) = &mut prot.pending_vacation {
                 for migrated in migrated_recent_paths {
-                    blocking_recent_paths.remove(migrated);
+                    vacation.blocking_recent_paths.remove(migrated);
                 }
             }
         }
         let newly_vacated: HashSet<String> = self
             .key_protections
             .iter()
-            .filter_map(|(k, prot)| match prot {
-                KeyProtection::PendingVacation {
-                    blocking_recent_paths,
-                    ..
-                } if blocking_recent_paths.is_empty() => Some(k.clone()),
-                _ => None,
+            .filter_map(|(k, prot)| {
+                prot.pending_vacation
+                    .as_ref()
+                    .filter(|v| v.blocking_recent_paths.is_empty())
+                    .map(|_| k.clone())
             })
             .collect();
         if newly_vacated.is_empty() {
@@ -1411,9 +1458,11 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
 
         let pre_commit_entries = self.data.entries.clone();
         for key in &newly_vacated {
-            if let Some(KeyProtection::PendingVacation { dest_key, .. }) =
-                self.key_protections.get(key)
-                && self.data.entries.contains_key(dest_key)
+            if let Some(vacation) = self
+                .key_protections
+                .get(key)
+                .and_then(|prot| prot.pending_vacation.as_ref())
+                && self.data.entries.contains_key(&vacation.dest_key)
             {
                 self.data.entries.remove(key);
             }
@@ -1439,18 +1488,17 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
         }
 
         for key in &newly_vacated {
-            self.key_protections.remove(key);
+            self.clear_pending_vacation(key);
         }
         let mut remaining_deferred = Vec::new();
-        for (idx, commit) in self.deferred_commits.drain(..).enumerate() {
+        let deferred = std::mem::take(&mut self.deferred_commits);
+        for (idx, commit) in deferred.into_iter().enumerate() {
             if commit_mask[idx] {
                 if !commit.blocking_recent_paths.is_empty() {
-                    self.key_protections.insert(
+                    self.set_pending_vacation(
                         commit.old_key.clone(),
-                        KeyProtection::PendingVacation {
-                            blocking_recent_paths: commit.blocking_recent_paths,
-                            dest_key: commit.new_key.clone(),
-                        },
+                        commit.blocking_recent_paths,
+                        commit.new_key.clone(),
                     );
                 }
                 self.session_aliases.remove(&commit.new_key);
@@ -1634,6 +1682,10 @@ mod fake_backend {
 
         pub(crate) fn mark_unresolved(&mut self, key: PathBuf) {
             self.backend.unresolved_keys.insert(key);
+        }
+
+        pub(crate) fn clear_unresolved(&mut self, key: &Path) {
+            self.backend.unresolved_keys.remove(key);
         }
 
         pub(crate) fn starts(&self) -> &Arc<std::sync::Mutex<Vec<PathBuf>>> {
@@ -2378,6 +2430,86 @@ mod tests {
             "A's original bookmark must stay untouched when destination B is pinned"
         );
         assert_eq!(unresolved.persistable_path(&b), a);
+    }
+
+    #[test]
+    fn pending_vacation_survives_temporary_unresolution_and_reresolution() {
+        let a = PathBuf::from("/tmp/vacate-unres/A.tb");
+        let b = PathBuf::from("/tmp/vacate-unres/B.tb");
+        let c = PathBuf::from("/tmp/vacate-unres/C.tb");
+
+        let mut store = TestBookmarkStore::new();
+        store.register_bookmark(a.clone(), b.clone());
+        store.register_bookmark(b.clone(), c.clone());
+
+        // Phase 1: B -> C is referenced by an un-migrated recent entry (`defer_key_reuse: true`),
+        // so C is persisted, B enters `pending_vacation`, and A -> B is deferred to Phase 2.
+        let resolved = store.resolve_saved_batch(&[
+            SavedBatchQuery {
+                path: a.clone(),
+                acquire_scope: true,
+                defer_key_reuse: false,
+            },
+            SavedBatchQuery {
+                path: b.clone(),
+                acquire_scope: false,
+                defer_key_reuse: true,
+            },
+        ]);
+        assert_eq!(resolved[0].resolved, b);
+        assert_eq!(resolved[1].resolved, c);
+        assert_eq!(store.persisted_entries().get(&a), Some(&b));
+        assert_eq!(store.persisted_entries().get(&b), Some(&c));
+        assert_eq!(store.persisted_entries().get(&c), Some(&c));
+
+        // B temporarily fails to resolve (e.g. volume unmounted) during both `acquire_recent`
+        // and `resolve_saved_batch`; neither path may clobber B's `pending_vacation`.
+        store.mark_unresolved(b.clone());
+        assert!(matches!(
+            store.acquire_recent(&b),
+            RecentBookmarkLookup::Unavailable(ref p) if p == &b
+        ));
+        let unres_batch = store.resolve_saved_batch(&[SavedBatchQuery {
+            path: b.clone(),
+            acquire_scope: false,
+            defer_key_reuse: true,
+        }]);
+        assert_eq!(unres_batch[0].resolved, b);
+        store.record_save_path(&b);
+        assert_eq!(
+            store.persisted_entries().get(&b),
+            Some(&c),
+            "ordinary Save at B must not overwrite B while unresolved + pending vacation"
+        );
+
+        // Volume remounts: B resolves again via `acquire_recent` (clearing `pinned_unresolved`),
+        // yet `pending_vacation` MUST remain intact so B is neither removed early nor overwritten
+        // by ordinary Save before `native-recent.json` migrates!
+        store.clear_unresolved(&b);
+        assert!(matches!(
+            store.acquire_recent(&b),
+            RecentBookmarkLookup::Ready { ref path, .. } if path == &c
+        ));
+        assert_eq!(
+            store.persisted_entries().get(&b),
+            Some(&c),
+            "re-resolving B must preserve its pending_vacation key on disk"
+        );
+        store.record_save_path(&b);
+        assert_eq!(
+            store.persisted_entries().get(&b),
+            Some(&c),
+            "ordinary Save at B must STILL be blocked after re-resolution until Phase 2 vacates B"
+        );
+
+        // Phase 2: once `native-recent.json` migrates B, B vacates cleanly and deferred A -> B commits!
+        assert!(
+            store.finalize_vacated_bookmark_keys(std::slice::from_ref(&b)),
+            "deferred A -> B commit must not be stranded after B temporarily failed resolution"
+        );
+        assert!(!store.persisted_entries().contains_key(&a));
+        assert_eq!(store.persisted_entries().get(&b), Some(&b));
+        assert_eq!(store.persisted_entries().get(&c), Some(&c));
     }
 
     #[cfg(all(target_os = "macos", feature = "mac-app-store"))]

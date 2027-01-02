@@ -1,11 +1,54 @@
 use super::*;
-use crate::appearance::{NavigatorTab, Shell};
+use crate::appearance::{Colors, NavigatorTab, Shell};
 use gpui_kit::{
-    Role,
+    Div, InteractiveElement as _, ParentElement as _, Role, StatefulInteractiveElement as _,
+    Styled as _,
     assets::IconName,
-    component::{ActiveTheme as _, Icon},
+    component::{ActiveTheme as _, Icon, Sizable as _},
+    div,
     prelude::FluentBuilder as _,
 };
+
+/// Parse an opening CommonMark fenced code block delimiter (3+ backticks or tildes,
+/// up to 3 leading spaces; backtick fences cannot contain backticks in the info string).
+pub(crate) fn parse_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
+    let stripped = line.strip_suffix('\r').unwrap_or(line);
+    let leading = stripped.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return None;
+    }
+    let rest = &stripped[leading..];
+    let fence_char = rest.chars().next()?;
+    if fence_char != '`' && fence_char != '~' {
+        return None;
+    }
+    let fence_len = rest.bytes().take_while(|&b| b == fence_char as u8).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = rest[fence_len..].trim();
+    if fence_char == '`' && info.contains('`') {
+        return None;
+    }
+    let language = info
+        .split_whitespace()
+        .next()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
+    Some((fence_char, fence_len, language))
+}
+
+/// Check whether `line` closes a CommonMark fenced code block opened with `(fence_char, fence_len)`.
+pub(crate) fn is_fence_close(line: &str, fence_char: char, fence_len: usize) -> bool {
+    let stripped = line.strip_suffix('\r').unwrap_or(line);
+    let leading = stripped.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return false;
+    }
+    let rest = &stripped[leading..];
+    let count = rest.bytes().take_while(|&b| b == fence_char as u8).count();
+    count >= fence_len && rest[count..].bytes().all(|b| b == b' ' || b == b'\t')
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OutlineHeading {
@@ -26,12 +69,12 @@ pub(crate) fn extract_outline_from_cells(
         let mut active_fence: Option<(char, usize)> = None;
         for line in source.lines() {
             if let Some((fence_char, fence_len)) = active_fence {
-                if super::conversation::is_fence_close(line, fence_char, fence_len) {
+                if is_fence_close(line, fence_char, fence_len) {
                     active_fence = None;
                 }
                 continue;
             }
-            if let Some((fence_char, fence_len, _)) = super::conversation::parse_fence_open(line) {
+            if let Some((fence_char, fence_len, _)) = parse_fence_open(line) {
                 active_fence = Some((fence_char, fence_len));
                 continue;
             }
@@ -90,12 +133,12 @@ impl Notebook {
     }
 
     pub(crate) fn show_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.agents.navigator.open && self.shell.navigator_tab == NavigatorTab::Outline {
+        if self.agents.navigator_open() && self.shell.navigator_tab == NavigatorTab::Outline {
             self.close_project_picker(window, cx);
             return;
         }
         self.shell.navigator_tab = NavigatorTab::Outline;
-        if !self.agents.navigator.open {
+        if !self.agents.navigator_open() {
             self.show_project_picker(window, cx);
         } else {
             self.persist_workspace_chrome(cx);
@@ -109,7 +152,7 @@ impl Notebook {
         }
         self.reveal_row(id, cx);
         self.select_cell_command_mode(id, window, cx);
-        if self.agents.navigator.open && !Shell::navigator_pinned(window) {
+        if self.agents.navigator_open() && !Shell::navigator_pinned(window) {
             self.close_project_picker(window, cx);
         }
     }

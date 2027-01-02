@@ -19,9 +19,6 @@ use gpui_kit::{
 };
 use std::{array, ops::Range};
 
-#[allow(unused_imports)]
-pub(crate) use super::outline::{OutlineHeading, extract_outline_from_cells};
-
 #[cfg(test)]
 mod tests;
 
@@ -326,7 +323,7 @@ impl Notebook {
         &self.agents.navigator.permissions
     }
 
-    pub(super) fn close_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let navigator = &mut self.agents.navigator;
         navigator.open = false;
         navigator.rename_file = None;

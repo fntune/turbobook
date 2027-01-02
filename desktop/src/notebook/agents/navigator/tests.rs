@@ -1035,6 +1035,8 @@ fn attention_reveals_a_paused_cell_outside_the_viewport_without_changing_the_dra
 
 #[test]
 fn outline_extracts_markdown_headings_and_skips_code_and_fences() {
+    use crate::notebook::outline::{OutlineHeading, extract_outline_from_cells};
+
     let cells = vec![
         (
             "c1".into(),

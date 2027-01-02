@@ -28,9 +28,7 @@ mod edits;
 mod experiments;
 mod inline;
 mod navigator;
-mod outline;
 mod progress;
-mod project_tree;
 mod receipt_review;
 mod runtime_context;
 mod sharing;
@@ -38,10 +36,6 @@ mod threads;
 
 use composer::Composer;
 use inline::Inline;
-#[allow(unused_imports)]
-pub(crate) use inline::build_fix_error_prompt;
-#[allow(unused_imports)]
-pub(crate) use outline::{OutlineHeading, extract_outline_from_cells};
 use receipt_review::{ReceiptFocus, Review, ReviewReturn};
 use runtime_context::RuntimeContextState;
 
@@ -93,6 +87,22 @@ pub(super) struct AgentPanel {
 }
 
 impl AgentPanel {
+    pub(super) fn navigator_open(&self) -> bool {
+        self.navigator.open
+    }
+
+    pub(super) fn has_project(&self) -> bool {
+        self.project.is_some()
+    }
+
+    pub(super) fn set_rename_file(&mut self, path: PathBuf, input: Entity<InputState>) {
+        self.navigator.rename_file = Some((path, input));
+    }
+
+    pub(super) fn take_rename_file(&mut self) -> Option<(PathBuf, Entity<InputState>)> {
+        self.navigator.rename_file.take()
+    }
+
     pub(super) fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.inline
             .as_ref()
@@ -1295,7 +1305,7 @@ for line in sys.stdin:
 
     #[test]
     fn build_fix_error_prompt_trims_long_tracebacks_and_strips_ansi() {
-        let short = build_fix_error_prompt(
+        let short = inline::build_fix_error_prompt(
             "\x1b[31mZeroDivisionError: division by zero\x1b[0m",
             "Traceback (most recent call last):\n  File \"cell\", line 1\nZeroDivisionError: division by zero",
         );
@@ -1305,14 +1315,14 @@ for line in sys.stdin:
         assert!(short.contains("Traceback:\n"));
         assert!(!short.contains('\x1b'));
 
-        let duplicate = build_fix_error_prompt("NameError: x", "NameError: x");
+        let duplicate = inline::build_fix_error_prompt("NameError: x", "NameError: x");
         assert_eq!(duplicate, "Fix the error in this cell: NameError: x");
 
         let long_tb = (1..=30)
             .map(|n| format!("  frame {n}: do_work({n})"))
             .collect::<Vec<_>>()
             .join("\n");
-        let trimmed = build_fix_error_prompt("ValueError: bad", &long_tb);
+        let trimmed = inline::build_fix_error_prompt("ValueError: bad", &long_tb);
         assert!(trimmed.contains("…\n"));
         assert!(!trimmed.contains("frame 1:"));
         assert!(trimmed.contains("frame 30: do_work(30)"));
@@ -1320,7 +1330,7 @@ for line in sys.stdin:
         assert!(!trimmed.contains("frame 18: do_work(18)"));
 
         assert_eq!(
-            build_fix_error_prompt(" ", ""),
+            inline::build_fix_error_prompt(" ", ""),
             "Fix the error in this cell."
         );
     }

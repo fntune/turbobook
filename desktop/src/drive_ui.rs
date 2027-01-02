@@ -1446,7 +1446,9 @@ mod tests {
         sample_cell, sample_drive_meta, sample_drive_status, sample_session_state, sample_snapshot,
         sample_snapshot_cells, sample_status_probe,
     };
-    use turbobook::drive::{DriveOpenReport, DriveSyncManifest, DriveSyncOutcome, save_manifest};
+    use turbobook::drive::{
+        DriveOpenReport, DriveSyncAction, DriveSyncManifest, DriveSyncOutcome, save_manifest,
+    };
     use turbobook::protocol::{Cursor, Request, SessionChange};
 
     #[gpui_kit::test]
@@ -1602,7 +1604,7 @@ mod tests {
                         pre_pull_drafts: &pre_pull,
                     },
                     Ok(Reply::DriveSynced(DriveSyncOutcome {
-                        action: "pulled".into(),
+                        action: DriveSyncAction::Pulled,
                         conflict: false,
                         local_path: path_a.clone(),
                         drive: drive_a,
@@ -1761,7 +1763,7 @@ mod tests {
             ..sample_drive_meta("file-a", DriveSyncState::Dirty)
         };
         let outcome_a = DriveSyncOutcome {
-            action: "pulled".into(),
+            action: DriveSyncAction::Pulled,
             conflict: false,
             local_path: path_a.clone(),
             drive: unsynced_drive.clone(),
@@ -2109,7 +2111,7 @@ mod tests {
                         pre_pull_drafts: pull_1.drafts().unwrap(),
                     },
                     Ok(Reply::DriveSynced(DriveSyncOutcome {
-                        action: "pulled".into(),
+                        action: DriveSyncAction::Pulled,
                         conflict: false,
                         local_path: path.clone(),
                         drive: sample_drive_meta("file-1", DriveSyncState::Synced),
@@ -2396,6 +2398,89 @@ mod tests {
                     book.fields["cell"].input.read(cx).value(),
                     "unsaved_draft = 1"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn drive_pull_helpers_detect_unsaved_unpushed_and_active_runs(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(PathBuf::from("/local/demo.tb")), cx);
+            book.test_transport = Some(Default::default());
+            let mut snap = sample_snapshot(1, "x = 1");
+            snap.saved_revision = 1;
+            snap.drive = Some(sample_drive_meta("file-1", DriveSyncState::Synced));
+            book.receive(snap, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                assert!(!book.drive_pull_blocked_by_runs());
+                assert!(!book.drive_pull_has_unsaved());
+                assert!(!book.drive_pull_has_unpushed());
+                assert_eq!(book.drive_sync_preflight_error(true), None);
+
+                // Dirty and Conflict states trigger unpushed discard confirmation even when saved locally.
+                book.state.as_mut().unwrap().drive.as_mut().unwrap().state = DriveSyncState::Dirty;
+                assert!(book.drive_pull_has_unpushed());
+                book.state.as_mut().unwrap().drive.as_mut().unwrap().state =
+                    DriveSyncState::Conflict;
+                assert!(book.drive_pull_has_unpushed());
+
+                // Unsaved revision triggers unsaved discard confirmation.
+                book.state.as_mut().unwrap().revision = 2;
+                assert!(book.drive_pull_has_unsaved());
+
+                // Active, queued, or paused runs block pull before discarding drafts.
+                book.state.as_mut().unwrap().active = Some("run-active".into());
+                assert!(book.drive_pull_blocked_by_runs());
+                assert!(
+                    book.drive_sync_preflight_error(true)
+                        .is_some_and(|msg| msg.contains("active or queued runs"))
+                );
+                book.state.as_mut().unwrap().active = None;
+                book.state.as_mut().unwrap().pending.push("run-1".into());
+                assert!(book.drive_pull_blocked_by_runs());
+                book.state.as_mut().unwrap().pending.clear();
+                book.state.as_mut().unwrap().pause = Some(turbobook::protocol::Pause {
+                    id: "pause-1".into(),
+                    run: "run-paused".into(),
+                    reason: turbobook::protocol::PauseReason::RunFailed,
+                    submitted_revision: Some(1),
+                    current_revision: Some(1),
+                });
+                assert!(book.drive_pull_blocked_by_runs());
+                book.state.as_mut().unwrap().pause = None;
+                assert!(!book.drive_pull_blocked_by_runs());
+
+                // Recovered drafts also mark unsaved for pull.
+                book.state.as_mut().unwrap().revision = 1;
+                book.state
+                    .as_mut()
+                    .unwrap()
+                    .recovered_drafts
+                    .push(turbobook::protocol::Draft {
+                        cell: Some("cell".into()),
+                        base_revision: Some(1),
+                        base: "x = 1".into(),
+                        source: "recovered".into(),
+                    });
+                assert!(book.drive_pull_has_unsaved());
+                book.state.as_mut().unwrap().recovered_drafts.clear();
+                assert!(!book.drive_pull_has_unsaved());
+
+                // Local unsaved editor drafts mark unsaved for pull.
+                book.enter_now("cell", false, false, w, cx);
+                book.fields["cell"]
+                    .input
+                    .update(cx, |input, cx| input.set_value("x = 2", w, cx));
+                book.note_draft_public(w, cx);
+                assert!(book.drive_pull_has_unsaved());
             })
             .unwrap();
     }

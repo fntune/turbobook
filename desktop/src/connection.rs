@@ -293,22 +293,6 @@ impl FreshSubscription {
             frames: Some(frames),
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn take_first_frame_for_test(&mut self) -> ReceivedFrame {
-        self.first_frame
-            .take()
-            .expect("fresh subscription missing first frame")
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_frames_for_test(
-        &mut self,
-    ) -> async_channel::Receiver<Result<ReceivedFrame>> {
-        self.frames
-            .take()
-            .expect("fresh subscription missing frame receiver")
-    }
 }
 
 impl Drop for FreshSubscription {

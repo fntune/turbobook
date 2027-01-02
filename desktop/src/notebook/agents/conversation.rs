@@ -1,5 +1,9 @@
 use super::*;
-use crate::{agent_runtime::TurnRecord, agent_ui::LiveTurn};
+use crate::{
+    agent_runtime::TurnRecord,
+    agent_ui::LiveTurn,
+    notebook::outline::{is_fence_close, parse_fence_open},
+};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::text::{TextView, TextViewMotion, TextViewState, TextViewStyle};
 use gpui_kit::{
@@ -40,44 +44,6 @@ pub(super) fn cell_kind_for_language(language: Option<&str>) -> CellKind {
         ) => CellKind::Sql,
         _ => CellKind::Code,
     }
-}
-
-pub(super) fn parse_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
-    let stripped = line.strip_suffix('\r').unwrap_or(line);
-    let leading = stripped.bytes().take_while(|&b| b == b' ').count();
-    if leading > 3 {
-        return None;
-    }
-    let rest = &stripped[leading..];
-    let fence_char = rest.chars().next()?;
-    if fence_char != '`' && fence_char != '~' {
-        return None;
-    }
-    let fence_len = rest.bytes().take_while(|&b| b == fence_char as u8).count();
-    if fence_len < 3 {
-        return None;
-    }
-    let info = rest[fence_len..].trim();
-    if fence_char == '`' && info.contains('`') {
-        return None;
-    }
-    let language = info
-        .split_whitespace()
-        .next()
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned);
-    Some((fence_char, fence_len, language))
-}
-
-pub(super) fn is_fence_close(line: &str, fence_char: char, fence_len: usize) -> bool {
-    let stripped = line.strip_suffix('\r').unwrap_or(line);
-    let leading = stripped.bytes().take_while(|&b| b == b' ').count();
-    if leading > 3 {
-        return false;
-    }
-    let rest = &stripped[leading..];
-    let count = rest.bytes().take_while(|&b| b == fence_char as u8).count();
-    count >= fence_len && rest[count..].bytes().all(|b| b == b' ' || b == b'\t')
 }
 
 pub(super) fn split_reply_segments(markdown: &str) -> Vec<ReplySegment> {

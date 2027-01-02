@@ -356,8 +356,16 @@ impl FakeWidgetTransport {
         self.state.borrow_mut().defer_ok = defer;
     }
 
+    pub(crate) fn set_defer_errors(&self, defer: bool) {
+        self.state.borrow_mut().defer_errors = defer;
+    }
+
     pub(crate) fn push_error(&self, err: anyhow::Error) {
         self.state.borrow_mut().next_errors.push_back(err);
+    }
+
+    pub(crate) fn clear_errors(&self) {
+        self.state.borrow_mut().next_errors.clear();
     }
 
     pub(crate) fn delivered(&self) -> Vec<(String, serde_json::Value)> {

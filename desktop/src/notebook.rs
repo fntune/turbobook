@@ -110,6 +110,8 @@ pub(crate) use export::ExportFormat;
 use export::{ExportCellSpec, ExportSpec, write_export_file};
 mod keys;
 pub(crate) use keys::{Destination, Inspector, PendingChord};
+mod outline;
+mod project_tree;
 mod reconnect;
 use reconnect::{ProbeFailureAction, ReconnectController};
 use turbobook::protocol::BlockAction;
@@ -1431,25 +1433,10 @@ impl Notebook {
                 // keep `self.connection`, `self.actor`, `self.attachment`, `self.draft_saved`,
                 // AND `self.generation` UNCHANGED so draft ownership and in-flight RPC replies
                 // continue cleanly!
-                let (first_frame, frames) = if let Some(connection) = self.connection.as_mut() {
-                    connection.install_fresh_subscription(fresh)
-                } else {
-                    #[cfg(test)]
-                    {
-                        if self.test_transport.is_some() {
-                            let mut fresh = fresh;
-                            let first_frame = fresh.take_first_frame_for_test();
-                            let frames = fresh.take_frames_for_test();
-                            (first_frame, frames)
-                        } else {
-                            return;
-                        }
-                    }
-                    #[cfg(not(test))]
-                    {
-                        return;
-                    }
+                let Some(connection) = self.connection.as_mut() else {
+                    return;
                 };
+                let (first_frame, frames) = connection.install_fresh_subscription(fresh);
                 self.clear_status_probe_recovery_state();
                 self.widgets.mark_reconnect_pending();
                 if let Some(session_id) = self.connection_session_id().map(str::to_owned) {
@@ -1803,7 +1790,6 @@ impl Notebook {
         self.cached_output_bytes = 0;
         self.stream_lines.clear();
         self.stream_text.clear();
-        let mut changed_owners: HashSet<OutputOwner> = HashSet::new();
         if new_session {
             self.drive_sync
                 .on_new_session(projection_sequence, &next_drive_sync);
@@ -1822,14 +1808,22 @@ impl Notebook {
                 self.reset_kernel_widgets();
             } else {
                 // Reconcile surviving widgets across same-session snapshots/reloads even if a
-                // cell's OutputOwner generation or a surviving run's output count changed,
-                // updating stored cell owners while tracking any changed owners so reconnect
-                // retries wait for output hydration to verify the widget still exists.
-                changed_owners = self.widgets.reconcile_owners_for_projection(
+                // cell's OutputOwner generation or a surviving run's output count changed.
+                // Only mark changed owners as pending reconnect verification when a reconnect
+                // or resumed-replay flush is actually active so ordinary same-session
+                // projections never trigger verification hydration or flush unrelated
+                // `Exhausted` / `RetryScheduled` widgets.
+                let reconnect_verification_active = reconnected
+                    || completed_resumed_replay
+                    || self.reconnect.is_replay_pending()
+                    || self.widgets.needs_reconnect_flush()
+                    || self.widgets.has_any_unverified_owners();
+                let _ = self.widgets.reconcile_owners_for_projection(
                     &live_cell_owners,
                     &live_run_owners,
                     &previous_cell_output_counts,
                     &previous_run_output_counts,
+                    reconnect_verification_active,
                 );
             }
             let live_cells: HashSet<&str> =
@@ -1955,7 +1949,7 @@ impl Notebook {
             && (reconnected
                 || completed_resumed_replay
                 || needs_reconnect_flush
-                || self.widgets.has_failed_owners())
+                || self.widgets.has_any_unverified_owners())
         {
             if reconnected {
                 self.agent_ssh_reconnected(cx);
@@ -1964,13 +1958,6 @@ impl Notebook {
             self.widgets.mark_reconnect_pending();
             for owner in self.widgets.owners_needing_verification() {
                 if let Some(range) = self.output_range_for_owner(&owner) {
-                    self.hydrate_output(&range, window, cx);
-                }
-            }
-            self.try_flush_verified_reconnect_widgets(window, cx);
-        } else if !new_session && !kernel_changed && !changed_owners.is_empty() {
-            for owner in &changed_owners {
-                if let Some(range) = self.output_range_for_owner(owner) {
                     self.hydrate_output(&range, window, cx);
                 }
             }

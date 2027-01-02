@@ -743,14 +743,19 @@ impl WidgetHost {
     }
 
     /// Reconcile surviving widgets and owner verification across a same-session Projection.
-    /// Updates stored cell owners, prunes obsolete widgets, migrates verification state,
-    /// and returns owners whose generation or output count changed.
+    /// Updates stored cell owners, prunes obsolete widgets, migrates existing verification
+    /// state, and returns owners whose generation or output count changed. Only records
+    /// `changed_owners` into `owner_verification` when `verify_changed_owners` is `true`
+    /// (i.e. a reconnect/resumed flush or owner verification pass is active) so ordinary
+    /// same-session projections never trigger reconnect verification or flush unrelated
+    /// `Exhausted` / `RetryScheduled` widgets.
     pub(crate) fn reconcile_owners_for_projection(
         &mut self,
         live_cell_owners: &HashMap<&str, (OutputOwner, usize)>,
         live_run_owners: &HashMap<&OutputOwner, usize>,
         previous_cell_output_counts: &HashMap<OutputOwner, usize>,
         previous_run_output_counts: &HashMap<OutputOwner, usize>,
+        verify_changed_owners: bool,
     ) -> HashSet<OutputOwner> {
         let mut changed_owners = HashSet::new();
         self.widget_owners.retain(|_, owners| {
@@ -817,9 +822,11 @@ impl WidgetHost {
                 }
             }
         }
-        for owner in &changed_owners {
-            self.owner_verification
-                .insert(owner.clone(), OwnerVerifyState::PendingHydration);
+        if verify_changed_owners {
+            for owner in &changed_owners {
+                self.owner_verification
+                    .insert(owner.clone(), OwnerVerifyState::PendingHydration);
+            }
         }
         changed_owners
     }
@@ -2635,23 +2642,43 @@ mod tests {
         host.set_value("w_obsolete", json!(9));
         host.record_widget_owner("w_obsolete".into(), owner_c2_g1.clone());
 
-        // Reconcile projection where c1 advances gen 1->2, c2 disappears, run-1 survives.
-        let live_cells = HashMap::from([("c1", (owner_c1_g2.clone(), 1usize))]);
+        // Ordinary (non-reconnect) projection updates owners & prunes obsolete widgets
+        // WITHOUT marking changed owners as pending reconnect verification.
+        let owner_c1_g3 = OutputOwner::Cell {
+            id: "c1".into(),
+            generation: 3,
+        };
+        let live_cells_ord = HashMap::from([("c1", (owner_c1_g2.clone(), 1usize))]);
         let live_runs = HashMap::from([(&owner_run, 1usize)]);
+        let changed_ord = host.reconcile_owners_for_projection(
+            &live_cells_ord,
+            &live_runs,
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+        );
+        assert!(changed_ord.contains(&owner_c1_g2));
+        assert!(host.value("w_obsolete").is_none());
+        assert_eq!(host.value("w_multi"), Some(&json!(5)));
+        assert!(!host.is_widget_awaiting_verification("w_multi"));
+        assert!(!host.has_any_unverified_owners());
+
+        // Reconnect projection where c1 advances gen 2->3 DOES mark c1_g3 pending verification.
+        let live_cells = HashMap::from([("c1", (owner_c1_g3.clone(), 1usize))]);
         let changed = host.reconcile_owners_for_projection(
             &live_cells,
             &live_runs,
             &HashMap::new(),
             &HashMap::new(),
+            true,
         );
-        assert!(changed.contains(&owner_c1_g2));
-        assert!(host.value("w_obsolete").is_none());
+        assert!(changed.contains(&owner_c1_g3));
         assert_eq!(host.value("w_multi"), Some(&json!(5)));
         assert!(host.is_widget_awaiting_verification("w_multi"));
 
-        // Loading c1_g2 without w_multi removes c1_g2 owner, keeping run-1 owner alive.
-        host.reconcile_loaded_owner_widgets(&owner_c1_g2, &HashSet::new());
-        host.clear_owner_verification(&owner_c1_g2);
+        // Loading c1_g3 without w_multi removes c1_g3 owner, keeping run-1 owner alive.
+        host.reconcile_loaded_owner_widgets(&owner_c1_g3, &HashSet::new());
+        host.clear_owner_verification(&owner_c1_g3);
         assert!(!host.is_widget_awaiting_verification("w_multi"));
         assert_eq!(host.value("w_multi"), Some(&json!(5)));
 

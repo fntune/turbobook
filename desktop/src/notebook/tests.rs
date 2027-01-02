@@ -4638,7 +4638,7 @@ fn export_ipynb_and_html_marks_uncommitted_edits_with_existing_results_as_stale(
 fn destructive_drive_pull_blocks_all_mutations_and_resumes_after_completion(
     cx: &mut TestAppContext,
 ) {
-    use turbobook::drive::{DriveSyncOutcome, DriveSyncState};
+    use turbobook::drive::{DriveSyncAction, DriveSyncOutcome, DriveSyncState};
 
     cx.update(gpui_kit::init);
     let dir = tempfile::tempdir().unwrap();
@@ -4793,7 +4793,7 @@ fn destructive_drive_pull_blocks_all_mutations_and_resumes_after_completion(
                     pre_pull_drafts: &pre_pull,
                 },
                 Ok(Reply::DriveSynced(DriveSyncOutcome {
-                    action: "pulled".into(),
+                    action: DriveSyncAction::Pulled,
                     conflict: false,
                     local_path: path.clone(),
                     drive: sample_drive_meta("f1", DriveSyncState::Synced),
@@ -4819,7 +4819,7 @@ fn destructive_drive_pull_blocks_all_mutations_and_resumes_after_completion(
 
 #[gpui_kit::test]
 fn destructive_drive_pull_preserves_drafts_on_failure_aba_edit_and_ime(cx: &mut TestAppContext) {
-    use turbobook::drive::{DriveSyncOutcome, DriveSyncState};
+    use turbobook::drive::{DriveSyncAction, DriveSyncOutcome, DriveSyncState};
 
     cx.update(gpui_kit::init);
     let path = PathBuf::from("/tmp/aba-pull.tb");
@@ -4917,7 +4917,7 @@ fn destructive_drive_pull_preserves_drafts_on_failure_aba_edit_and_ime(cx: &mut 
                 },
                 Ok(Reply::DriveSyncCommittedWithError {
                     outcome: DriveSyncOutcome {
-                        action: "pulled".into(),
+                        action: DriveSyncAction::Pulled,
                         conflict: false,
                         local_path: path.clone(),
                         drive: sample_drive_meta("f1", DriveSyncState::Dirty),
@@ -6511,4 +6511,1249 @@ fn streaming_burst_into_capped_transcript_skips_notebook_notify(cx: &mut TestApp
             assert!(copied.contains("burst line 17"));
         })
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn ordinary_same_session_snapshot_preserves_exhausted_widget_and_in_progress_retry_with_exact_three_attempts(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let transport = FakeWidgetTransport::connected();
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.widgets.set_transport(transport.clone());
+        let mut snap = many_cells(2);
+        snap.id = "sess-ord".into();
+        snap.kernel_generation = 0;
+        book.receive(snap, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    let make_proj = |seq: u64, sibling_gen: u64, with_third_cell: bool| {
+        let mut cells = vec![
+            CellState {
+                outputs: OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "row-0".into(),
+                        generation: 1,
+                    },
+                    count: 1,
+                },
+                result_revision: Some(1),
+                ..sample_cell_state("row-0", 1, "w_split")
+            },
+            CellState {
+                outputs: OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "row-1".into(),
+                        generation: sibling_gen,
+                    },
+                    count: 1,
+                },
+                result_revision: Some(1),
+                ..sample_cell_state("row-1", 1, "w_sibling")
+            },
+        ];
+        if with_third_cell {
+            cells.push(CellState {
+                outputs: OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "row-2".into(),
+                        generation: 1,
+                    },
+                    count: 0,
+                },
+                ..sample_cell_state("row-2", 1, "split_bottom")
+            });
+        }
+        let mut proj = sample_projection("sess-ord", seq, cells);
+        proj.state.kernel_generation = 0;
+        proj.runs = vec![
+            completed_cell_run_state("run-split", "row-0", 1, Some(0)),
+            completed_cell_run_state("run-sibling", "row-1", 1, Some(0)),
+        ];
+        proj
+    };
+
+    window
+        .update(cx, |book, w, cx| {
+            for (cell_id, run_id, wid) in [
+                ("row-0", "run-split", "w_split"),
+                ("row-1", "run-sibling", "w_sibling"),
+            ] {
+                prove_cell_run_in_current_kernel(book, cell_id, run_id);
+                let owner = OutputOwner::Cell {
+                    id: cell_id.into(),
+                    generation: 1,
+                };
+                book.cell_outputs.insert(
+                    cell_id.into(),
+                    OutputRange {
+                        owner: owner.clone(),
+                        count: 1,
+                    },
+                );
+                let tok = Arc::new(());
+                book.outputs.insert(
+                    owner.clone(),
+                    LoadedOutput {
+                        pending: Some(tok.clone()),
+                        requested: 1,
+                        ..Default::default()
+                    },
+                );
+                book.complete_output(
+                    &owner,
+                    &tok,
+                    Ok(vec![sample_widget_presented(wid, wid, 0)]),
+                    w,
+                    cx,
+                );
+            }
+
+            // Queue 4 errors so any bug attempting a 4th transmission is caught immediately.
+            transport.clear_dispatched();
+            transport.clear_delivered();
+            for _ in 0..4 {
+                transport.push_error(broken_pipe_error());
+            }
+
+            // Attempt 1 fails -> schedules backoff retry 1 (`RetryScheduled`).
+            book.send_widget_update_for_generation(
+                "w_split".into(),
+                serde_json::json!(1),
+                Some(0),
+                w,
+                cx,
+            );
+            assert_eq!(transport.dispatched().len(), 1);
+            assert!(book.widgets.failed_error("w_split").is_none());
+
+            // Ordinary connected same-session Projection (`reconnected = false`) where a sibling
+            // widget owner (`row-1` gen 1 -> 2) changes MUST NOT insert `row-1` into
+            // `owner_verification`, hydrate reconnect verification, or re-dispatch `w_split`!
+            book.project_with_reconnect_at_epoch(make_proj(2, 2, true), false, 2, w, cx);
+            let sib_gen2 = OutputOwner::Cell {
+                id: "row-1".into(),
+                generation: 2,
+            };
+            assert!(
+                !book.widgets.is_owner_verifying(&sib_gen2),
+                "ordinary non-reconnect Projection must NOT mark changed sibling owner for reconnect verification"
+            );
+            assert_eq!(
+                transport.dispatched().len(),
+                1,
+                "ordinary cell-split/sibling-change Projection must not re-dispatch in-progress retry"
+            );
+
+            // Even when sibling `row-1` (gen 2) subsequently hydrates during normal rendering,
+            // `complete_output` must NOT call `mark_reconnect_pending()` or flush `w_split`!
+            let tok = Arc::new(());
+            book.outputs.insert(
+                sib_gen2.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &sib_gen2,
+                &tok,
+                Ok(vec![sample_widget_presented("w_sibling", "w_sibling", 1)]),
+                w,
+                cx,
+            );
+            assert_eq!(
+                transport.dispatched().len(),
+                1,
+                "normal hydration of changed sibling owner must NOT flush unrelated RetryScheduled widget"
+            );
+        })
+        .unwrap();
+
+    // Retry 1 (attempt 2, after 250ms) fails -> schedules retry 2 (500ms).
+    cx.background_executor
+        .advance_clock(Duration::from_millis(260));
+    cx.run_until_parked();
+    window
+        .update(cx, |book, _, _| {
+            assert_eq!(transport.dispatched().len(), 2);
+            assert!(book.widgets.failed_error("w_split").is_none());
+        })
+        .unwrap();
+
+    // Retry 2 (attempt 3, after 500ms) fails -> EXHAUSTED at exactly 3 total transmissions!
+    cx.background_executor
+        .advance_clock(Duration::from_millis(520));
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            assert_eq!(
+                transport.dispatched().len(),
+                3,
+                "must cap at exactly 3 total transmissions (1 initial + 2 retries)"
+            );
+            assert!(book.widgets.failed_error("w_split").is_some());
+
+            // Ordinary connected same-session Projection with ANOTHER changed sibling owner
+            // (`row-1` gen 2 -> 3) + sibling hydration MUST preserve `Exhausted` untouched!
+            book.project_with_reconnect_at_epoch(make_proj(3, 3, false), false, 3, w, cx);
+            let sib_gen3 = OutputOwner::Cell {
+                id: "row-1".into(),
+                generation: 3,
+            };
+            assert!(!book.widgets.is_owner_verifying(&sib_gen3));
+            let tok = Arc::new(());
+            book.outputs.insert(
+                sib_gen3.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &sib_gen3,
+                &tok,
+                Ok(vec![sample_widget_presented("w_sibling", "w_sibling", 2)]),
+                w,
+                cx,
+            );
+            assert_eq!(
+                transport.dispatched().len(),
+                3,
+                "ordinary Projection + sibling hydration must NOT restart exhausted widget retries"
+            );
+            assert!(book.widgets.failed_error("w_split").is_some());
+
+            // Actual transport recovery (`StreamFrame::Resumed`) defers for status confirmation,
+            // then DOES retry the exhausted widget once replay settles!
+            transport.clear_errors();
+            book.stream_frame(
+                Ok(received_frame(
+                    StreamFrame::Resumed(Cursor {
+                        session: "sess-ord".into(),
+                        sequence: 3,
+                    }),
+                    true,
+                    4,
+                )),
+                w,
+                cx,
+            );
+            assert_eq!(transport.dispatched().len(), 3);
+        })
+        .unwrap();
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            assert_eq!(
+                transport.dispatched().len(),
+                3,
+                "resumed replay must wait for confirmed status probe before retrying"
+            );
+            let probe_gen = book.reconnect.probe_generation();
+            book.finish_resumed_status_reply(
+                "sess-ord",
+                probe_gen,
+                sample_status_probe(
+                    "sess-ord",
+                    3,
+                    None,
+                    0,
+                    sample_drive_status(false, None, None),
+                ),
+                w,
+                cx,
+            );
+            assert_eq!(transport.dispatched().len(), 4);
+            assert!(book.widgets.failed_error("w_split").is_none());
+            assert_eq!(
+                transport.delivered(),
+                vec![("w_split".to_owned(), serde_json::json!(1))]
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn automatic_reconnect_full_snapshot_retries_surviving_exhausted_widget_once_and_skips_replaced(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let transport = FakeWidgetTransport::connected();
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.widgets.set_transport(transport.clone());
+        let mut snap = many_cells(2);
+        snap.id = "sess-reconn".into();
+        snap.kernel_generation = 0;
+        book.receive(snap, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    let make_split_proj = |seq: u64, row0_gen: u64, keep_second: bool, kgen: u64| {
+        let mut cells = vec![CellState {
+            outputs: OutputRange {
+                owner: OutputOwner::Cell {
+                    id: "row-0".into(),
+                    generation: row0_gen,
+                },
+                count: 1,
+            },
+            result_revision: Some(1),
+            ..sample_cell_state("row-0", 2, "w_survive")
+        }];
+        if keep_second {
+            cells.push(CellState {
+                outputs: OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "row-1".into(),
+                        generation: 1,
+                    },
+                    count: 1,
+                },
+                result_revision: Some(1),
+                ..sample_cell_state("row-1", 1, "w_deleted")
+            });
+        }
+        let mut proj = sample_projection("sess-reconn", seq, cells);
+        proj.state.kernel_generation = kgen;
+        proj.runs = vec![completed_cell_run_state("run-survive", "row-0", 1, Some(0))];
+        proj
+    };
+
+    window
+        .update(cx, |book, w, cx| {
+            for (cell_id, widget_id) in [("row-0", "w_survive"), ("row-1", "w_deleted")] {
+                prove_cell_run_in_current_kernel(book, cell_id, &format!("run-{widget_id}"));
+                let owner = OutputOwner::Cell {
+                    id: cell_id.into(),
+                    generation: 1,
+                };
+                book.cell_outputs.insert(
+                    cell_id.into(),
+                    OutputRange {
+                        owner: owner.clone(),
+                        count: 1,
+                    },
+                );
+                let tok = Arc::new(());
+                book.outputs.insert(
+                    owner.clone(),
+                    LoadedOutput {
+                        pending: Some(tok.clone()),
+                        requested: 1,
+                        ..Default::default()
+                    },
+                );
+                book.complete_output(
+                    &owner,
+                    &tok,
+                    Ok(vec![sample_widget_presented(widget_id, widget_id, 0)]),
+                    w,
+                    cx,
+                );
+            }
+
+            // Exhaust all 3 attempts for both widgets.
+            transport.clear_dispatched();
+            transport.clear_delivered();
+            for _ in 0..6 {
+                transport.push_error(broken_pipe_error());
+            }
+            book.send_widget_update_for_generation(
+                "w_survive".into(),
+                serde_json::json!(1),
+                Some(0),
+                w,
+                cx,
+            );
+            book.send_widget_update_for_generation(
+                "w_deleted".into(),
+                serde_json::json!(1),
+                Some(0),
+                w,
+                cx,
+            );
+        })
+        .unwrap();
+
+    for step_ms in [260_u64, 520] {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(step_ms));
+        cx.run_until_parked();
+    }
+
+    window
+        .update(cx, |book, w, cx| {
+            assert_eq!(transport.dispatched().len(), 6);
+            assert!(book.widgets.failed_error("w_survive").is_some());
+            assert!(book.widgets.failed_error("w_deleted").is_some());
+            transport.clear_errors();
+
+            // 1. Ordinary mid-stream full Projection (`reconnected == false`) preserves exhausted state.
+            book.stream_frame(
+                Ok(received_frame(
+                    StreamFrame::Projection(Box::new(make_split_proj(2, 1, true, 0))),
+                    false,
+                    2,
+                )),
+                w,
+                cx,
+            );
+            assert_eq!(transport.dispatched().len(), 6);
+            assert!(book.widgets.failed_error("w_survive").is_some());
+            assert!(book.widgets.failed_error("w_deleted").is_some());
+
+            // 2. Automatic reconnect full Projection (`reconnected == true`) deleting row-1 and
+            //    advancing row-0 gen 1 -> 2 prunes `w_deleted` immediately, waits for row-0 gen 2
+            //    hydration, and retries surviving `w_survive` ONCE after hydration confirms it!
+            book.stream_frame(
+                Ok(received_frame(
+                    StreamFrame::Projection(Box::new(make_split_proj(3, 2, false, 0))),
+                    true,
+                    3,
+                )),
+                w,
+                cx,
+            );
+            assert!(!book.widgets.has_widget_owner("w_deleted"));
+            assert!(book.widgets.failed_error("w_deleted").is_none());
+            assert_eq!(
+                transport.dispatched().len(),
+                6,
+                "changed cell output generation must wait for hydration before retrying w_survive"
+            );
+
+            let owner0_gen2 = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 2,
+            };
+            let tok_gen2 = Arc::new(());
+            book.outputs.insert(
+                owner0_gen2.clone(),
+                LoadedOutput {
+                    pending: Some(tok_gen2.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner0_gen2,
+                &tok_gen2,
+                Ok(vec![sample_widget_presented("w_survive", "w_survive", 0)]),
+                w,
+                cx,
+            );
+            assert!(book.widgets.failed_error("w_survive").is_none());
+            assert_eq!(transport.dispatched().len(), 7);
+            assert_eq!(
+                transport.delivered(),
+                vec![("w_survive".to_owned(), serde_json::json!(1))]
+            );
+
+            // 3. Reconnect delivering a full Projection where row-0 was replaced with plain text
+            //    (gen 2 -> 3) while row-1 is unchanged: retries unchanged immediately once, and
+            //    prunes replaced widget after plain-text hydration with ZERO retries!
+            book.receive(
+                {
+                    let mut s = many_cells(2);
+                    s.id = "sess-reconn".into();
+                    s.event = 4;
+                    s.kernel_generation = 0;
+                    s
+                },
+                w,
+                cx,
+            );
+            for (cell_id, widget_id) in [("row-0", "w_replaced"), ("row-1", "w_unchanged")] {
+                prove_cell_run_in_current_kernel(book, cell_id, &format!("run-{widget_id}"));
+                let owner = OutputOwner::Cell {
+                    id: cell_id.into(),
+                    generation: 1,
+                };
+                book.cell_outputs.insert(
+                    cell_id.into(),
+                    OutputRange {
+                        owner: owner.clone(),
+                        count: 1,
+                    },
+                );
+                let tok = Arc::new(());
+                book.outputs.insert(
+                    owner.clone(),
+                    LoadedOutput {
+                        pending: Some(tok.clone()),
+                        requested: 1,
+                        ..Default::default()
+                    },
+                );
+                book.complete_output(
+                    &owner,
+                    &tok,
+                    Ok(vec![sample_widget_presented(widget_id, widget_id, 0)]),
+                    w,
+                    cx,
+                );
+            }
+            transport.clear_dispatched();
+            transport.clear_delivered();
+            for _ in 0..6 {
+                transport.push_error(broken_pipe_error());
+            }
+            book.send_widget_update_for_generation(
+                "w_replaced".into(),
+                serde_json::json!(2),
+                Some(0),
+                w,
+                cx,
+            );
+            book.send_widget_update_for_generation(
+                "w_unchanged".into(),
+                serde_json::json!(2),
+                Some(0),
+                w,
+                cx,
+            );
+        })
+        .unwrap();
+
+    for step_ms in [260_u64, 520] {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(step_ms));
+        cx.run_until_parked();
+    }
+
+    window
+        .update(cx, |book, w, cx| {
+            assert!(book.widgets.failed_error("w_replaced").is_some());
+            assert!(book.widgets.failed_error("w_unchanged").is_some());
+            transport.clear_errors();
+            transport.clear_dispatched();
+            transport.clear_delivered();
+
+            let mut proj = sample_projection(
+                "sess-reconn",
+                5,
+                vec![
+                    CellState {
+                        outputs: OutputRange {
+                            owner: OutputOwner::Cell {
+                                id: "row-0".into(),
+                                generation: 2,
+                            },
+                            count: 1,
+                        },
+                        result_revision: Some(2),
+                        ..sample_cell_state("row-0", 2, "print('plain')")
+                    },
+                    CellState {
+                        outputs: OutputRange {
+                            owner: OutputOwner::Cell {
+                                id: "row-1".into(),
+                                generation: 1,
+                            },
+                            count: 1,
+                        },
+                        result_revision: Some(1),
+                        ..sample_cell_state("row-1", 1, "w_unchanged")
+                    },
+                ],
+            );
+            proj.state.kernel_generation = 0;
+            book.stream_frame(
+                Ok(received_frame(
+                    StreamFrame::Projection(Box::new(proj)),
+                    true,
+                    5,
+                )),
+                w,
+                cx,
+            );
+
+            // Unchanged row-1 retries immediately once; changed row-0 waits for hydration!
+            assert_eq!(
+                transport.delivered(),
+                vec![("w_unchanged".to_owned(), serde_json::json!(2))]
+            );
+            assert_eq!(transport.dispatched().len(), 1);
+
+            // Hydrate row-0 gen 2 with plain text -> `w_replaced` pruned with ZERO retries!
+            let owner0_gen2 = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 2,
+            };
+            let tok = Arc::new(());
+            book.outputs.insert(
+                owner0_gen2.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner0_gen2,
+                &tok,
+                Ok(vec![PresentedOutput::prepare(Output {
+                    kind: "stream".into(),
+                    name: Some("stdout".into()),
+                    text: Some("plain text\n".into()),
+                    ..Default::default()
+                })]),
+                w,
+                cx,
+            );
+            assert!(!book.widgets.has_widget_owner("w_replaced"));
+            assert!(book.widgets.failed_error("w_replaced").is_none());
+            assert_eq!(
+                transport.dispatched().len(),
+                1,
+                "widget replaced by plain text must NEVER be retried on reconnect"
+            );
+
+            // 4. Reconnect Projection with NEW kernel_generation (0 -> 1) resets instead of retrying!
+            for _ in 0..3 {
+                transport.push_error(broken_pipe_error());
+            }
+            book.send_widget_update_for_generation(
+                "w_unchanged".into(),
+                serde_json::json!(3),
+                Some(0),
+                w,
+                cx,
+            );
+        })
+        .unwrap();
+
+    for step_ms in [260_u64, 520] {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(step_ms));
+        cx.run_until_parked();
+    }
+
+    window
+        .update(cx, |book, w, cx| {
+            assert!(book.widgets.failed_error("w_unchanged").is_some());
+            transport.clear_errors();
+            let before = transport.dispatched().len();
+            book.project_with_reconnect_at_epoch(make_split_proj(6, 2, false, 1), true, 6, w, cx);
+            assert_eq!(book.kernel_generation, Some(1));
+            assert_eq!(
+                transport.dispatched().len(),
+                before,
+                "reconnect Projection with changed kernel_generation must reset instead of retrying stale widgets"
+            );
+            assert!(book.widgets.failed_error("w_unchanged").is_none());
+            assert!(!book.widgets.has_live_widgets());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn ssh_reconnection_retains_and_retries_failed_widget_update_on_resume(cx: &mut TestAppContext) {
+    use turbobook::protocol::{ErrorCause, SessionRefusal};
+
+    cx.update(gpui_kit::init);
+    let transport = FakeWidgetTransport::connected();
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.widgets.set_transport(transport.clone());
+        let mut snap = many_cells(1);
+        snap.id = "sess-ssh".into();
+        snap.kernel_generation = 0;
+        book.receive(snap, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    let disconnected_refusal = || {
+        anyhow::Error::new(SessionRefusal {
+            code: "disconnected".into(),
+            message: "ssh channel dropped".into(),
+            cause: Some(ErrorCause::Disconnected),
+        })
+    };
+
+    // 1. Debounced RPC fails with `SessionRefusal { cause: Some(ErrorCause::Disconnected) }`
+    //    while transport still appears connected -> retained as transport error (NOT dropped!)
+    //    and retried after `StreamFrame::Resumed` + confirmed status probe!
+    window
+        .update(cx, |book, w, cx| {
+            transport.push_error(disconnected_refusal());
+            book.schedule_widget_update_for_generation(
+                "w_ssh".into(),
+                serde_json::json!("v2"),
+                Some(0),
+                w,
+                cx,
+            );
+        })
+        .unwrap();
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(120));
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            assert!(transport.delivered().is_empty());
+            assert_eq!(transport.dispatched().len(), 1);
+            assert!(book.widgets.has_reconnect_work());
+
+            book.stream_frame(
+                Ok(received_frame(
+                    StreamFrame::Resumed(Cursor {
+                        session: "sess-ssh".into(),
+                        sequence: 2,
+                    }),
+                    true,
+                    2,
+                )),
+                w,
+                cx,
+            );
+            assert!(transport.delivered().is_empty());
+        })
+        .unwrap();
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            assert!(
+                transport.delivered().is_empty(),
+                "resumed replay must NOT flush before status probe confirms"
+            );
+            let probe_gen = book.reconnect.probe_generation();
+            book.finish_resumed_status_reply(
+                "sess-ssh",
+                probe_gen,
+                sample_status_probe(
+                    "sess-ssh",
+                    1,
+                    None,
+                    0,
+                    sample_drive_status(false, None, None),
+                ),
+                w,
+                cx,
+            );
+            assert_eq!(
+                transport.delivered(),
+                vec![("w_ssh".to_owned(), serde_json::json!("v2"))]
+            );
+
+            // 2. Out-of-order race #1: `StreamFrame::Resumed` arrives BEFORE deferred
+            //    `ErrorCause::Disconnected` callback returns -> held during replay until status confirms!
+            transport.clear_delivered();
+            transport.clear_dispatched();
+            transport.set_defer_errors(true);
+            transport.push_error(disconnected_refusal());
+            book.send_widget_update_for_generation(
+                "w_race".into(),
+                serde_json::json!("v3"),
+                Some(0),
+                w,
+                cx,
+            );
+            assert_eq!(transport.dispatched().len(), 1);
+
+            book.stream_frame(
+                Ok(received_frame(
+                    StreamFrame::Resumed(Cursor {
+                        session: "sess-ssh".into(),
+                        sequence: 3,
+                    }),
+                    true,
+                    3,
+                )),
+                w,
+                cx,
+            );
+            transport.set_defer_errors(false);
+            assert!(transport.deliver_next(book, w, cx));
+            assert!(
+                transport.delivered().is_empty(),
+                "deferred error arriving during resumed replay must stay queued until status confirms"
+            );
+            let probe_gen = book.reconnect.probe_generation();
+            book.finish_resumed_status_reply(
+                "sess-ssh",
+                probe_gen,
+                sample_status_probe(
+                    "sess-ssh",
+                    1,
+                    None,
+                    0,
+                    sample_drive_status(false, None, None),
+                ),
+                w,
+                cx,
+            );
+            assert_eq!(
+                transport.delivered(),
+                vec![("w_race".to_owned(), serde_json::json!("v3"))]
+            );
+
+            // 3. Out-of-order race #2 (`resume_epoch > dispatch_epoch`): session ALREADY resumed
+            //    and flushed before the stale failing RPC callback arrives -> must retry IMMEDIATELY
+            //    on the resumed connection with fresh budget (no backoff wait)!
+            transport.clear_delivered();
+            transport.clear_dispatched();
+            prove_cell_run_in_current_kernel(book, "row-0", "run-w_epoch");
+            let owner0 = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 1,
+            };
+            book.cell_outputs.insert(
+                "row-0".into(),
+                OutputRange {
+                    owner: owner0.clone(),
+                    count: 1,
+                },
+            );
+            book.widgets
+                .record_widget_owner("w_epoch".into(), owner0.clone());
+            transport.set_defer_errors(true);
+            transport.push_error(disconnected_refusal());
+            book.send_widget_update_for_generation(
+                "w_epoch".into(),
+                serde_json::json!("v4"),
+                Some(0),
+                w,
+                cx,
+            );
+            assert_eq!(transport.dispatched().len(), 1);
+
+            // Complete a reconnect flush while `w_epoch` is still in flight -> bumps `resume_epoch`!
+            let mut resumed_proj = sample_projection(
+                "sess-ssh",
+                2,
+                vec![CellState {
+                    outputs: OutputRange {
+                        owner: owner0.clone(),
+                        count: 1,
+                    },
+                    result_revision: Some(1),
+                    ..sample_cell_state("row-0", 1, "x = 1")
+                }],
+            );
+            resumed_proj.state.kernel_generation = 0;
+            resumed_proj.runs = vec![completed_cell_run_state("run-w_epoch", "row-0", 1, Some(0))];
+            book.project_with_reconnect_at_epoch(resumed_proj, true, 4, w, cx);
+            assert!(transport.delivered().is_empty());
+
+            // Now deliver the stale deferred `ErrorCause::Disconnected` failure -> immediate retry!
+            transport.set_defer_errors(false);
+            assert!(transport.deliver_next(book, w, cx));
+            assert_eq!(
+                transport.delivered(),
+                vec![("w_epoch".to_owned(), serde_json::json!("v4"))],
+                "stale disconnect failure after resume_epoch advanced must retry immediately"
+            );
+            assert_eq!(transport.dispatched().len(), 2);
+
+            // 4. Newer `seq` supersedes failing older `seq`: older failure must NOT overwrite newer!
+            transport.clear_delivered();
+            transport.clear_dispatched();
+            transport.set_defer_errors(true);
+            transport.push_error(broken_pipe_error());
+            book.send_widget_update_for_generation(
+                "w_seq".into(),
+                serde_json::json!("old"),
+                Some(0),
+                w,
+                cx,
+            );
+            transport.set_defer_errors(false);
+            book.send_widget_update_for_generation(
+                "w_seq".into(),
+                serde_json::json!("new"),
+                Some(0),
+                w,
+                cx,
+            );
+            assert!(transport.deliver_next(book, w, cx));
+            assert_eq!(
+                transport.delivered(),
+                vec![("w_seq".to_owned(), serde_json::json!("new"))]
+            );
+
+            // 5. Non-transport server refusal (`ErrorCause::NotFound`) MUST NOT be retried.
+            transport.clear_delivered();
+            transport.clear_dispatched();
+            book.message = None;
+            transport.push_error(anyhow::Error::new(SessionRefusal {
+                code: "not_found".into(),
+                message: "widget gone".into(),
+                cause: Some(ErrorCause::NotFound),
+            }));
+            book.send_widget_update_for_generation(
+                "w_refused".into(),
+                serde_json::json!("x"),
+                Some(0),
+                w,
+                cx,
+            );
+            assert!(transport.delivered().is_empty());
+            assert_eq!(transport.dispatched().len(), 1);
+            assert!(book.message.is_some());
+
+            // 6. Full `disconnect_session()` while an RPC is in flight requeues it for reconnect.
+            transport.clear_delivered();
+            transport.clear_dispatched();
+            book.widgets
+                .record_widget_owner("w_disc".into(), owner0.clone());
+            transport.set_defer_errors(true);
+            transport.push_error(broken_pipe_error());
+            book.send_widget_update_for_generation(
+                "w_disc".into(),
+                serde_json::json!("v5"),
+                Some(0),
+                w,
+                cx,
+            );
+            book.disconnect_session();
+            transport.set_defer_errors(false);
+            assert!(book.widgets.needs_reconnect_flush());
+            let mut reconnect_proj = sample_projection(
+                "sess-ssh",
+                3,
+                vec![CellState {
+                    outputs: OutputRange {
+                        owner: owner0,
+                        count: 1,
+                    },
+                    result_revision: Some(1),
+                    ..sample_cell_state("row-0", 1, "x = 1")
+                }],
+            );
+            reconnect_proj.state.kernel_generation = 0;
+            reconnect_proj.runs =
+                vec![completed_cell_run_state("run-w_epoch", "row-0", 1, Some(0))];
+            book.project_with_reconnect_at_epoch(reconnect_proj, true, 5, w, cx);
+            assert_eq!(
+                transport.delivered(),
+                vec![("w_disc".to_owned(), serde_json::json!("v5"))]
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn four_consecutive_status_probe_failures_trigger_fresh_subscription_recovery_and_visible_retry(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{base::Root, test::TestWindowExt as _};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use turbobook::protocol::SessionStatus;
+
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+
+    let dir = tempfile::tempdir().unwrap();
+    let session_id = "0123456789abcdef0123456789abcdef";
+    let sock_path = dir.path().join(format!("{session_id}.sock"));
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let status_calls = Arc::new(AtomicUsize::new(0));
+    let sub_calls = Arc::new(AtomicUsize::new(0));
+    let status_calls_srv = Arc::clone(&status_calls);
+    let sub_calls_srv = Arc::clone(&sub_calls);
+    let demo_path = dir.path().join("large.tb");
+    let demo_path_srv = demo_path.clone();
+
+    let make_proj = move |path: &Path, seq: u64| {
+        let mut st = sample_session_state(seq);
+        st.path = Some(path.to_path_buf());
+        st.kernel_generation = 0;
+        let mut proj = sample_projection_with_state(
+            session_id,
+            seq,
+            st,
+            vec![CellState {
+                outputs: OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "row-0".into(),
+                        generation: 1,
+                    },
+                    count: 1,
+                },
+                result_revision: Some(1),
+                ..sample_cell_state("row-0", 1, "cb")
+            }],
+        );
+        proj.runs = vec![completed_cell_run_state("run-w_big", "row-0", 1, Some(0))];
+        proj
+    };
+
+    let server = std::thread::spawn(move || {
+        let mut keep_alive = Vec::new();
+        for incoming in listener.incoming() {
+            let Ok(stream) = incoming else { break };
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let env: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let req_kind = env["request"]["command"]
+                .as_str()
+                .or_else(|| env["request"].as_str())
+                .unwrap_or_default();
+            let mut stream = reader.into_inner();
+            match req_kind {
+                "attach_as" => {
+                    writeln!(stream, "{}", serde_json::to_string(&Reply::Ok).unwrap()).unwrap();
+                    stream.flush().unwrap();
+                    keep_alive.push(stream);
+                }
+                "subscribe" => {
+                    let n = sub_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        let proj = make_proj(&demo_path_srv, 5);
+                        writeln!(
+                            stream,
+                            "{}",
+                            serde_json::to_string(&StreamFrame::Projection(Box::new(proj)))
+                                .unwrap()
+                        )
+                        .unwrap();
+                        stream.flush().unwrap();
+                        keep_alive.push(stream);
+                    }
+                    // 2nd subscribe (automatic fresh subscription after 4 status failures):
+                    // drop stream immediately without sending Projection so recovery surfaces
+                    // the visible `status-recovery-banner` + `retry-status-recovery` button!
+                }
+                "status" => {
+                    let n = status_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let reply = if n <= 4 {
+                        Reply::Error {
+                            code: "frame_too_large".into(),
+                            message: "frame exceeds 64 MiB limit".into(),
+                            cause: None,
+                        }
+                    } else {
+                        Reply::Status(SessionStatus {
+                            id: session_id.into(),
+                            path: Some(demo_path_srv.clone()),
+                            path_digest: None,
+                            event: 5,
+                            kernel_generation: 0,
+                            drive_sync_in_flight: false,
+                            drive_sync_operation_id: None,
+                            last_drive_pull_outcome: None,
+                        })
+                    };
+                    writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+                    stream.flush().unwrap();
+                }
+                "stop" => {
+                    let _ = writeln!(stream, "{}", serde_json::to_string(&Reply::Ok).unwrap());
+                    let _ = stream.flush();
+                    break;
+                }
+                _ => {
+                    let _ = writeln!(stream, "{}", serde_json::to_string(&Reply::Ok).unwrap());
+                    let _ = stream.flush();
+                }
+            }
+        }
+        drop(keep_alive);
+    });
+
+    let client = Client::connect_in(dir.path().to_path_buf(), session_id).unwrap();
+    let (conn, initial_frames) = Connection::from_client(client).unwrap();
+    let transport = FakeWidgetTransport::connected();
+
+    let mut book_entity: Option<Entity<Notebook>> = None;
+    let window = cx.add_window(|w, cx| {
+        let book = cx.new(|cx| {
+            let mut book = Notebook::unconnected(Some(demo_path.clone()), cx);
+            book.widgets.set_transport(transport.clone());
+            book.connection = Some(conn);
+            book.subscribe(initial_frames, w, cx);
+            book
+        });
+        book_entity = Some(book.clone());
+        Root::new(book, w, cx)
+    });
+    let book = book_entity.unwrap();
+
+    // Wait for initial Projection (event 5) to arrive over the Unix socket.
+    for _ in 0..80 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        if window
+            .read_with(cx, |_, cx| {
+                book.read(cx).state.as_ref().is_some_and(|s| s.event == 5)
+            })
+            .unwrap()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Hydrate widget `w_big` on row-0, then trigger `StreamFrame::Resumed` + queue widget update.
+    cx.update_window(window.into(), |_, w, cx| {
+        book.update(cx, |book, cx| {
+            assert_eq!(book.state.as_ref().unwrap().event, 5);
+            prove_cell_run_in_current_kernel(book, "row-0", "run-w_big");
+            let owner0 = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 1,
+            };
+            let tok = Arc::new(());
+            book.outputs.insert(
+                owner0.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner0,
+                &tok,
+                Ok(vec![sample_widget_presented("w_big", "Big", 0)]),
+                w,
+                cx,
+            );
+            transport.clear_delivered();
+            transport.clear_dispatched();
+
+            book.stream_frame(
+                Ok(received_frame(
+                    StreamFrame::Resumed(Cursor {
+                        session: session_id.into(),
+                        sequence: 5,
+                    }),
+                    true,
+                    2,
+                )),
+                w,
+                cx,
+            );
+            book.send_widget_update_for_generation(
+                "w_big".into(),
+                serde_json::json!(1),
+                Some(0),
+                w,
+                cx,
+            );
+            assert!(book.is_resumed_widget_replay_pending());
+        });
+    })
+    .unwrap();
+
+    // Drive through all 4 consecutive status probe failures (initial + 250ms + 500ms + 1000ms
+    // retries) -> automatic fresh subscription attempt #2 (fails) -> visible recovery banner!
+    for (expected_calls, backoff_ms) in [(1usize, 260u64), (2, 520), (3, 1020)] {
+        for _ in 0..80 {
+            cx.run_until_parked();
+            if status_calls.load(Ordering::SeqCst) >= expected_calls {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(status_calls.load(Ordering::SeqCst), expected_calls);
+        assert_eq!(sub_calls.load(Ordering::SeqCst), 1);
+        cx.background_executor
+            .advance_clock(Duration::from_millis(backoff_ms));
+        cx.run_until_parked();
+    }
+
+    // Wait for 4th status probe failure -> fresh subscription attempt (`sub_calls == 2`) -> Failed banner!
+    for _ in 0..100 {
+        cx.run_until_parked();
+        let failed = window
+            .read_with(cx, |_, cx| {
+                book.read(cx).reconnect.recovery_error().is_some()
+            })
+            .unwrap();
+        if status_calls.load(Ordering::SeqCst) >= 4
+            && sub_calls.load(Ordering::SeqCst) >= 2
+            && failed
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Assert visible `status-recovery-banner` + `retry-status-recovery` button, then click Retry!
+    cx.update_window(window.into(), |_, w, cx| {
+        assert_eq!(status_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(sub_calls.load(Ordering::SeqCst), 2);
+        assert!(transport.delivered().is_empty());
+        assert!(
+            book.read(cx)
+                .reconnect
+                .recovery_error()
+                .is_some_and(|msg| msg.contains("Retry to refresh"))
+        );
+        w.render_frame(cx);
+        let retry_btn = w.find("retry-status-recovery");
+        assert!(retry_btn.visible());
+        assert_eq!(retry_btn.label(), Some("Retry"));
+
+        let gen_before = book.read(cx).reconnect.probe_generation();
+        w.click("retry-status-recovery", cx);
+        assert!(book.read(cx).reconnect.recovery_error().is_none());
+        assert!(book.read(cx).reconnect.probe_generation() > gen_before);
+    })
+    .unwrap();
+
+    // Wait for 5th status probe (triggered by Retry button) to succeed and flush queued `w_big`!
+    for _ in 0..100 {
+        cx.run_until_parked();
+        let done = window
+            .read_with(cx, |_, cx| {
+                !book.read(cx).is_resumed_widget_replay_pending()
+            })
+            .unwrap();
+        if status_calls.load(Ordering::SeqCst) >= 5 && done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    cx.update_window(window.into(), |_, w, cx| {
+        assert_eq!(status_calls.load(Ordering::SeqCst), 5);
+        assert!(book.read(cx).reconnect.recovery_error().is_none());
+        assert!(!book.read(cx).is_resumed_widget_replay_pending());
+        assert_eq!(
+            transport.delivered(),
+            vec![("w_big".to_owned(), serde_json::json!(1))]
+        );
+        w.render_frame(cx);
+        assert!(w.try_find("retry-status-recovery").is_none());
+
+        book.update(cx, |book, _| {
+            let _ = book
+                .connection
+                .as_ref()
+                .unwrap()
+                .client()
+                .call(Request::Stop { force: true });
+            book.connection.take();
+        });
+    })
+    .unwrap();
+    let _ = server.join();
 }
