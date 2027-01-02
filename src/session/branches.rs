@@ -2,7 +2,9 @@
 use super::*;
 use crate::{
     branches::{BranchInfo, BranchRequest, BranchState, CheckpointInfo, Comparison},
+    client,
     colab::KernelBackend,
+    ipc,
     worker::CheckpointCommand,
 };
 use serde::{Deserialize, Serialize};
@@ -28,8 +30,25 @@ enum PendingOpKind {
     Deleting,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DeletePhase {
+    Tentative,
+    Unresolved,
+    RemoteDeleted,
+}
+
+impl DeletePhase {
+    fn from_confirmed(remote_delete_confirmed: bool) -> Self {
+        if remote_delete_confirmed {
+            Self::RemoteDeleted
+        } else {
+            Self::Unresolved
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct PendingPointOp {
+struct PendingPointOpWire {
     kind: PendingOpKind,
     session: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -38,6 +57,111 @@ struct PendingPointOp {
     remote_deleted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     op_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "PendingPointOpWire", into = "PendingPointOpWire")]
+enum PendingPointOpState {
+    Downloading {
+        session: String,
+        op_id: Option<String>,
+    },
+    Deleting {
+        session: String,
+        op_id: Option<String>,
+        phase: DeletePhase,
+    },
+}
+
+impl From<PendingPointOpState> for PendingPointOpWire {
+    fn from(state: PendingPointOpState) -> Self {
+        match state {
+            PendingPointOpState::Downloading { session, op_id } => Self {
+                kind: PendingOpKind::Downloading,
+                session,
+                unresolved: false,
+                remote_deleted: false,
+                op_id,
+            },
+            PendingPointOpState::Deleting {
+                session,
+                op_id,
+                phase,
+            } => Self {
+                kind: PendingOpKind::Deleting,
+                session,
+                unresolved: matches!(phase, DeletePhase::Unresolved | DeletePhase::RemoteDeleted),
+                remote_deleted: matches!(phase, DeletePhase::RemoteDeleted),
+                op_id,
+            },
+        }
+    }
+}
+
+impl From<PendingPointOpWire> for PendingPointOpState {
+    fn from(wire: PendingPointOpWire) -> Self {
+        match wire.kind {
+            PendingOpKind::Downloading => Self::Downloading {
+                session: wire.session,
+                op_id: wire.op_id,
+            },
+            PendingOpKind::Deleting => {
+                let phase = if wire.remote_deleted {
+                    DeletePhase::RemoteDeleted
+                } else if wire.unresolved {
+                    DeletePhase::Unresolved
+                } else {
+                    DeletePhase::Tentative
+                };
+                Self::Deleting {
+                    session: wire.session,
+                    op_id: wire.op_id,
+                    phase,
+                }
+            }
+        }
+    }
+}
+
+impl PendingPointOpState {
+    fn kind(&self) -> PendingOpKind {
+        match self {
+            Self::Downloading { .. } => PendingOpKind::Downloading,
+            Self::Deleting { .. } => PendingOpKind::Deleting,
+        }
+    }
+
+    fn session(&self) -> &str {
+        match self {
+            Self::Downloading { session, .. } | Self::Deleting { session, .. } => session,
+        }
+    }
+
+    fn op_id(&self) -> Option<&str> {
+        match self {
+            Self::Downloading { op_id, .. } | Self::Deleting { op_id, .. } => op_id.as_deref(),
+        }
+    }
+
+    fn is_unresolved_delete(&self) -> bool {
+        matches!(
+            self,
+            Self::Deleting {
+                phase: DeletePhase::Unresolved | DeletePhase::RemoteDeleted,
+                ..
+            }
+        )
+    }
+
+    fn is_remote_deleted(&self) -> bool {
+        matches!(
+            self,
+            Self::Deleting {
+                phase: DeletePhase::RemoteDeleted,
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -67,25 +191,54 @@ struct Point {
     backend: KernelBackend,
     python: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_op: Option<PendingPointOp>,
+    pending_op: Option<PendingPointOpState>,
 }
 
 fn session_socket_alive(session_root: &Path, session_id: &str) -> bool {
-    executions::valid_id(session_id)
-        && UnixStream::connect(client::session_socket(session_root, session_id)).is_ok()
+    ipc::is_session_alive(session_root, session_id)
 }
 
 impl Point {
     fn is_unresolved_delete(&self) -> bool {
         self.pending_op
             .as_ref()
-            .is_some_and(|op| op.kind == PendingOpKind::Deleting && op.unresolved)
+            .is_some_and(PendingPointOpState::is_unresolved_delete)
     }
 
     fn is_remote_deleted(&self) -> bool {
         self.pending_op
             .as_ref()
-            .is_some_and(|op| op.kind == PendingOpKind::Deleting && op.remote_deleted)
+            .is_some_and(PendingPointOpState::is_remote_deleted)
+    }
+
+    /// Monotonically advance `pending_op` to at least `target_phase` (`Tentative` -> `Unresolved`
+    /// -> `RemoteDeleted`) without ever overwriting another session's/op's `session` or `op_id`
+    /// or clobbering an active `Downloading` reservation. Returns `true` if `self.pending_op` changed.
+    fn promote_delete_phase(
+        &mut self,
+        target_phase: DeletePhase,
+        fallback_session: &str,
+        fallback_op_id: Option<&str>,
+    ) -> bool {
+        match self.pending_op.as_mut() {
+            Some(PendingPointOpState::Deleting { phase, .. }) => {
+                if *phase < target_phase {
+                    *phase = target_phase;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                self.pending_op = Some(PendingPointOpState::Deleting {
+                    session: fallback_session.to_owned(),
+                    op_id: fallback_op_id.map(str::to_owned),
+                    phase: target_phase,
+                });
+                true
+            }
+            Some(PendingPointOpState::Downloading { .. }) => false,
+        }
     }
 
     /// Record confirmed remote deletion without ever overwriting another session's/op's
@@ -95,30 +248,12 @@ impl Point {
         fallback_session: &str,
         fallback_op_id: Option<&str>,
     ) -> bool {
-        match self.pending_op.as_mut() {
-            Some(existing) if existing.kind == PendingOpKind::Deleting => {
-                let changed = !existing.unresolved || !existing.remote_deleted;
-                existing.unresolved = true;
-                existing.remote_deleted = true;
-                changed
-            }
-            None => {
-                self.pending_op = Some(PendingPointOp {
-                    kind: PendingOpKind::Deleting,
-                    session: fallback_session.to_owned(),
-                    unresolved: true,
-                    remote_deleted: true,
-                    op_id: fallback_op_id.map(str::to_owned),
-                });
-                true
-            }
-            Some(_) => false,
-        }
+        self.promote_delete_phase(DeletePhase::RemoteDeleted, fallback_session, fallback_op_id)
     }
 
     fn owns_pending_op(&self, kind: PendingOpKind, session_id: &str, op_id: Option<&str>) -> bool {
         self.pending_op.as_ref().is_some_and(|op| {
-            op.kind == kind && op.session == session_id && op.op_id.as_deref() == op_id
+            op.kind() == kind && op.session() == session_id && op.op_id() == op_id
         })
     }
 
@@ -129,17 +264,17 @@ impl Point {
         active_ops: &HashMap<String, ActivePointOp>,
     ) -> Option<PendingOpKind> {
         let op = self.pending_op.as_ref()?;
-        if op.unresolved && op.kind == PendingOpKind::Deleting {
+        if op.is_unresolved_delete() {
             return Some(PendingOpKind::Deleting);
         }
-        let alive = if current_session == Some(op.session.as_str()) {
-            active_ops
-                .get(&self.info.id)
-                .is_some_and(|active| active.kind == op.kind && active.op_id == op.op_id)
+        let alive = if current_session == Some(op.session()) {
+            active_ops.get(&self.info.id).is_some_and(|active| {
+                active.kind == op.kind() && active.op_id.as_deref() == op.op_id()
+            })
         } else {
-            session_socket_alive(session_root, &op.session)
+            session_socket_alive(session_root, op.session())
         };
-        alive.then_some(op.kind)
+        alive.then_some(op.kind())
     }
 }
 
@@ -260,6 +395,80 @@ enum NotebookVersion {
     Closed(String),
 }
 
+#[derive(Default)]
+struct DeferredCatalogQueue {
+    unresolved_deletes: HashSet<String>,
+    confirmed_deletes: HashMap<String, DeferredConfirmedDelete>,
+    download_clears: HashSet<(String, Option<String>)>,
+    download_cleanups: HashSet<(String, Option<String>)>,
+    delete_clears: HashSet<(String, Option<String>)>,
+    unsent_delete_clears: Vec<(String, String)>,
+    restore_status: Option<bool>,
+    finish: Option<DeferredBranchFinish>,
+}
+
+impl DeferredCatalogQueue {
+    fn is_empty(&self) -> bool {
+        self.unresolved_deletes.is_empty() && !self.has_pending_reconciliation()
+    }
+
+    fn has_pending_reconciliation(&self) -> bool {
+        !self.confirmed_deletes.is_empty()
+            || !self.download_clears.is_empty()
+            || !self.download_cleanups.is_empty()
+            || !self.delete_clears.is_empty()
+            || !self.unsent_delete_clears.is_empty()
+            || self.restore_status.is_some()
+            || self.finish.is_some()
+    }
+
+    fn clear_download_entries(&mut self, id: &str, op_id: Option<&str>) {
+        let key = (id.to_owned(), op_id.map(str::to_owned));
+        self.download_clears.remove(&key);
+        self.download_cleanups.remove(&key);
+    }
+
+    fn clear_download_cleanups_for(&mut self, id: &str) {
+        self.download_cleanups.retain(|(cp, _)| cp != id);
+    }
+
+    fn clear_download_clear(&mut self, id: &str, op_id: Option<&str>) {
+        self.download_clears
+            .remove(&(id.to_owned(), op_id.map(str::to_owned)));
+    }
+
+    fn clear_delete_rollback_entries(&mut self, id: &str, op_id: Option<&str>) {
+        self.delete_clears
+            .remove(&(id.to_owned(), op_id.map(str::to_owned)));
+        if let Some(oid) = op_id {
+            self.unsent_delete_clears
+                .retain(|(cp, o)| !(cp == id && o == oid));
+        }
+    }
+
+    fn defer_unsent_delete_clear(&mut self, id: &str, op_id: Option<&str>) {
+        if let Some(oid) = op_id {
+            self.delete_clears
+                .remove(&(id.to_owned(), Some(oid.to_owned())));
+            if !self
+                .unsent_delete_clears
+                .iter()
+                .any(|(cp, o)| cp == id && o == oid)
+            {
+                self.unsent_delete_clears
+                    .push((id.to_owned(), oid.to_owned()));
+            }
+        } else {
+            self.delete_clears.insert((id.to_owned(), None));
+        }
+    }
+
+    fn defer_delete_clear(&mut self, id: &str, op_id: Option<&str>) {
+        self.delete_clears
+            .insert((id.to_owned(), op_id.map(str::to_owned)));
+    }
+}
+
 pub(super) struct Branch {
     dir: PathBuf,
     id: String,
@@ -271,17 +480,10 @@ pub(super) struct Branch {
     notice: Option<String>,
     changes: Option<changes::CatalogChange>,
     preview: Option<Preview>,
-    lease: Option<File>,
+    lease: Option<storage::FileLock>,
     queue_cleanup_pending: bool,
     active_point_ops: HashMap<String, ActivePointOp>,
-    unresolved_deletes: HashSet<String>,
-    deferred_confirmed_deletes: HashMap<String, DeferredConfirmedDelete>,
-    deferred_download_clears: HashSet<(String, Option<String>)>,
-    deferred_download_cleanups: HashSet<(String, Option<String>)>,
-    deferred_delete_clears: HashSet<(String, Option<String>)>,
-    deferred_unsent_delete_clears: Vec<(String, String)>,
-    deferred_restore_status: Option<bool>,
-    deferred_finish: Option<DeferredBranchFinish>,
+    deferred: DeferredCatalogQueue,
 }
 
 fn key(path: &Path) -> String {
@@ -331,13 +533,13 @@ impl Branch {
         revisions: &HashMap<String, u64>,
         recovery_pending: bool,
     ) -> Result<Self> {
-        #[cfg(test)]
-        let root = config.root.join("branches");
-        #[cfg(not(test))]
-        let root = {
-            let state = storage::state_dir()?;
-            fs::create_dir_all(&state)?;
-            state.canonicalize()?.join("branches")
+        let root = match &config.state_dir {
+            Some(state) => state.join("branches"),
+            None => {
+                let state = storage::state_dir()?;
+                fs::create_dir_all(&state)?;
+                state.canonicalize()?.join("branches")
+            }
         };
         let private = config
             .path
@@ -394,14 +596,7 @@ impl Branch {
             lease: None,
             queue_cleanup_pending: false,
             active_point_ops: HashMap::new(),
-            unresolved_deletes: HashSet::new(),
-            deferred_confirmed_deletes: HashMap::new(),
-            deferred_download_clears: HashSet::new(),
-            deferred_download_cleanups: HashSet::new(),
-            deferred_delete_clears: HashSet::new(),
-            deferred_unsent_delete_clears: Vec::new(),
-            deferred_restore_status: None,
-            deferred_finish: None,
+            deferred: DeferredCatalogQueue::default(),
         };
         if !enabled && private.is_none() {
             return Ok(branch);
@@ -465,10 +660,6 @@ impl Branch {
     pub(super) fn child(&self) -> bool {
         self.inherited > 0
     }
-    #[cfg(test)]
-    pub(super) fn dir_for_test(&self) -> &Path {
-        &self.dir
-    }
     fn project(&self) -> &Path {
         self.dir.parent().expect("branch project")
     }
@@ -531,12 +722,14 @@ impl Branch {
         self.catalog_changed(family);
         Ok(())
     }
-    fn transaction(&self) -> Result<File> {
-        storage::lock(&self.dir.join("family.lock"))
+    fn transaction(&self) -> Result<storage::FileLock> {
+        storage::lock_guard(&self.dir.join("family.lock"))
     }
-    fn transaction_with_deadline(&self, deadline: Option<Instant>) -> Result<File> {
+    fn transaction_with_deadline(&self, deadline: Option<Instant>) -> Result<storage::FileLock> {
         match deadline {
-            Some(deadline) => storage::lock_with_deadline(&self.dir.join("family.lock"), deadline),
+            Some(deadline) => {
+                storage::lock_guard_with_deadline(&self.dir.join("family.lock"), deadline)
+            }
             None => self.transaction(),
         }
     }
@@ -549,7 +742,7 @@ impl Branch {
     }
     pub(super) fn clear_active_point_op(&mut self, id: &str) {
         self.active_point_ops.remove(id);
-        self.unresolved_deletes.remove(id);
+        self.deferred.unresolved_deletes.remove(id);
     }
     fn clear_active_point_op_if_matches(
         &mut self,
@@ -564,12 +757,12 @@ impl Branch {
         if matches {
             self.active_point_ops.remove(id);
             if kind == PendingOpKind::Deleting {
-                self.unresolved_deletes.remove(id);
+                self.deferred.unresolved_deletes.remove(id);
             }
         }
     }
     fn clear_active_point_op_if_not_unresolved(&mut self, id: &str) {
-        if !self.unresolved_deletes.contains(id) {
+        if !self.deferred.unresolved_deletes.contains(id) {
             self.active_point_ops.remove(id);
         }
     }
@@ -586,14 +779,16 @@ impl Branch {
                 op_id: existing_op_id,
             },
         );
-        self.unresolved_deletes.insert(id.to_owned());
+        self.deferred.unresolved_deletes.insert(id.to_owned());
     }
     pub(super) fn defer_download_clear(&mut self, id: &str, op_id: Option<&str>) {
-        self.deferred_download_clears
+        self.deferred
+            .download_clears
             .insert((id.to_owned(), op_id.map(str::to_owned)));
     }
     pub(super) fn defer_download_cleanup(&mut self, id: &str, op_id: Option<&str>) {
-        self.deferred_download_cleanups
+        self.deferred
+            .download_cleanups
             .insert((id.to_owned(), op_id.map(str::to_owned)));
     }
     pub(super) fn defer_confirmed_delete(
@@ -602,7 +797,7 @@ impl Branch {
         op_id: Option<&str>,
         notice: Option<String>,
     ) {
-        self.deferred_confirmed_deletes.insert(
+        self.deferred.confirmed_deletes.insert(
             id.to_owned(),
             DeferredConfirmedDelete {
                 op_id: op_id.map(str::to_owned),
@@ -611,46 +806,25 @@ impl Branch {
         );
     }
     pub(super) fn clear_deferred_confirmed_delete(&mut self, id: &str) {
-        self.deferred_confirmed_deletes.remove(id);
+        self.deferred.confirmed_deletes.remove(id);
     }
     pub(super) fn has_deferred_confirmed_delete(&self, id: &str) -> bool {
-        self.deferred_confirmed_deletes.contains_key(id)
+        self.deferred.confirmed_deletes.contains_key(id)
     }
     pub(super) fn defer_finish(&mut self, run_id: &str, compute: String) {
-        self.deferred_finish = Some(DeferredBranchFinish {
+        self.deferred.finish = Some(DeferredBranchFinish {
             run_id: run_id.to_owned(),
             compute,
         });
     }
     pub(super) fn clear_deferred_finish(&mut self) {
-        self.deferred_finish = None;
+        self.deferred.finish = None;
     }
     pub(super) fn has_pending_deferred_reconciliation(&self) -> bool {
-        self.enabled
-            && (!self.deferred_confirmed_deletes.is_empty()
-                || !self.deferred_download_clears.is_empty()
-                || !self.deferred_download_cleanups.is_empty()
-                || !self.deferred_delete_clears.is_empty()
-                || !self.deferred_unsent_delete_clears.is_empty()
-                || self.deferred_restore_status.is_some()
-                || self.deferred_finish.is_some())
-    }
-    #[cfg(test)]
-    pub(in crate::session) fn has_deferred_download_clear(&self, id: &str) -> bool {
-        self.deferred_download_clears.iter().any(|(cp, _)| cp == id)
-    }
-    #[cfg(test)]
-    pub(in crate::session) fn has_deferred_download_cleanup(&self, id: &str) -> bool {
-        self.deferred_download_cleanups
-            .iter()
-            .any(|(cp, _)| cp == id)
-    }
-    #[cfg(test)]
-    pub(in crate::session) fn has_deferred_finish(&self) -> bool {
-        self.deferred_finish.is_some()
+        self.enabled && self.deferred.has_pending_reconciliation()
     }
     fn is_unresolved_delete(&self, id: &str) -> bool {
-        self.unresolved_deletes.contains(id)
+        self.deferred.unresolved_deletes.contains(id)
     }
     fn remote_capture_cleanups_path(&self) -> PathBuf {
         self.dir.join("remote_capture_cleanups.json")
@@ -673,8 +847,8 @@ impl Branch {
         }
         let lock_path = self.remote_capture_cleanups_lock_path();
         let _lock = match deadline {
-            Some(d) => storage::lock_with_deadline(&lock_path, d)?,
-            None => storage::lock(&lock_path)?,
+            Some(d) => storage::lock_guard_with_deadline(&lock_path, d)?,
+            None => storage::lock_guard(&lock_path)?,
         };
         let mut entries: Vec<UnresolvedRemoteCaptureCleanup> =
             storage::read_optional(&path)?.unwrap_or_default();
@@ -682,13 +856,6 @@ impl Branch {
             entry.runtime_name = crate::colab::normalize_runtime_name(&entry.runtime_name);
         }
         Ok(entries)
-    }
-    #[cfg(test)]
-    pub(super) fn upsert_remote_capture_cleanups(
-        &self,
-        entries: &[UnresolvedRemoteCaptureCleanup],
-    ) -> Result<()> {
-        self.upsert_remote_capture_cleanups_with_deadline(entries, None)
     }
     pub(super) fn upsert_remote_capture_cleanups_with_deadline(
         &self,
@@ -709,8 +876,8 @@ impl Branch {
         let path = self.remote_capture_cleanups_path();
         let lock_path = self.remote_capture_cleanups_lock_path();
         let _lock = match deadline {
-            Some(d) => storage::lock_with_deadline(&lock_path, d)?,
-            None => storage::lock(&lock_path)?,
+            Some(d) => storage::lock_guard_with_deadline(&lock_path, d)?,
+            None => storage::lock_guard(&lock_path)?,
         };
         let mut stored: Vec<UnresolvedRemoteCaptureCleanup> =
             storage::read_optional(&path)?.unwrap_or_default();
@@ -731,22 +898,6 @@ impl Branch {
         }
         storage::write_json(&path, &stored)
     }
-    #[cfg(test)]
-    pub(super) fn remove_remote_capture_cleanup(
-        &self,
-        checkpoint_id: &str,
-        runtime_name: &str,
-        manifest_sha256: &str,
-    ) -> Result<()> {
-        self.remove_remote_capture_cleanups_with_deadline(
-            &[(
-                checkpoint_id.to_owned(),
-                runtime_name.to_owned(),
-                manifest_sha256.to_owned(),
-            )],
-            None,
-        )
-    }
     pub(super) fn remove_remote_capture_cleanups_with_deadline(
         &self,
         removals: &[(String, String, String)],
@@ -758,8 +909,8 @@ impl Branch {
         let path = self.remote_capture_cleanups_path();
         let lock_path = self.remote_capture_cleanups_lock_path();
         let _lock = match deadline {
-            Some(d) => storage::lock_with_deadline(&lock_path, d)?,
-            None => storage::lock(&lock_path)?,
+            Some(d) => storage::lock_guard_with_deadline(&lock_path, d)?,
+            None => storage::lock_guard(&lock_path)?,
         };
         if !path.try_exists()? {
             return Ok(());
@@ -794,26 +945,15 @@ impl Branch {
             storage::write_json(&path, &stored)
         }
     }
-    /// Persist any in-memory `unresolved_deletes`, deferred confirmed deletes, deferred download
+    /// Persist any queued unresolved deletes, deferred confirmed deletes, deferred download
     /// pending-op clears/cleanups, deferred run finish metadata, or deferred child availability
     /// updates to `family.json` as soon as catalog access succeeds.
-    pub(super) fn reconcile_unresolved_deletes(
+    pub(super) fn reconcile_deferred_ops(
         &mut self,
-        session_root: &Path,
         session_id: &str,
         deadline: Option<Instant>,
     ) -> Result<()> {
-        let _ = session_root;
-        if !self.enabled
-            || (self.unresolved_deletes.is_empty()
-                && self.deferred_confirmed_deletes.is_empty()
-                && self.deferred_download_clears.is_empty()
-                && self.deferred_download_cleanups.is_empty()
-                && self.deferred_delete_clears.is_empty()
-                && self.deferred_unsent_delete_clears.is_empty()
-                && self.deferred_restore_status.is_none()
-                && self.deferred_finish.is_none())
-        {
+        if !self.enabled || self.deferred.is_empty() {
             return Ok(());
         }
         let _lock = match self.transaction_with_deadline(deadline) {
@@ -836,10 +976,11 @@ impl Branch {
         let mut handed_off_confirmed_deletes = Vec::new();
         let mut applied_notice: Option<String> = None;
 
-        // 1. Reconcile deferred confirmed remote deletions idempotently under `family.lock`
-        //    without ever stripping or overwriting another session's/op's reservation!
+        // Reconcile deferred confirmed remote deletions idempotently under `family.lock`
+        // without stripping or overwriting another session's or op's reservation.
         let confirmed_entries: Vec<(String, DeferredConfirmedDelete)> = self
-            .deferred_confirmed_deletes
+            .deferred
+            .confirmed_deletes
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
@@ -854,14 +995,13 @@ impl Branch {
                 continue;
             }
             let owned_by_other_delete = family.points[idx].pending_op.as_ref().is_some_and(|op| {
-                op.kind == PendingOpKind::Deleting
-                    && (op.session != session_id
-                        || op.op_id.as_deref() != deferred.op_id.as_deref())
+                op.kind() == PendingOpKind::Deleting
+                    && (op.session() != session_id || op.op_id() != deferred.op_id.as_deref())
             });
             let owned_by_other_kind = family.points[idx]
                 .pending_op
                 .as_ref()
-                .is_some_and(|op| op.kind != PendingOpKind::Deleting);
+                .is_some_and(|op| op.kind() != PendingOpKind::Deleting);
             if owned_by_other_delete {
                 if family.points[idx].mark_remote_deleted(session_id, deferred.op_id.as_deref()) {
                     changed = true;
@@ -912,7 +1052,7 @@ impl Branch {
             }
         }
 
-        for id in &self.unresolved_deletes {
+        for id in &self.deferred.unresolved_deletes {
             if removed_ids.contains(id)
                 || handed_off_confirmed_deletes.iter().any(|(cp, _)| cp == id)
             {
@@ -923,19 +1063,21 @@ impl Branch {
                     && point
                         .pending_op
                         .as_ref()
-                        .is_none_or(|op| op.session == session_id);
+                        .is_none_or(|op| op.session() == session_id);
                 if can_promote {
-                    let existing_op_id = point.pending_op.as_ref().and_then(|op| op.op_id.clone());
-                    let existing_remote_deleted = point
+                    let existing_op_id = point
                         .pending_op
                         .as_ref()
-                        .is_some_and(|op| op.remote_deleted);
-                    point.pending_op = Some(PendingPointOp {
-                        kind: PendingOpKind::Deleting,
+                        .and_then(|op| op.op_id().map(str::to_owned));
+                    let phase = if point.is_remote_deleted() {
+                        DeletePhase::RemoteDeleted
+                    } else {
+                        DeletePhase::Unresolved
+                    };
+                    point.pending_op = Some(PendingPointOpState::Deleting {
                         session: session_id.to_owned(),
-                        unresolved: true,
-                        remote_deleted: existing_remote_deleted,
                         op_id: existing_op_id,
+                        phase,
                     });
                     changed = true;
                 }
@@ -944,11 +1086,10 @@ impl Branch {
             }
         }
 
-        // 2. Clean up deferred download directories BEFORE clearing `pending_op` so ownership
-        //    verification `(PendingOpKind::Downloading, session_id, op_id)` runs while our exact
-        //    reservation is still present. NEVER delete another session/op's checkpoint data!
+        // Clean up deferred download directories before clearing `pending_op` so ownership
+        // verification runs while our exact reservation is still present.
         let mut cleaned_downloads = Vec::new();
-        for (id, op_id) in &self.deferred_download_cleanups {
+        for (id, op_id) in &self.deferred.download_cleanups {
             let mut staging_ok = true;
             if let Some(oid) = op_id.as_deref()
                 && let Some(staging_root) = self.download_staging_root(id, oid)
@@ -987,7 +1128,7 @@ impl Branch {
         }
 
         let mut cleared_downloads = Vec::new();
-        for (id, op_id) in &self.deferred_download_clears {
+        for (id, op_id) in &self.deferred.download_clears {
             if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
                 if point.owns_pending_op(PendingOpKind::Downloading, session_id, op_id.as_deref()) {
                     point.pending_op = None;
@@ -1002,8 +1143,8 @@ impl Branch {
             }
         }
         let mut cleared_deletes = Vec::new();
-        for (id, op_id) in &self.deferred_delete_clears {
-            if self.unresolved_deletes.contains(id) {
+        for (id, op_id) in &self.deferred.delete_clears {
+            if self.deferred.unresolved_deletes.contains(id) {
                 cleared_deletes.push((id.clone(), op_id.clone()));
                 continue;
             }
@@ -1020,8 +1161,8 @@ impl Branch {
             }
         }
         let mut cleared_unsent_deletes = Vec::new();
-        for (id, op_id) in &self.deferred_unsent_delete_clears {
-            if self.unresolved_deletes.contains(id) {
+        for (id, op_id) in &self.deferred.unsent_delete_clears {
+            if self.deferred.unresolved_deletes.contains(id) {
                 cleared_unsent_deletes.push((id.clone(), op_id.clone()));
                 continue;
             }
@@ -1037,7 +1178,7 @@ impl Branch {
             }
         }
         let mut applied_restore_status = false;
-        if let Some(available) = self.deferred_restore_status {
+        if let Some(available) = self.deferred.restore_status {
             if self.child() {
                 if let Ok(node) = family.node_mut(&self.id) {
                     if node.info.available != available {
@@ -1051,7 +1192,7 @@ impl Branch {
             }
         }
         let mut applied_finish = false;
-        if let Some(ref deferred_finish) = self.deferred_finish
+        if let Some(ref deferred_finish) = self.deferred.finish
             && let Ok(node) = family.node_mut(&self.id)
         {
             node.info.last_run = Some(deferred_finish.run_id.clone());
@@ -1064,41 +1205,42 @@ impl Branch {
                 self.notice = Some(notice);
             }
             for id in completed_confirmed_deletes {
-                self.deferred_confirmed_deletes.remove(&id);
+                self.deferred.confirmed_deletes.remove(&id);
             }
             for (id, op_id) in handed_off_confirmed_deletes {
-                self.deferred_confirmed_deletes.remove(&id);
+                self.deferred.confirmed_deletes.remove(&id);
                 self.clear_active_point_op_if_matches(
                     &id,
                     PendingOpKind::Deleting,
                     op_id.as_deref(),
                 );
-                self.unresolved_deletes.remove(&id);
+                self.deferred.unresolved_deletes.remove(&id);
             }
             for id in removed_ids {
                 self.clear_active_point_op(&id);
             }
             for entry in cleared_downloads {
-                self.deferred_download_clears.remove(&entry);
+                self.deferred.download_clears.remove(&entry);
             }
             for entry in cleared_deletes {
                 let id = entry.0.clone();
-                self.deferred_delete_clears.remove(&entry);
+                self.deferred.delete_clears.remove(&entry);
                 self.clear_active_point_op_if_not_unresolved(&id);
             }
             for (id, op_id) in cleared_unsent_deletes {
-                self.deferred_unsent_delete_clears
+                self.deferred
+                    .unsent_delete_clears
                     .retain(|(cp, oid)| !(cp == &id && oid == &op_id));
                 self.clear_active_point_op_if_not_unresolved(&id);
             }
             for entry in cleaned_downloads {
-                self.deferred_download_cleanups.remove(&entry);
+                self.deferred.download_cleanups.remove(&entry);
             }
             if applied_restore_status {
-                self.deferred_restore_status = None;
+                self.deferred.restore_status = None;
             }
             if applied_finish {
-                self.deferred_finish = None;
+                self.deferred.finish = None;
             }
         }
         Ok(())
@@ -1173,14 +1315,14 @@ impl Branch {
             let _lock = match self.transaction_with_deadline(deadline) {
                 Ok(lock) => lock,
                 Err(error) => {
-                    self.deferred_restore_status = Some(available);
+                    self.deferred.restore_status = Some(available);
                     return Err(error);
                 }
             };
             let mut family = match self.read() {
                 Ok(family) => family,
                 Err(error) => {
-                    self.deferred_restore_status = Some(available);
+                    self.deferred.restore_status = Some(available);
                     return Err(error);
                 }
             };
@@ -1188,11 +1330,11 @@ impl Branch {
             if info.available != available {
                 info.available = available;
                 if let Err(error) = self.write(&family) {
-                    self.deferred_restore_status = Some(available);
+                    self.deferred.restore_status = Some(available);
                     return Err(error);
                 }
             }
-            self.deferred_restore_status = None;
+            self.deferred.restore_status = None;
         }
         Ok(())
     }
@@ -1306,7 +1448,7 @@ impl Session {
         family.nodes.push(Node::new(original(
             &self.config,
             &self.branch.id,
-            &self.backend,
+            &self.supervisor.backend,
         )));
         if let Some(path) = &self.config.path {
             storage::write_json(&root.join(format!("{}.json", key(path))), &self.branch.dir)?;
@@ -1355,13 +1497,11 @@ impl Session {
                 }
                 if info.id == self.branch.id {
                     info.session = Some(self.config.id.clone());
-                    info.compute = label(&self.backend);
+                    info.compute = label(&self.supervisor.backend);
                 } else if let Some(path) = &info.path {
-                    info.session = storage::read_optional::<String>(&client::binding(
-                        &self.config.root,
-                        path,
-                    ))?
-                    .filter(|id| session_socket_alive(&self.config.root, id));
+                    info.session =
+                        storage::read_optional::<String>(&ipc::binding(&self.config.root, path))?
+                            .filter(|id| session_socket_alive(&self.config.root, id));
                 }
                 if info.parent.is_some() {
                     info.available &= self.available(family.inputs(&info.id)?);
@@ -1381,9 +1521,11 @@ impl Session {
                 })
                 .collect();
         } else {
-            state
-                .branches
-                .push(original(&self.config, &self.branch.id, &self.backend));
+            state.branches.push(original(
+                &self.config,
+                &self.branch.id,
+                &self.supervisor.backend,
+            ));
         }
         if managed {
             state.running = state.running.filter(|id| id == &self.branch.id);
@@ -1427,9 +1569,7 @@ impl Session {
 
     pub(super) fn branch_action(&mut self, action: BranchRequest, actor: &str) -> Response {
         use BranchRequest::*;
-        let _ = self
-            .branch
-            .reconcile_unresolved_deletes(&self.config.root, &self.config.id, None);
+        let _ = self.branch.reconcile_deferred_ops(&self.config.id, None);
         let managed = actor.starts_with("agent:");
         if matches!(action, ListCheckpoints | ListBranches) {
             return Ok(Reply::Branch(Box::new(self.branch_state(managed)?)));
@@ -1439,7 +1579,7 @@ impl Session {
                 "Branch operations require a user decision.",
             ));
         }
-        if self.recovery.is_some() {
+        if self.recovery.pending.is_some() {
             return Err(Fault::conflict("Resolve notebook recovery first."));
         }
         self.require_not_reopen_required()?;
@@ -1448,13 +1588,10 @@ impl Session {
         let mut kept = Vec::new();
         match action {
             ListCheckpoints | ListBranches => unreachable!(),
-            CreateCheckpoint { names } => {
-                self.idle()?;
-                if let checkpoints::CaptureCommitOutcome::CommittedWithDurabilityWarning(detail) =
-                    self.capture_inputs(&names)?
-                {
-                    return Err(Fault::from(anyhow::anyhow!("{detail}")));
-                }
+            CreateCheckpoint { .. } | DownloadCheckpoint { .. } | DeleteCheckpoint { .. } => {
+                return Err(Fault::invalid(
+                    "checkpoint operation requires async session dispatch",
+                ));
             }
             MarkCheckpoint { cell, names } => {
                 self.idle()?;
@@ -1477,7 +1614,7 @@ impl Session {
             }
             SetBudget { bytes } => {
                 self.init_family()?;
-                let _lock = storage::lock(&self.branch.project().join("budget.lock"))?;
+                let _lock = storage::lock_guard(&self.branch.project().join("budget.lock"))?;
                 if bytes == 0
                     || bytes
                         < self
@@ -1513,8 +1650,6 @@ impl Session {
                 point.info.pinned = pinned;
                 self.branch.write(&family)?;
             }
-            DownloadCheckpoint { checkpoint } => self.manage_point(&checkpoint, true)?,
-            DeleteCheckpoint { checkpoint } => self.manage_point(&checkpoint, false)?,
             PruneCheckpoint { checkpoint } => self.prune_point(&checkpoint)?,
             CreateBranch { checkpoint, name } => {
                 let id = self.fork(&checkpoint, name)?;
@@ -1528,7 +1663,7 @@ impl Session {
             KeepCells { token } => kept = self.keep_reviewed(&token, actor)?,
             RestoreDownloaded { branch } => {
                 {
-                    let _registry = client::registry_lock(&self.config.root)?;
+                    let _registry = ipc::registry_lock(&self.config.root)?;
                     let _lock = self.branch.transaction()?;
                     let mut family = self.branch.read()?;
                     let node = family.node(&branch)?;
@@ -1539,7 +1674,7 @@ impl Session {
                             "Choose a direct child with downloaded inputs.",
                         ));
                     }
-                    if client::lookup(
+                    if ipc::lookup_live_session_id(
                         &self.config.root,
                         node.info.path.as_ref().context("Missing branch path.")?,
                     )?
@@ -1581,12 +1716,11 @@ impl Session {
     }
 
     pub(in crate::session) fn idle(&self) -> Result<(), Fault> {
-        if self.active.is_some()
-            || !self.pending.is_empty()
-            || self.pause.is_some()
+        if self.queue.active.is_some()
+            || !self.queue.pending.is_empty()
+            || self.queue.pause.is_some()
             || self.has_checkpoint_in_flight()
-            || self.switch_backend_in_flight
-            || self.drive_sync_in_flight
+            || !matches!(self.exclusive_op, ExclusiveOp::Idle)
         {
             return Err(Fault::conflict("Wait for execution to finish first."));
         }
@@ -1611,9 +1745,7 @@ impl Session {
 
 impl Session {
     fn fork(&mut self, checkpoint: &str, name: String) -> Result<String> {
-        let _ = self
-            .branch
-            .reconcile_unresolved_deletes(&self.config.root, &self.config.id, None);
+        let _ = self.branch.reconcile_deferred_ops(&self.config.id, None);
         let name = name.trim();
         ensure!(
             !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),
@@ -1769,5 +1901,136 @@ impl Session {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Branch {
+    pub(super) fn has_deferred_download_clear(&self, id: &str) -> bool {
+        self.deferred.download_clears.iter().any(|(cp, _)| cp == id)
+    }
+
+    pub(super) fn has_deferred_download_cleanup(&self, id: &str) -> bool {
+        self.deferred
+            .download_cleanups
+            .iter()
+            .any(|(cp, _)| cp == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pending_point_op_state_round_trips_wire_compatible_family_json() {
+        let cases = [
+            (
+                PendingPointOpState::Downloading {
+                    session: "sess-a".into(),
+                    op_id: None,
+                },
+                json!({
+                    "kind": "downloading",
+                    "session": "sess-a",
+                }),
+            ),
+            (
+                PendingPointOpState::Downloading {
+                    session: "sess-a".into(),
+                    op_id: Some("op-1".into()),
+                },
+                json!({
+                    "kind": "downloading",
+                    "session": "sess-a",
+                    "op_id": "op-1",
+                }),
+            ),
+            (
+                PendingPointOpState::Deleting {
+                    session: "sess-b".into(),
+                    op_id: Some("op-2".into()),
+                    phase: DeletePhase::Tentative,
+                },
+                json!({
+                    "kind": "deleting",
+                    "session": "sess-b",
+                    "op_id": "op-2",
+                }),
+            ),
+            (
+                PendingPointOpState::Deleting {
+                    session: "sess-b".into(),
+                    op_id: Some("op-3".into()),
+                    phase: DeletePhase::Unresolved,
+                },
+                json!({
+                    "kind": "deleting",
+                    "session": "sess-b",
+                    "unresolved": true,
+                    "op_id": "op-3",
+                }),
+            ),
+            (
+                PendingPointOpState::Deleting {
+                    session: "sess-b".into(),
+                    op_id: Some("op-4".into()),
+                    phase: DeletePhase::RemoteDeleted,
+                },
+                json!({
+                    "kind": "deleting",
+                    "session": "sess-b",
+                    "unresolved": true,
+                    "remote_deleted": true,
+                    "op_id": "op-4",
+                }),
+            ),
+        ];
+
+        for (state, expected_json) in cases {
+            let encoded = serde_json::to_value(&state).expect("serialize PendingPointOpState");
+            assert_eq!(encoded, expected_json);
+            let decoded: PendingPointOpState =
+                serde_json::from_value(encoded).expect("deserialize PendingPointOpState");
+            assert_eq!(decoded, state);
+        }
+
+        // Legacy/degenerate wire combinations normalize cleanly into valid typed states.
+        let legacy_remote_deleted: PendingPointOpState = serde_json::from_value(json!({
+            "kind": "deleting",
+            "session": "sess-legacy",
+            "unresolved": false,
+            "remote_deleted": true,
+            "op_id": "op-legacy",
+        }))
+        .expect("deserialize legacy remote_deleted");
+        assert_eq!(
+            legacy_remote_deleted,
+            PendingPointOpState::Deleting {
+                session: "sess-legacy".into(),
+                op_id: Some("op-legacy".into()),
+                phase: DeletePhase::RemoteDeleted,
+            }
+        );
+        assert!(legacy_remote_deleted.is_unresolved_delete());
+        assert!(legacy_remote_deleted.is_remote_deleted());
+
+        let legacy_downloading: PendingPointOpState = serde_json::from_value(json!({
+            "kind": "downloading",
+            "session": "sess-dl",
+            "unresolved": true,
+            "remote_deleted": true,
+        }))
+        .expect("deserialize legacy downloading");
+        assert_eq!(
+            legacy_downloading,
+            PendingPointOpState::Downloading {
+                session: "sess-dl".into(),
+                op_id: None,
+            }
+        );
+        assert!(!legacy_downloading.is_unresolved_delete());
+        assert!(!legacy_downloading.is_remote_deleted());
     }
 }

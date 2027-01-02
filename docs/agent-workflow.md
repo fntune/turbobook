@@ -6,7 +6,7 @@ A live run starts from a saved notebook cell. The notebook server checks its rev
 
 ## Connect the agent
 
-Use the beta.22 CLI and Mac app together. Open **Settings → Connections**. Install an agent on the computer that hosts the notebook. The Mac app detects the following commands in the user’s local bin directory, Homebrew and standard system locations.
+Use matching CLI and Mac app builds together. Open **Settings → Connections**. Install an agent on the computer that hosts the notebook. The Mac app detects the following commands in the user’s local bin directory, Homebrew and standard system locations.
 
 | Agent | Command | How to connect |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ The status bar lets you switch between Vim and standard editing. Select **Run** 
 
 On a personal Colab connection, both kernels share files, the network and GPU resources. Closing an experiment requests deletion of its kernel. A network interruption can prevent confirmation. Closing the notebook leaves the Colab runtime active. Save your work and stop the runtime separately to end compute use. Other Colab connections have Explore disabled by default.
 
-In beta.7, the Mac app can display Colab PNG charts that contain line breaks in their encoded data. If Colab does not confirm deletion, Turbobook checks the list of kernels on the same runtime. It continues only if the live kernel is present and the experiment kernel is absent. If you see a warning, check the runtime before starting another experiment. You can still inspect the completed experiment in **Agent**.
+The Mac app displays Colab PNG charts even when their base64 data contains line breaks. If Colab does not confirm deletion, Turbobook checks the list of kernels on the same runtime. It continues only if the live kernel is present and the experiment kernel is absent. If you see a warning, check the runtime before starting another experiment. You can still inspect the completed experiment in **Agent**.
 
 Open a project, open a file directly or create an untitled notebook. A file without a project uses its containing directory. An untitled notebook uses the session directory and a private working file. Use **Save As** to choose a name. For an SSH notebook, Save As writes to the host. Export writes to the Mac.
 
@@ -96,7 +96,7 @@ An interactive chart stays visible when a later experiment returns text. The tim
 
 On a Mac, the first local Explore runtime in each notebook session prepares a list of fonts even if you do not plot data. Each new runtime receives a private copy. Matplotlib uses its bundled fonts and standard system font directories. You may need to register fonts from your home directory or a macOS profile in your plotting code. This change does not apply to Colab or Linux containers.
 
-From beta.8, saved figures can include both a PNG and the numeric samples, labels and marker. These values travel with the notebook when you share it. A managed agent receives text results and standard JSON. It does not receive the chart attachment or PNG through its result preview.
+Saved figures can include both a PNG and the numeric samples, labels, and marker. These values travel with the notebook when you share it. A managed agent receives text results and standard JSON. It does not receive the chart attachment or PNG through its result preview.
 
 The interactive view supports 1–8 lines, 2–4,096 samples per line, up to 16,384 values in total and a 512 KiB chart payload. Complex figures, unsupported scales and older image-only results use the original image. To add interactivity to an older plot, run just the plotting cell after you load its data. A PNG alone cannot recover the exact values.
 

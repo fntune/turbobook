@@ -1,5 +1,4 @@
 use crate::connection::explain;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -7,7 +6,7 @@ use std::{
     time::Duration,
 };
 use turbobook::feedback::Action as NotebookAction;
-use turbobook::storage::{Notebook as ExportNotebook, StoredCell};
+use turbobook::storage::StoredCell;
 
 use anyhow::{Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -23,9 +22,9 @@ use turbobook::{
     client::Client,
     editor::{Editor, Mode, merge_sources},
     protocol::{
-        AcceptedCell, ActorKind, Cell, CellChange, CellKind, CellSubmission, Draft, Lifetime,
-        MoveTarget, Output, OutputOwner, OutputRange, Projection, Reply, Request, Run, RunChange,
-        RunScope, RunState, SessionChange, Snapshot, StreamFrame,
+        AcceptedCell, ActorKind, Cell, CellChange, CellKind, CellSubmission, Draft, MoveTarget,
+        OutputOwner, OutputRange, Projection, Reply, Request, Run, RunChange, RunScope, RunState,
+        SessionChange, Snapshot, StreamFrame,
     },
 };
 
@@ -36,118 +35,6 @@ use crate::{
     preferences::EditingMode,
     transcript::Transcript,
 };
-
-fn state_kernel_generation(state: &turbobook::protocol::SessionState) -> u64 {
-    state.kernel_generation
-}
-
-fn snapshot_kernel_generation(snapshot: &Snapshot) -> u64 {
-    snapshot.kernel_generation
-}
-
-fn state_drive_sync_in_flight(state: &turbobook::protocol::SessionState) -> bool {
-    state.drive_sync_in_flight
-}
-
-fn snapshot_drive_sync_in_flight(snapshot: &Snapshot) -> bool {
-    snapshot.drive_sync_in_flight
-}
-
-pub(crate) fn state_drive_sync_operation_id(
-    state: &turbobook::protocol::SessionState,
-) -> Option<&str> {
-    state.drive_sync_operation_id.as_deref()
-}
-
-pub(crate) fn snapshot_drive_sync_operation_id(snapshot: &Snapshot) -> Option<&str> {
-    snapshot.drive_sync_operation_id.as_deref()
-}
-
-pub(crate) fn drive_pull_completion_fields(
-    outcome: &turbobook::protocol::DrivePullCompletion,
-) -> (&str, bool, bool) {
-    (
-        outcome.operation_id.as_str(),
-        outcome.committed,
-        outcome.discard_drafts,
-    )
-}
-
-pub(crate) fn state_last_drive_pull_outcome(
-    state: &turbobook::protocol::SessionState,
-) -> Option<(&str, bool, bool)> {
-    state
-        .last_drive_pull_outcome
-        .as_ref()
-        .map(drive_pull_completion_fields)
-}
-
-pub(crate) fn snapshot_last_drive_pull_outcome(snapshot: &Snapshot) -> Option<(&str, bool, bool)> {
-    snapshot
-        .last_drive_pull_outcome
-        .as_ref()
-        .map(drive_pull_completion_fields)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DriveSyncReconcileSource {
-    /// Subscription `SessionChange` or non-reconnected `Projection` (may be an earlier queued event).
-    StreamEvent,
-    /// Reconnected `Projection` tagged with the monotonic epoch at which its subscription started.
-    ReconnectedProjection { subscription_epoch: u64 },
-    /// Authoritative `Request::Status` / `Request::Snapshot` probe sent AFTER transport failure or
-    /// reconnect, or a caught-up status reconciliation.
-    AuthoritativeProbe,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DrivePullDiscardConfirmation {
-    ConfirmedDiscard,
-    ConfirmedPreserve,
-    Unconfirmed,
-}
-
-pub(crate) fn notebook_path_digest(path: &Path) -> String {
-    use sha2::{Digest as _, Sha256};
-    format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct DriveSyncServerState {
-    pub(crate) in_flight: bool,
-    pub(crate) operation_id: Option<String>,
-    /// `(operation_id, committed, discard_drafts)` from `DrivePullCompletion`.
-    pub(crate) last_pull_outcome: Option<(String, bool, bool)>,
-}
-
-impl DriveSyncServerState {
-    #[cfg(test)]
-    pub(crate) fn from_in_flight(in_flight: bool) -> Self {
-        Self {
-            in_flight,
-            operation_id: None,
-            last_pull_outcome: None,
-        }
-    }
-
-    pub(crate) fn from_session_state(state: &turbobook::protocol::SessionState) -> Self {
-        Self {
-            in_flight: state_drive_sync_in_flight(state),
-            operation_id: state_drive_sync_operation_id(state).map(str::to_owned),
-            last_pull_outcome: state_last_drive_pull_outcome(state)
-                .map(|(op_id, committed, discard)| (op_id.to_owned(), committed, discard)),
-        }
-    }
-
-    pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Self {
-        Self {
-            in_flight: snapshot_drive_sync_in_flight(snapshot),
-            operation_id: snapshot_drive_sync_operation_id(snapshot).map(str::to_owned),
-            last_pull_outcome: snapshot_last_drive_pull_outcome(snapshot)
-                .map(|(op_id, committed, discard)| (op_id.to_owned(), committed, discard)),
-        }
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NotebookStatusProbe {
@@ -173,14 +60,35 @@ pub(crate) fn fetch_session_status(client: &Client) -> Result<NotebookStatusProb
             last_pull_outcome: status
                 .last_drive_pull_outcome
                 .as_ref()
-                .map(drive_pull_completion_fields)
-                .map(|(op_id, committed, discard)| (op_id.to_owned(), committed, discard)),
+                .map(DriveSyncServerState::pull_outcome_tuple),
         },
     })
 }
 
-fn run_state_kernel_generation(run: &RunState) -> Option<u64> {
-    run.kernel_generation
+fn cell_result_matches_run(
+    previous_session: bool,
+    cell_result_revision: Option<u64>,
+    cell_result_actor: Option<&turbobook::protocol::Actor>,
+    run_completed: bool,
+    run_revision: Option<u64>,
+    run_actor_id: &str,
+) -> bool {
+    !previous_session
+        && run_completed
+        && cell_result_revision.is_some()
+        && run_revision == cell_result_revision
+        && cell_result_actor.is_none_or(|actor| actor.id == run_actor_id)
+}
+
+fn run_matches_cell_result(cell: &Cell, run: &Run) -> bool {
+    cell_result_matches_run(
+        cell.previous_session,
+        cell.result_revision,
+        cell.result_actor.as_ref(),
+        run.outcome.is_some(),
+        run.revision,
+        &run.actor,
+    )
 }
 
 mod agents;
@@ -188,29 +96,26 @@ mod branches;
 pub(crate) use branches::BranchCommand;
 #[cfg(feature = "scroll-benchmark")]
 mod benchmark;
+mod close;
+use close::{CloseChoice, CloseFacts, CloseWorkflow};
+pub(crate) mod drive_sync;
+pub(crate) use drive_sync::{
+    DeferredDriveStatusReconcile, DrivePullDiscardConfirmation, DriveReconcileInput,
+    DriveReconcileTarget, DriveSyncCoordinator, DriveSyncReconcileSource, DriveSyncRequestSpec,
+    DriveSyncServerState, PendingDrivePullConfirm, RemoteDriveSyncStart, RemoteSyncMode,
+    build_drive_sync_request,
+};
+mod export;
+pub(crate) use export::ExportFormat;
+use export::{ExportCellSpec, ExportSpec, write_export_file};
 mod keys;
-pub(crate) use keys::{Destination, Inspector};
+pub(crate) use keys::{Destination, Inspector, PendingChord};
+mod outline;
+mod project_tree;
+mod reconnect;
+use reconnect::{ProbeFailureAction, ReconnectController};
 use turbobook::protocol::BlockAction;
 mod remote_save;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ExportFormat {
-    Ipynb,
-    Py,
-    Md,
-    Html,
-}
-
-impl ExportFormat {
-    pub(crate) fn extension(self) -> &'static str {
-        match self {
-            Self::Ipynb => "ipynb",
-            Self::Py => "py",
-            Self::Md => "md",
-            Self::Html => "html",
-        }
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct YankedCell {
@@ -271,42 +176,6 @@ pub(crate) struct FieldSnapshot {
     pub(crate) editor_entity_id: gpui_kit::EntityId,
     pub(crate) text: String,
     pub(crate) edit_generation: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PendingDestructiveDrivePull {
-    pub(crate) id: u64,
-    pub(crate) operation_id: String,
-    pub(crate) session_id: Option<String>,
-    pub(crate) path: Option<PathBuf>,
-    pub(crate) server_path: Option<PathBuf>,
-    pub(crate) disconnected: bool,
-    pub(crate) initiated_epoch: u64,
-    pub(crate) recovery_epoch: Option<u64>,
-    pub(crate) confirmed_started_at_event: Option<u64>,
-    pub(crate) observed_competing_sync: bool,
-    pub(crate) pending_status_probe_generation: Option<u64>,
-    pub(crate) last_delayed_busy_probe_event: Option<u64>,
-    pub(crate) drafts: HashMap<String, FieldSnapshot>,
-}
-
-struct DeferredDriveStatusReconcile {
-    path: Option<PathBuf>,
-    path_digest: Option<String>,
-    drive_state: DriveSyncServerState,
-    operation_id: Option<String>,
-    recovery_epoch: u64,
-    sync_operation_id: Option<String>,
-    sync_recovery_epoch: Option<u64>,
-    resume_generation: u64,
-}
-
-struct PendingResumedWidgetReplay {
-    session_id: String,
-    target_sequence: Option<u64>,
-    awaiting_widgets: bool,
-    reconcile_pull_on_catchup: Option<DeferredDriveStatusReconcile>,
-    deferred_kernel_generation: Option<u64>,
 }
 
 impl Field {
@@ -386,6 +255,23 @@ struct LoadedOutput {
 }
 
 impl LoadedOutput {
+    fn downgrade_widgets(&mut self) {
+        self.widget_ids.clear();
+        for item in &mut self.values {
+            if let OutputItem::Result(presented) = item
+                && let PresentedOutput::Widget(spec) = presented.as_ref()
+            {
+                let replacement = match spec.as_ref() {
+                    crate::widgets::WidgetSpec::Markdown { text } => {
+                        PresentedOutput::Markdown(text.clone().into())
+                    }
+                    other => PresentedOutput::Text(other.plain_summary().into()),
+                };
+                *presented = Arc::new(replacement);
+            }
+        }
+    }
+
     fn append(&mut self, outputs: Vec<PresentedOutput>, owner: &OutputOwner, cx: &mut App) {
         self.received += outputs.len();
         let mut outputs = outputs.into_iter().peekable();
@@ -457,7 +343,8 @@ impl From<LocalDraft> for Draft {
 }
 
 type Action = Box<dyn FnOnce(&mut Notebook, &mut Window, &mut Context<Notebook>)>;
-type CellAction = Box<dyn FnOnce(&mut Notebook, AcceptedCell, &mut Window, &mut Context<Notebook>)>;
+pub(crate) type CellAction =
+    Box<dyn FnOnce(&mut Notebook, AcceptedCell, &mut Window, &mut Context<Notebook>)>;
 type LeaveAction = Box<dyn FnOnce(&mut Notebook, &mut Window, &mut Context<Notebook>)>;
 
 struct PublishedAction {
@@ -487,9 +374,8 @@ pub(crate) struct Notebook {
     pub(crate) remote: Option<crate::workspace_state::RemoteTab>,
     remote_save: Option<remote_save::RemoteSave>,
     generation: u64,
-    subscription_generation: u64,
-    pub(crate) resume_generation: u64,
-    branches: branches::Branches,
+    pub(crate) reconnect: ReconnectController,
+    pub(crate) branches: branches::Branches,
     pub state: Option<Snapshot>,
     pub runs: HashMap<String, RunView>,
     run_kernel_generations: HashMap<String, Option<u64>>,
@@ -527,25 +413,8 @@ pub(crate) struct Notebook {
     pub colab_forms: crate::colab_forms::ColabFormUiState,
     pub drive_modal: Option<crate::drive_ui::DriveModalState>,
     pub colab_download_modal: Option<crate::drive_ui::ColabDownloadModalState>,
-    pub(crate) pending_drive_pull_confirm: Option<crate::drive_ui::PendingDrivePullConfirm>,
-    next_drive_sync_id: u64,
-    pub(crate) active_drive_sync_id: Option<u64>,
-    pub(crate) active_drive_sync_operation_id: Option<String>,
-    pub(crate) active_drive_sync_transport_lost: bool,
-    pub(crate) active_drive_sync_recovery_epoch: Option<u64>,
-    pub(crate) active_drive_sync_confirmed_event: Option<u64>,
-    active_drive_sync_observed_competing: bool,
-    active_drive_sync_pending_probe_generation: Option<u64>,
-    active_drive_sync_delayed_busy_probe_event: Option<u64>,
-    last_drive_sync_status_probe_epoch: Option<u64>,
-    pub(crate) active_local_drive_push_id: Option<u64>,
-    pub(crate) server_drive_sync_in_flight: bool,
-    pub(crate) last_observed_drive_pull_outcome: Option<(String, bool, bool)>,
-    last_drive_sync_state_event: u64,
+    pub(crate) drive_sync: DriveSyncCoordinator,
     last_kernel_generation_event: u64,
-    next_destructive_pull_id: u64,
-    pub(crate) pending_destructive_pull: Option<PendingDestructiveDrivePull>,
-    pub(crate) pending_local_drive_meta: Option<(PathBuf, turbobook::drive::DriveSyncMeta)>,
     pub(crate) local_draft_generation: u64,
     pub stdin_input: Option<(String, u64, Entity<InputState>)>,
     pub sql_into_edit: Option<SqlIntoEdit>,
@@ -559,9 +428,6 @@ pub(crate) struct Notebook {
     pub editing_markdown: Option<String>,
     pub collapsed_cells: HashSet<String>,
     pub collapsed_outputs: HashSet<String>,
-    pub pending_delete: bool,
-    pub pending_yank: bool,
-    pub pending_fold: bool,
     pub(crate) controls: keys::Controls,
     font_size: Pixels,
     viewport_width: Pixels,
@@ -569,15 +435,6 @@ pub(crate) struct Notebook {
     outputs: HashMap<OutputOwner, LoadedOutput>,
     output_lru: VecDeque<OutputOwner>,
     cached_output_bytes: usize,
-    widget_owners: HashMap<String, HashSet<OutputOwner>>,
-    pending_reconnect_widget_owners: HashSet<OutputOwner>,
-    pub(crate) unverified_widget_owners: HashSet<OutputOwner>,
-    unverified_output_retry_attempts: HashMap<OutputOwner, u8>,
-    pub(crate) pending_reconnect_widget_flush: bool,
-    pending_resumed_widget_replay: Option<PendingResumedWidgetReplay>,
-    pub(crate) status_probe_recovery_error: Option<String>,
-    status_probe_subscription_recovery_attempted: bool,
-    fresh_subscription_stale_retries: u8,
     detached_cell_runs: HashMap<String, HashSet<String>>,
     expired_run_outputs: HashSet<String>,
     pub(crate) stream_lines: HashMap<OutputOwner, usize>,
@@ -591,44 +448,11 @@ pub(crate) struct Notebook {
     publishing: bool,
     after_publish: Option<PublishedAction>,
     pending_replacements: VecDeque<PendingCellReplacement>,
-    closing: bool,
-    close_after_draft: bool,
-    pending_close: bool,
-    close_attempt_seq: u64,
-    active_close_attempt: Option<u64>,
-    close_editor_in_flight: bool,
+    pub(crate) close: CloseWorkflow,
     recovering: bool,
     _prefs_observer: Subscription,
     #[cfg(test)]
-    force_output_eviction: bool,
-    #[cfg(test)]
-    drain_calls: usize,
-    #[cfg(test)]
-    pub(crate) test_connected_override: bool,
-    #[cfg(test)]
-    pub(crate) test_hold_submitted_cells: bool,
-    #[cfg(test)]
-    test_pending_submit_finish: Option<CellAction>,
-    #[cfg(test)]
-    pub(crate) test_submitted_cells: Vec<CellSubmission>,
-    #[cfg(test)]
-    pub(crate) test_sent_drafts: Vec<Option<Draft>>,
-    #[cfg(test)]
-    pub(crate) test_drive_sync_requests: Vec<Request>,
-    #[cfg(test)]
-    pub(crate) test_drive_sync_operation_ids: Vec<Option<String>>,
-    #[cfg(test)]
-    pub(crate) test_drive_sync_status_requests: usize,
-    #[cfg(test)]
-    pub(crate) test_status_probe_requests: Vec<(String, u64, u8)>,
-    #[cfg(test)]
-    pub(crate) test_subscription_recovery_attempts: usize,
-    #[cfg(test)]
-    pub(crate) test_retried_output_owners: Vec<OutputOwner>,
-    #[cfg(test)]
-    pub(crate) test_push_new_copy_paths: Vec<PathBuf>,
-    #[cfg(test)]
-    pub(crate) test_commands: Vec<Request>,
+    pub(crate) test_transport: Option<crate::test_fixtures::TestNotebookTransport>,
 }
 
 impl Notebook {
@@ -740,8 +564,7 @@ impl Notebook {
             remote: None,
             remote_save: None,
             generation: 0,
-            subscription_generation: 0,
-            resume_generation: 0,
+            reconnect: ReconnectController::default(),
             branches: Default::default(),
             state: None,
             runs: HashMap::new(),
@@ -780,25 +603,8 @@ impl Notebook {
             colab_forms: Default::default(),
             drive_modal: None,
             colab_download_modal: None,
-            pending_drive_pull_confirm: None,
-            next_drive_sync_id: 0,
-            active_drive_sync_id: None,
-            active_drive_sync_operation_id: None,
-            active_drive_sync_transport_lost: false,
-            active_drive_sync_recovery_epoch: None,
-            active_drive_sync_confirmed_event: None,
-            active_drive_sync_observed_competing: false,
-            active_drive_sync_pending_probe_generation: None,
-            active_drive_sync_delayed_busy_probe_event: None,
-            last_drive_sync_status_probe_epoch: None,
-            active_local_drive_push_id: None,
-            server_drive_sync_in_flight: false,
-            last_observed_drive_pull_outcome: None,
-            last_drive_sync_state_event: 0,
+            drive_sync: DriveSyncCoordinator::default(),
             last_kernel_generation_event: 0,
-            next_destructive_pull_id: 0,
-            pending_destructive_pull: None,
-            pending_local_drive_meta: None,
             local_draft_generation: 0,
             stdin_input: None,
             sql_into_edit: None,
@@ -812,9 +618,6 @@ impl Notebook {
             editing_markdown: None,
             collapsed_cells: HashSet::new(),
             collapsed_outputs: HashSet::new(),
-            pending_delete: false,
-            pending_yank: false,
-            pending_fold: false,
             controls: keys::Controls::default(),
             font_size: crate::preferences::FontSize::current(cx).px(),
             viewport_width: px(0.),
@@ -822,15 +625,6 @@ impl Notebook {
             outputs: HashMap::new(),
             output_lru: VecDeque::new(),
             cached_output_bytes: 0,
-            widget_owners: HashMap::new(),
-            pending_reconnect_widget_owners: HashSet::new(),
-            unverified_widget_owners: HashSet::new(),
-            unverified_output_retry_attempts: HashMap::new(),
-            pending_reconnect_widget_flush: false,
-            pending_resumed_widget_replay: None,
-            status_probe_recovery_error: None,
-            status_probe_subscription_recovery_attempted: false,
-            fresh_subscription_stale_retries: 0,
             detached_cell_runs: HashMap::new(),
             expired_run_outputs: HashSet::new(),
             stream_lines: HashMap::new(),
@@ -846,44 +640,11 @@ impl Notebook {
             publishing: false,
             after_publish: None,
             pending_replacements: VecDeque::new(),
-            closing: false,
-            close_after_draft: false,
-            pending_close: false,
-            close_attempt_seq: 0,
-            active_close_attempt: None,
-            close_editor_in_flight: false,
+            close: CloseWorkflow::default(),
             recovering: false,
             _prefs_observer,
             #[cfg(test)]
-            force_output_eviction: false,
-            #[cfg(test)]
-            drain_calls: 0,
-            #[cfg(test)]
-            test_connected_override: false,
-            #[cfg(test)]
-            test_hold_submitted_cells: false,
-            #[cfg(test)]
-            test_pending_submit_finish: None,
-            #[cfg(test)]
-            test_submitted_cells: Vec::new(),
-            #[cfg(test)]
-            test_sent_drafts: Vec::new(),
-            #[cfg(test)]
-            test_drive_sync_requests: Vec::new(),
-            #[cfg(test)]
-            test_drive_sync_operation_ids: Vec::new(),
-            #[cfg(test)]
-            test_drive_sync_status_requests: 0,
-            #[cfg(test)]
-            test_status_probe_requests: Vec::new(),
-            #[cfg(test)]
-            test_subscription_recovery_attempts: 0,
-            #[cfg(test)]
-            test_retried_output_owners: Vec::new(),
-            #[cfg(test)]
-            test_push_new_copy_paths: Vec::new(),
-            #[cfg(test)]
-            test_commands: Vec::new(),
+            test_transport: None,
         }
     }
 
@@ -934,10 +695,7 @@ impl Notebook {
                 match outcome {
                     Ok((connection, frames)) => {
                         this.generation += 1;
-                        this.resume_generation = this.resume_generation.wrapping_add(1);
-                        this.status_probe_recovery_error = None;
-                        this.status_probe_subscription_recovery_attempted = false;
-                        this.fresh_subscription_stale_retries = 0;
+                        this.reconnect.on_connected();
                         if this.state.is_some() {
                             this.widgets.mark_reconnect_pending();
                         }
@@ -980,18 +738,11 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let retains_unresolved_pull = self.pending_destructive_pull.as_ref().is_some_and(|p| {
-            p.disconnected
-                && p.session_id
-                    .as_deref()
-                    .is_none_or(|expected| expected == session_id)
-        });
-        let retains_unresolved_sync = self.active_drive_sync_transport_lost
-            && self
-                .state
-                .as_ref()
-                .is_none_or(|state| state.id == session_id);
-        if retains_unresolved_pull || retains_unresolved_sync {
+        let current_session = self.state.as_ref().map(|state| state.id.as_str());
+        if self
+            .drive_sync
+            .is_awaiting_status_for_session(session_id, current_session)
+        {
             self.request_drive_sync_status_snapshot(Some(session_id), window, cx);
         }
     }
@@ -1000,41 +751,13 @@ impl Notebook {
         self.connection.take();
         self.branches.disconnected();
         self.generation += 1;
-        self.subscription_generation = self.subscription_generation.wrapping_add(1);
-        self.resume_generation = self.resume_generation.wrapping_add(1);
+        self.reconnect.on_disconnect();
         self.widgets.requeue_in_flight_on_disconnect();
-        self.pending_reconnect_widget_flush = false;
-        self.pending_resumed_widget_replay = None;
-        self.status_probe_recovery_error = None;
-        self.status_probe_subscription_recovery_attempted = false;
-        self.fresh_subscription_stale_retries = 0;
         self.reset_experiment_history();
         self.sending_draft = false;
-        self.close_after_draft = false;
-        self.pending_close = false;
-        self.active_close_attempt = None;
-        self.close_editor_in_flight = false;
-        self.pending_drive_pull_confirm = None;
-        self.active_drive_sync_id = None;
-        self.active_drive_sync_operation_id = None;
-        self.active_drive_sync_transport_lost = false;
-        self.active_drive_sync_recovery_epoch = None;
-        self.active_drive_sync_confirmed_event = None;
-        self.active_drive_sync_observed_competing = false;
-        self.active_drive_sync_pending_probe_generation = None;
-        self.active_drive_sync_delayed_busy_probe_event = None;
-        self.last_drive_sync_status_probe_epoch = None;
-        self.server_drive_sync_in_flight = false;
-        self.unverified_output_retry_attempts.clear();
-        // Retain `active_local_drive_push_id` (independent local upload task),
-        // `unverified_widget_owners` (still unverified across disconnect), and
-        // `pending_destructive_pull` (reconciled on reconnect via authoritative server state).
-        if let Some(pending) = &mut self.pending_destructive_pull {
-            pending.disconnected = true;
-            pending.recovery_epoch = Some(crate::connection::next_subscription_epoch());
-            pending.pending_status_probe_generation = None;
-            pending.last_delayed_busy_probe_event = None;
-        }
+        self.close.reset_pending();
+        self.drive_sync
+            .on_disconnect(crate::connection::next_subscription_epoch());
         self.recovering = false;
         self.draft_timer.take();
         self.connecting = false;
@@ -1043,8 +766,8 @@ impl Notebook {
         self.pending_replacements.clear();
         self.reset_publish();
         #[cfg(test)]
-        {
-            self.test_pending_submit_finish = None;
+        if let Some(transport) = &mut self.test_transport {
+            transport.pending_submit_finish = None;
         }
     }
 
@@ -1054,13 +777,12 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.subscription_generation = self.subscription_generation.wrapping_add(1);
-        let sub_gen = self.subscription_generation;
+        let sub_gen = self.reconnect.next_subscription_generation();
         let executor = cx.background_executor().clone();
         self.stream_task = Some(cx.spawn_in(window, async move |weak, cx| {
             while let Ok(first) = frames.recv().await {
                 let Ok(interval) = weak.update_in(cx, |this, window, cx| {
-                    (this.subscription_generation == sub_gen).then(|| {
+                    (this.reconnect.subscription_generation() == sub_gen).then(|| {
                         window
                             .refresh_interval(cx)
                             .unwrap_or(Duration::from_millis(16))
@@ -1073,7 +795,7 @@ impl Notebook {
                 };
                 executor.timer(interval).await;
                 let Ok(keep) = weak.update_in(cx, |this, window, cx| {
-                    if this.subscription_generation != sub_gen {
+                    if this.reconnect.subscription_generation() != sub_gen {
                         return false;
                     }
                     let mut changed = false;
@@ -1085,7 +807,7 @@ impl Notebook {
                             return false;
                         };
                         changed |= redraw;
-                        if this.subscription_generation != sub_gen {
+                        if this.reconnect.subscription_generation() != sub_gen {
                             if changed {
                                 cx.notify();
                             }
@@ -1141,7 +863,7 @@ impl Notebook {
                 Some(false)
             }
             Err(error) => {
-                let had_pending_close = self.pending_close || self.close_after_draft;
+                let had_pending_close = self.close.has_pending_close();
                 self.disconnect_session();
                 if had_pending_close {
                     self.cancel_pending_close(window, cx);
@@ -1153,18 +875,11 @@ impl Notebook {
     }
 
     pub(crate) fn is_resumed_widget_replay_pending(&self) -> bool {
-        self.pending_resumed_widget_replay.is_some()
+        self.reconnect.is_replay_pending()
     }
 
     pub(crate) fn widget_unverified_owners(&self, widget_id: &str) -> Vec<OutputOwner> {
-        let Some(owners) = self.widget_owners.get(widget_id) else {
-            return Vec::new();
-        };
-        owners
-            .iter()
-            .filter(|owner| self.unverified_widget_owners.contains(*owner))
-            .cloned()
-            .collect()
+        self.widgets.failed_owners_for_widget(widget_id)
     }
 
     pub(crate) fn widget_verification_error(&self, widget_id: &str) -> Option<String> {
@@ -1187,17 +902,7 @@ impl Notebook {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<OutputOwner> {
-        let Some(owners) = self.widget_owners.get(widget_id) else {
-            return Vec::new();
-        };
-        let unresolved: Vec<OutputOwner> = owners
-            .iter()
-            .filter(|owner| {
-                self.unverified_widget_owners.contains(*owner)
-                    || self.pending_reconnect_widget_owners.contains(*owner)
-            })
-            .cloned()
-            .collect();
+        let unresolved = self.widgets.unresolved_owners_for_widget(widget_id);
         let mut retried = Vec::new();
         let mut pruned_any = false;
         for owner in unresolved {
@@ -1205,10 +910,8 @@ impl Notebook {
                 self.retry_failed_output(range, window, cx);
                 retried.push(owner);
             } else {
-                self.unverified_widget_owners.remove(&owner);
-                self.pending_reconnect_widget_owners.remove(&owner);
-                self.unverified_output_retry_attempts.remove(&owner);
-                self.prune_widget_owner_references(&owner);
+                self.widgets.clear_owner_verification(&owner);
+                self.widgets.prune_owner_references(&owner);
                 pruned_any = true;
             }
         }
@@ -1220,162 +923,70 @@ impl Notebook {
     }
 
     pub(crate) fn is_widget_awaiting_reconnect_verification(&self, widget_id: &str) -> bool {
-        if self.pending_reconnect_widget_owners.is_empty()
-            && self.unverified_widget_owners.is_empty()
-        {
-            return false;
-        }
-        self.widget_owners.get(widget_id).is_some_and(|owners| {
-            owners.iter().any(|owner| {
-                self.pending_reconnect_widget_owners.contains(owner)
-                    || self.unverified_widget_owners.contains(owner)
-            })
-        })
-    }
-
-    fn unverified_reconnect_widget_ids(&self) -> HashSet<String> {
-        if self.pending_reconnect_widget_owners.is_empty()
-            && self.unverified_widget_owners.is_empty()
-        {
-            return HashSet::new();
-        }
-        self.widget_owners
-            .iter()
-            .filter(|(_, owners)| {
-                owners.iter().any(|owner| {
-                    self.pending_reconnect_widget_owners.contains(owner)
-                        || self.unverified_widget_owners.contains(owner)
-                })
-            })
-            .map(|(widget_id, _)| widget_id.clone())
-            .collect()
+        self.widgets.is_widget_awaiting_verification(widget_id)
     }
 
     fn try_flush_verified_reconnect_widgets(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.pending_resumed_widget_replay.is_some() || !self.pending_reconnect_widget_flush {
+        if self.reconnect.is_replay_pending() || !self.widgets.needs_reconnect_flush() {
             return;
         }
-        let unverified = self.unverified_reconnect_widget_ids();
+        let unverified = self.widgets.unverified_widget_ids();
         self.flush_verified_widget_updates(&unverified, window, cx);
-        if unverified.is_empty()
-            && self.pending_reconnect_widget_owners.is_empty()
-            && self.unverified_widget_owners.is_empty()
-        {
-            self.pending_reconnect_widget_flush = false;
-        }
     }
 
     fn deferred_drive_status_matches_active(
         &self,
         deferred: &DeferredDriveStatusReconcile,
     ) -> bool {
-        if deferred.resume_generation != self.resume_generation {
-            return false;
-        }
-        if let Some(pending) = &self.pending_destructive_pull {
-            if !pending.disconnected {
-                return false;
-            }
-            let current_epoch = pending.recovery_epoch.unwrap_or(pending.initiated_epoch);
-            if deferred.operation_id.as_deref() != Some(pending.operation_id.as_str())
-                || deferred.recovery_epoch != current_epoch
-            {
-                return false;
-            }
-        } else if deferred.operation_id.is_some() && !self.active_drive_sync_transport_lost {
-            return false;
-        }
-        if self.active_drive_sync_transport_lost {
-            if deferred.sync_operation_id != self.active_drive_sync_operation_id
-                || deferred.sync_recovery_epoch != self.active_drive_sync_recovery_epoch
-                || self.active_drive_sync_recovery_epoch.is_none()
-            {
-                return false;
-            }
-        } else if self.active_drive_sync_id.is_some()
-            || (deferred.sync_operation_id.is_some() && self.pending_destructive_pull.is_none())
-        {
-            return false;
-        }
-        true
+        self.drive_sync
+            .deferred_status_matches_active(deferred, self.reconnect.probe_generation())
     }
 
-    fn prune_stale_deferred_drive_status(&mut self) {
-        let stale = self
-            .pending_resumed_widget_replay
-            .as_ref()
-            .and_then(|replay| replay.reconcile_pull_on_catchup.as_ref())
-            .is_some_and(|deferred| !self.deferred_drive_status_matches_active(deferred));
-        if stale {
-            let drop_replay = if let Some(replay) = self.pending_resumed_widget_replay.as_mut() {
-                replay.reconcile_pull_on_catchup = None;
-                !replay.awaiting_widgets && replay.deferred_kernel_generation.is_none()
-            } else {
-                false
-            };
-            if drop_replay {
-                self.pending_resumed_widget_replay = None;
-            }
-        }
+    pub(crate) fn prune_stale_deferred_drive_status(&mut self) {
+        let drive_sync = &self.drive_sync;
+        let probe_generation = self.reconnect.probe_generation();
+        self.reconnect.prune_deferred_drive_status(|deferred| {
+            drive_sync.deferred_status_matches_active(deferred, probe_generation)
+        });
     }
 
     fn record_pending_status_probe_generation(&mut self, probe_generation: u64) {
-        if let Some(pending) = self.pending_destructive_pull.as_mut()
-            && pending.disconnected
-        {
-            pending.pending_status_probe_generation = Some(probe_generation);
-        }
-        if self.active_drive_sync_transport_lost {
-            self.active_drive_sync_pending_probe_generation = Some(probe_generation);
-        }
+        self.drive_sync
+            .record_pending_probe_generation(probe_generation);
     }
 
     fn clear_completed_status_probe_generation(&mut self, probe_generation: u64) {
-        if let Some(pending) = self.pending_destructive_pull.as_mut()
-            && pending.pending_status_probe_generation == Some(probe_generation)
-        {
-            pending.pending_status_probe_generation = None;
-        }
-        if self.active_drive_sync_pending_probe_generation == Some(probe_generation) {
-            self.active_drive_sync_pending_probe_generation = None;
-        }
+        self.drive_sync
+            .clear_completed_probe_generation(probe_generation);
     }
 
     fn maybe_finish_resumed_widget_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prune_stale_deferred_drive_status();
-        let caught_up = self
-            .pending_resumed_widget_replay
-            .as_ref()
-            .is_some_and(|replay| {
-                let Some(target) = replay.target_sequence else {
-                    return false;
-                };
-                self.state
-                    .as_ref()
-                    .is_some_and(|state| state.id == replay.session_id && state.event >= target)
-            });
-        if caught_up {
-            let finished = self
-                .pending_resumed_widget_replay
-                .take()
-                .expect("caught up resumed replay");
-            let target = finished.target_sequence.unwrap_or(0);
+        let current_session = self.state.as_ref().map(|state| state.id.as_str());
+        let current_event = self.state.as_ref().map_or(0, |state| state.event);
+        if let Some(finished) = self
+            .reconnect
+            .take_caught_up(current_session, current_event)
+        {
+            let target = finished.target_sequence;
             if let Some(next_gen) = finished.deferred_kernel_generation
                 && target >= self.last_kernel_generation_event
             {
                 self.last_kernel_generation_event = target;
                 self.sync_kernel_generation(next_gen);
             }
-            if let Some(deferred) = finished.reconcile_pull_on_catchup
-                && target >= self.last_drive_sync_state_event
+            if let Some(deferred) = finished.deferred_drive_status
+                && target >= self.drive_sync.last_state_event()
                 && self.deferred_drive_status_matches_active(&deferred)
             {
                 self.clear_completed_status_probe_generation(deferred.resume_generation);
                 self.reconcile_drive_sync_in_flight(
-                    &finished.session_id,
-                    deferred.path.as_deref(),
-                    deferred.path_digest.as_deref(),
-                    Some(target),
+                    DriveReconcileTarget {
+                        session_id: &finished.session_id,
+                        path: deferred.path.as_deref(),
+                        path_digest: deferred.path_digest.as_deref(),
+                        source_event: Some(target),
+                    },
                     &deferred.drive_state,
                     DriveSyncReconcileSource::AuthoritativeProbe,
                     window,
@@ -1388,49 +999,17 @@ impl Notebook {
     }
 
     fn on_stream_change_for_resumed_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .pending_resumed_widget_replay
-            .as_ref()
-            .is_some_and(|replay| replay.target_sequence.is_some())
-        {
+        if self.reconnect.has_catchup_target() {
             self.maybe_finish_resumed_widget_replay(window, cx);
         }
     }
 
     fn clear_status_probe_recovery_state(&mut self) {
-        if self.message.as_deref() == self.status_probe_recovery_error.as_deref() {
+        if let Some(cleared_error) = self.reconnect.clear_recovery_state()
+            && self.message.as_deref() == Some(cleared_error.as_str())
+        {
             self.message = None;
         }
-        self.status_probe_recovery_error = None;
-        self.status_probe_subscription_recovery_attempted = false;
-        self.fresh_subscription_stale_retries = 0;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn finish_resumed_snapshot_reply(
-        &mut self,
-        expected_session: &str,
-        snap: Snapshot,
-        next_kernel_gen: u64,
-        drive_state: DriveSyncServerState,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let probe_generation = self.resume_generation;
-        self.finish_resumed_status_reply(
-            expected_session,
-            probe_generation,
-            NotebookStatusProbe {
-                id: snap.id,
-                path: snap.path,
-                path_digest: None,
-                event: snap.event,
-                kernel_generation: next_kernel_gen,
-                drive_state,
-            },
-            window,
-            cx,
-        );
     }
 
     pub(crate) fn finish_resumed_status_reply(
@@ -1443,7 +1022,7 @@ impl Notebook {
     ) {
         // Reject stale replies from earlier resume/probe attempts BEFORE mutating
         // replay state, kernel generation, or Drive pull state!
-        if probe_generation != self.resume_generation {
+        if probe_generation != self.reconnect.probe_generation() {
             return;
         }
         let status_id = status.id;
@@ -1472,19 +1051,23 @@ impl Notebook {
                 return;
             }
             self.clear_completed_status_probe_generation(probe_generation);
-            self.pending_resumed_widget_replay = None;
+            self.reconnect.on_session_changed_status();
             self.reset_kernel_widgets();
             self.reconcile_drive_sync_in_flight(
-                &status_id,
-                status_path.as_deref(),
-                status_path_digest.as_deref(),
-                Some(status_event),
+                DriveReconcileTarget {
+                    session_id: &status_id,
+                    path: status_path.as_deref(),
+                    path_digest: status_path_digest.as_deref(),
+                    source_event: Some(status_event),
+                },
                 &drive_state,
                 DriveSyncReconcileSource::AuthoritativeProbe,
                 window,
                 cx,
             );
             if self.connected() {
+                self.reconnect
+                    .begin_fresh_subscription_for_session_change(status_id.clone());
                 self.recover_via_fresh_subscription(status_id, window, cx);
             }
             return;
@@ -1492,109 +1075,39 @@ impl Notebook {
         // Check `status.event` against `current_event` BEFORE EVERY same-session branch
         // (including `kernel_changed` and Drive busy-flag / pull reconciliation)!
         let current_event = self.state.as_ref().map_or(0, |s| s.event);
+        let current_session = self.state.as_ref().map(|s| s.id.clone());
         if status_event < current_event {
             self.clear_completed_status_probe_generation(probe_generation);
-            if drive_state.in_flight {
-                if let Some(pending) = self.pending_destructive_pull.as_mut()
-                    && pending
-                        .session_id
-                        .as_deref()
-                        .is_none_or(|expected| expected == status_id.as_str())
-                {
-                    if drive_state.operation_id.as_deref() == Some(pending.operation_id.as_str()) {
-                        pending.confirmed_started_at_event = Some(
-                            pending
-                                .confirmed_started_at_event
-                                .map_or(status_event, |prev| prev.max(status_event)),
-                        );
-                    } else {
-                        pending.observed_competing_sync = true;
-                    }
-                }
-                if self.active_drive_sync_id.is_some()
-                    && self
-                        .state
-                        .as_ref()
-                        .is_none_or(|state| state.id == status_id)
-                {
-                    if self
-                        .active_drive_sync_operation_id
-                        .as_deref()
-                        .is_some_and(|op| drive_state.operation_id.as_deref() == Some(op))
-                    {
-                        self.active_drive_sync_confirmed_event = Some(
-                            self.active_drive_sync_confirmed_event
-                                .map_or(status_event, |prev| prev.max(status_event)),
-                        );
-                    } else {
-                        self.active_drive_sync_observed_competing = true;
-                    }
-                }
-            }
-            // Older same-session status reply (same `resume_generation`, e.g., an event arrived
-            // over the stream while the status probe was in flight): never overwrite newer
-            // `drive_sync_in_flight: true` or `kernel_generation`, but if this post-failure probe
-            // proves our unconfirmed disconnected pull is NOT running (and current state is also
-            // idle and never confirmed it started), allow reconciling without deadlocking!
-            let safe_idle_reconcile = !drive_state.in_flight
-                && !self.server_drive_sync_in_flight
-                && ((self.pending_destructive_pull.as_ref().is_some_and(|p| {
-                    p.disconnected
-                        && p.confirmed_started_at_event.is_none()
-                        && drive_state.operation_id.as_deref() != Some(p.operation_id.as_str())
-                })) || (self.active_drive_sync_transport_lost
-                    && self.active_drive_sync_confirmed_event.is_none()
-                    && drive_state.operation_id.as_deref()
-                        != self.active_drive_sync_operation_id.as_deref()));
-            if safe_idle_reconcile {
+            let connected = self.connected();
+            let action = self.drive_sync.observe_earlier_status_probe(
+                &status_id,
+                current_session.as_deref(),
+                current_event,
+                status_event,
+                &drive_state,
+                connected,
+            );
+            if action.safe_idle_reconcile {
                 self.reconcile_drive_sync_in_flight(
-                    &status_id,
-                    status_path.as_deref(),
-                    status_path_digest.as_deref(),
-                    None,
+                    DriveReconcileTarget {
+                        session_id: &status_id,
+                        path: status_path.as_deref(),
+                        path_digest: status_path_digest.as_deref(),
+                        source_event: None,
+                    },
                     &drive_state,
                     DriveSyncReconcileSource::AuthoritativeProbe,
                     window,
                     cx,
                 );
             }
-            // If a delayed busy (or pre-start) status reply arrived for an older event AFTER a
-            // newer idle event was already applied while a disconnected pull or transport-lost
-            // sync is STILL unresolved, schedule ONE deduplicated current Request::Status probe
-            // instead of silently ignoring it!
-            let needs_delayed_followup = !self.server_drive_sync_in_flight
-                && self.connected()
-                && (self.pending_destructive_pull.as_ref().is_some_and(|p| {
-                    p.disconnected
-                        && p.session_id
-                            .as_deref()
-                            .is_none_or(|expected| expected == status_id.as_str())
-                        && p.last_delayed_busy_probe_event != Some(current_event)
-                }) || (self.active_drive_sync_transport_lost
-                    && self
-                        .state
-                        .as_ref()
-                        .is_none_or(|state| state.id == status_id)
-                    && self.active_drive_sync_delayed_busy_probe_event != Some(current_event)));
-            if needs_delayed_followup {
-                if let Some(pending) = self.pending_destructive_pull.as_mut()
-                    && pending.disconnected
-                {
-                    pending.last_delayed_busy_probe_event = Some(current_event);
-                }
-                if self.active_drive_sync_transport_lost {
-                    self.active_drive_sync_delayed_busy_probe_event = Some(current_event);
-                }
+            if action.schedule_delayed_followup
+                && self.drive_sync.is_awaiting_authoritative_status()
+            {
                 self.request_drive_sync_status_snapshot(Some(&status_id), window, cx);
             }
-            if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
-                && replay.session_id == status_id
-            {
-                let target = replay
-                    .target_sequence
-                    .map_or(status_event, |existing| existing.max(status_event));
-                replay.target_sequence = Some(target);
-            }
+            self.reconnect
+                .record_target_for_same_session(&status_id, status_event, false);
             self.maybe_finish_resumed_widget_replay(window, cx);
             return;
         }
@@ -1603,19 +1116,11 @@ impl Notebook {
             .is_some_and(|prev| prev != next_kernel_gen);
         if status_event == current_event {
             self.clear_completed_status_probe_generation(probe_generation);
-            let higher_target_armed =
-                self.pending_resumed_widget_replay
-                    .as_ref()
-                    .is_some_and(|r| {
-                        r.session_id == status_id
-                            && r.target_sequence
-                                .is_some_and(|target| target > status_event)
-                    });
+            let higher_target_armed = self.reconnect.has_higher_target(&status_id, status_event);
             let higher_drive_target_armed = higher_target_armed
                 && self
-                    .pending_resumed_widget_replay
-                    .as_ref()
-                    .and_then(|r| r.reconcile_pull_on_catchup.as_ref())
+                    .reconnect
+                    .deferred_drive_status()
                     .is_some_and(|d| self.deferred_drive_status_matches_active(d));
             if !higher_target_armed && kernel_changed {
                 self.last_kernel_generation_event =
@@ -1624,28 +1129,20 @@ impl Notebook {
             }
             if !higher_drive_target_armed {
                 self.reconcile_drive_sync_in_flight(
-                    &status_id,
-                    status_path.as_deref(),
-                    status_path_digest.as_deref(),
-                    Some(status_event),
+                    DriveReconcileTarget {
+                        session_id: &status_id,
+                        path: status_path.as_deref(),
+                        path_digest: status_path_digest.as_deref(),
+                        source_event: Some(status_event),
+                    },
                     &drive_state,
                     DriveSyncReconcileSource::AuthoritativeProbe,
                     window,
                     cx,
                 );
             }
-            if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
-                && replay.session_id == status_id
-            {
-                let target = replay
-                    .target_sequence
-                    .map_or(status_event, |existing| existing.max(status_event));
-                replay.target_sequence = Some(target);
-                if target == status_event {
-                    replay.reconcile_pull_on_catchup = None;
-                    replay.deferred_kernel_generation = None;
-                }
-            }
+            self.reconnect
+                .record_target_for_same_session(&status_id, status_event, true);
             self.maybe_finish_resumed_widget_replay(window, cx);
             return;
         }
@@ -1654,109 +1151,25 @@ impl Notebook {
         // in `(current_event + 1)..=status_event`.
         if drive_state.in_flight {
             self.clear_completed_status_probe_generation(probe_generation);
-            self.server_drive_sync_in_flight = true;
-            if let Some(pending) = self.pending_destructive_pull.as_mut()
-                && pending
-                    .session_id
-                    .as_deref()
-                    .is_none_or(|expected| expected == status_id.as_str())
-            {
-                // NEVER treat an unidentified (`operation_id: None`) in-flight op as confirmation
-                // that our own pull is running — treat it as competing/ambiguous!
-                if drive_state.operation_id.as_deref() == Some(pending.operation_id.as_str()) {
-                    pending.confirmed_started_at_event = Some(
-                        pending
-                            .confirmed_started_at_event
-                            .map_or(status_event, |prev| prev.max(status_event)),
-                    );
-                } else {
-                    pending.observed_competing_sync = true;
-                }
-            }
-            if self.active_drive_sync_id.is_some()
-                && self
-                    .state
-                    .as_ref()
-                    .is_none_or(|state| state.id == status_id)
-            {
-                if self
-                    .active_drive_sync_operation_id
-                    .as_deref()
-                    .is_some_and(|op| drive_state.operation_id.as_deref() == Some(op))
-                {
-                    self.active_drive_sync_confirmed_event = Some(
-                        self.active_drive_sync_confirmed_event
-                            .map_or(status_event, |prev| prev.max(status_event)),
-                    );
-                } else {
-                    self.active_drive_sync_observed_competing = true;
-                }
-            }
+            self.drive_sync.observe_future_busy_status(
+                &status_id,
+                current_session.as_deref(),
+                status_event,
+                &drive_state,
+            );
         }
-        let needs_pull_reconcile = self
-            .pending_destructive_pull
-            .as_ref()
-            .is_some_and(|pending| pending.disconnected)
-            || self.active_drive_sync_transport_lost
-            || self.server_drive_sync_in_flight != drive_state.in_flight;
-        if !needs_pull_reconcile {
+        let deferred_pull = self.drive_sync.build_deferred_status(
+            status_path,
+            status_path_digest,
+            drive_state,
+            probe_generation,
+        );
+        if deferred_pull.is_none() {
             self.clear_completed_status_probe_generation(probe_generation);
         }
-        let originating_pull = self
-            .pending_destructive_pull
-            .as_ref()
-            .filter(|p| p.disconnected);
-        let originating_sync_op = self
-            .active_drive_sync_transport_lost
-            .then(|| self.active_drive_sync_operation_id.clone())
-            .flatten();
-        let originating_sync_epoch = self
-            .active_drive_sync_transport_lost
-            .then_some(self.active_drive_sync_recovery_epoch)
-            .flatten();
-        let deferred_pull = needs_pull_reconcile.then_some(DeferredDriveStatusReconcile {
-            path: status_path,
-            path_digest: status_path_digest,
-            drive_state,
-            operation_id: originating_pull
-                .map(|p| p.operation_id.clone())
-                .or_else(|| originating_sync_op.clone()),
-            recovery_epoch: originating_pull
-                .map(|p| p.recovery_epoch.unwrap_or(p.initiated_epoch))
-                .or(originating_sync_epoch)
-                .unwrap_or(0),
-            sync_operation_id: originating_sync_op,
-            sync_recovery_epoch: originating_sync_epoch,
-            resume_generation: probe_generation,
-        });
         let deferred_kgen = kernel_changed.then_some(next_kernel_gen);
-        if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
-            && replay.session_id == status_id
-        {
-            let target = replay
-                .target_sequence
-                .map_or(status_event, |existing| existing.max(status_event));
-            let upgrading = replay
-                .target_sequence
-                .is_none_or(|existing| status_event >= existing);
-            replay.target_sequence = Some(target);
-            if upgrading {
-                if deferred_pull.is_some() {
-                    replay.reconcile_pull_on_catchup = deferred_pull;
-                }
-                if deferred_kgen.is_some() {
-                    replay.deferred_kernel_generation = deferred_kgen;
-                }
-            }
-        } else if deferred_pull.is_some() || deferred_kgen.is_some() {
-            self.pending_resumed_widget_replay = Some(PendingResumedWidgetReplay {
-                session_id: status_id,
-                target_sequence: Some(status_event),
-                awaiting_widgets: false,
-                reconcile_pull_on_catchup: deferred_pull,
-                deferred_kernel_generation: deferred_kgen,
-            });
-        }
+        self.reconnect
+            .arm_future_catchup(status_id, status_event, deferred_pull, deferred_kgen);
         self.maybe_finish_resumed_widget_replay(window, cx);
     }
 
@@ -1766,36 +1179,20 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Bump `resume_generation` on EVERY `StreamFrame::Resumed` so any delayed status probe
+        let has_widget_work = self.widgets.has_live_widgets() || self.widgets.has_reconnect_work();
+        let has_disconnected_pull = self.drive_sync.is_awaiting_authoritative_status();
+        // Bump `probe_generation` on EVERY `StreamFrame::Resumed` so any delayed status probe
         // from an earlier resume attempt is rejected before mutating replay or Drive state!
-        self.resume_generation = self.resume_generation.wrapping_add(1);
-        let probe_generation = self.resume_generation;
-        self.status_probe_subscription_recovery_attempted = false;
-        self.fresh_subscription_stale_retries = 0;
-        let has_live_widgets = self.widgets.has_live_widgets() || !self.widget_owners.is_empty();
-        let has_widget_work = has_live_widgets
-            || self.widgets.has_reconnect_work()
-            || !self.pending_reconnect_widget_owners.is_empty()
-            || !self.unverified_widget_owners.is_empty();
-        let has_disconnected_pull = self
-            .pending_destructive_pull
-            .as_ref()
-            .is_some_and(|pending| pending.disconnected)
-            || self.active_drive_sync_transport_lost;
+        let probe_generation = self
+            .reconnect
+            .begin_resumed_replay(cursor.session.clone(), has_widget_work);
         if has_widget_work {
-            self.pending_reconnect_widget_flush = true;
-            self.pending_resumed_widget_replay = Some(PendingResumedWidgetReplay {
-                session_id: cursor.session.clone(),
-                target_sequence: None,
-                awaiting_widgets: true,
-                reconcile_pull_on_catchup: None,
-                deferred_kernel_generation: None,
-            });
+            self.widgets.mark_reconnect_pending();
         }
         if self.connected() && (has_widget_work || has_disconnected_pull) {
             if has_disconnected_pull {
-                self.last_drive_sync_status_probe_epoch =
-                    Some(crate::connection::next_subscription_epoch());
+                self.drive_sync
+                    .record_status_probe_epoch(crate::connection::next_subscription_epoch());
                 self.record_pending_status_probe_generation(probe_generation);
             }
             self.request_resumed_status_probe(cursor.session, probe_generation, 0, window, cx);
@@ -1810,17 +1207,6 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(test)]
-        {
-            self.test_status_probe_requests.push((
-                expected_session.clone(),
-                probe_generation,
-                attempt,
-            ));
-            if self.connection.is_none() && self.test_connected_override {
-                return;
-            }
-        }
         let Some(connection) = &self.connection else {
             return;
         };
@@ -1830,7 +1216,9 @@ impl Notebook {
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if this.generation != generation || this.resume_generation != probe_generation {
+                if this.generation != generation
+                    || this.reconnect.probe_generation() != probe_generation
+                {
                     return;
                 }
                 match result {
@@ -1868,64 +1256,54 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if probe_generation != self.resume_generation {
-            return;
-        }
         // NEVER falsely declare resumed replay complete on a failed status probe;
         // retry with bounded backoff, then fall back to a fresh subscription (which
         // streams a complete `Projection` supporting >64 MiB notebooks) and surface a
         // visible Retry recovery action if recovery still fails!
-        const MAX_STATUS_PROBE_RETRIES: u8 = 3;
-        let still_waiting_replay =
-            self.pending_resumed_widget_replay
-                .as_ref()
-                .is_some_and(|replay| {
-                    replay.session_id == expected_session && replay.target_sequence.is_none()
-                });
-        let still_waiting_drive = self
-            .pending_destructive_pull
-            .as_ref()
-            .is_some_and(|pending| pending.disconnected)
-            || self.active_drive_sync_transport_lost;
-        if !still_waiting_replay && !still_waiting_drive {
-            return;
-        }
-        if attempt < MAX_STATUS_PROBE_RETRIES && self.connected() {
-            let delay = Duration::from_millis(250 * u64::from(1u8 << attempt.min(3)));
-            let generation = self.generation;
-            let timer = cx.background_executor().timer(delay);
-            cx.spawn_in(window, async move |weak, cx| {
-                timer.await;
-                let _ = weak.update_in(cx, |this, window, cx| {
-                    if this.generation == generation
-                        && this.resume_generation == probe_generation
-                        && this.connected()
-                    {
-                        this.request_resumed_status_probe(
-                            expected_session,
-                            probe_generation,
-                            attempt + 1,
-                            window,
-                            cx,
-                        );
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-        if !self.status_probe_subscription_recovery_attempted {
-            self.status_probe_subscription_recovery_attempted = true;
-            self.fresh_subscription_stale_retries = 0;
-            self.recover_via_fresh_subscription(expected_session, window, cx);
-        } else {
-            self.clear_completed_status_probe_generation(probe_generation);
-            let detail = format!(
-                "Unable to verify session status after reconnect ({error:#}). Retry to refresh the notebook."
-            );
-            self.status_probe_recovery_error = Some(detail.clone());
-            self.message = Some(detail);
-            cx.notify();
+        let still_waiting_drive = self.drive_sync.is_awaiting_authoritative_status();
+        let detail = format!(
+            "Unable to verify session status after reconnect ({error:#}). Retry to refresh the notebook."
+        );
+        match self.reconnect.on_status_probe_failure(
+            &expected_session,
+            probe_generation,
+            attempt,
+            still_waiting_drive,
+            self.connected(),
+            detail,
+        ) {
+            ProbeFailureAction::Ignore => {}
+            ProbeFailureAction::RetryProbe { next_attempt } => {
+                let delay = Duration::from_millis(250 * u64::from(1u8 << attempt.min(3)));
+                let generation = self.generation;
+                let timer = cx.background_executor().timer(delay);
+                cx.spawn_in(window, async move |weak, cx| {
+                    timer.await;
+                    let _ = weak.update_in(cx, |this, window, cx| {
+                        if this.generation == generation
+                            && this.reconnect.probe_generation() == probe_generation
+                            && this.connected()
+                        {
+                            this.request_resumed_status_probe(
+                                expected_session,
+                                probe_generation,
+                                next_attempt,
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .detach();
+            }
+            ProbeFailureAction::OpenFreshSubscription => {
+                self.recover_via_fresh_subscription(expected_session, window, cx);
+            }
+            ProbeFailureAction::Fail { message } => {
+                self.clear_completed_status_probe_generation(probe_generation);
+                self.message = Some(message);
+                cx.notify();
+            }
         }
     }
 
@@ -1936,13 +1314,10 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         let generation = self.generation;
-        let probe_generation = self.resume_generation;
+        let probe_generation = self.reconnect.probe_generation();
         #[cfg(test)]
-        {
-            self.test_subscription_recovery_attempts += 1;
-            if self.connection.is_none() && self.test_connected_override {
-                return;
-            }
+        if self.connection.is_none() && self.test_transport.is_some() {
+            return;
         }
         let Some(starter) = self
             .connection
@@ -1963,7 +1338,9 @@ impl Notebook {
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if this.generation == generation && this.resume_generation == probe_generation {
+                if this.generation == generation
+                    && this.reconnect.probe_generation() == probe_generation
+                {
                     this.finish_fresh_subscription_recovery(
                         &expected_session,
                         generation,
@@ -1987,9 +1364,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Verify BOTH `generation` AND `resume_generation` before applying EITHER `Ok` or `Err`!
+        // Verify BOTH `generation` AND `probe_generation` before applying EITHER `Ok` or `Err`!
         if self.generation != expected_generation
-            || self.resume_generation != expected_probe_generation
+            || self.reconnect.probe_generation() != expected_probe_generation
         {
             return;
         }
@@ -2011,7 +1388,8 @@ impl Notebook {
                     drop(fresh);
                     self.clear_completed_status_probe_generation(expected_probe_generation);
                     let detail = "Unable to verify session status after reconnect (fresh subscription did not start with a complete Projection). Retry to refresh the notebook.".to_owned();
-                    self.status_probe_recovery_error = Some(detail.clone());
+                    self.reconnect
+                        .mark_failed(Some(expected_session.to_owned()), detail.clone());
                     self.message = Some(detail);
                     cx.notify();
                     return;
@@ -2020,7 +1398,8 @@ impl Notebook {
                     drop(fresh);
                     self.clear_completed_status_probe_generation(expected_probe_generation);
                     let detail = "Unable to verify session status after reconnect (fresh subscription returned a different session). Retry to refresh the notebook.".to_owned();
-                    self.status_probe_recovery_error = Some(detail.clone());
+                    self.reconnect
+                        .mark_failed(Some(expected_session.to_owned()), detail.clone());
                     self.message = Some(detail);
                     cx.notify();
                     return;
@@ -2030,11 +1409,10 @@ impl Notebook {
                 });
                 if obsolete_projection {
                     drop(fresh);
-                    const MAX_FRESH_SUBSCRIPTION_STALE_RETRIES: u8 = 3;
-                    if self.fresh_subscription_stale_retries < MAX_FRESH_SUBSCRIPTION_STALE_RETRIES
-                        && self.connected()
+                    if self
+                        .reconnect
+                        .on_fresh_subscription_obsolete(self.connected())
                     {
-                        self.fresh_subscription_stale_retries += 1;
                         self.recover_via_fresh_subscription(
                             expected_session.to_owned(),
                             window,
@@ -2043,7 +1421,8 @@ impl Notebook {
                     } else {
                         self.clear_completed_status_probe_generation(expected_probe_generation);
                         let detail = "Unable to verify session status after reconnect (fresh subscription returned an obsolete snapshot). Retry to refresh the notebook.".to_owned();
-                        self.status_probe_recovery_error = Some(detail.clone());
+                        self.reconnect
+                            .mark_failed(Some(expected_session.to_owned()), detail.clone());
                         self.message = Some(detail);
                     }
                     cx.notify();
@@ -2054,25 +1433,10 @@ impl Notebook {
                 // keep `self.connection`, `self.actor`, `self.attachment`, `self.draft_saved`,
                 // AND `self.generation` UNCHANGED so draft ownership and in-flight RPC replies
                 // continue cleanly!
-                let (first_frame, frames) = if let Some(connection) = self.connection.as_mut() {
-                    connection.install_fresh_subscription(fresh)
-                } else {
-                    #[cfg(test)]
-                    {
-                        if self.test_connected_override {
-                            let mut fresh = fresh;
-                            let first_frame = fresh.take_first_frame_for_test();
-                            let frames = fresh.take_frames_for_test();
-                            (first_frame, frames)
-                        } else {
-                            return;
-                        }
-                    }
-                    #[cfg(not(test))]
-                    {
-                        return;
-                    }
+                let Some(connection) = self.connection.as_mut() else {
+                    return;
                 };
+                let (first_frame, frames) = connection.install_fresh_subscription(fresh);
                 self.clear_status_probe_recovery_state();
                 self.widgets.mark_reconnect_pending();
                 if let Some(session_id) = self.connection_session_id().map(str::to_owned) {
@@ -2094,7 +1458,8 @@ impl Notebook {
                 let detail = format!(
                     "Unable to verify session status after reconnect ({error:#}). Retry to refresh the notebook."
                 );
-                self.status_probe_recovery_error = Some(detail.clone());
+                self.reconnect
+                    .mark_failed(Some(expected_session.to_owned()), detail.clone());
                 self.message = Some(detail);
             }
         }
@@ -2106,13 +1471,14 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.clear_status_probe_recovery_state();
-        self.resume_generation = self.resume_generation.wrapping_add(1);
-        let probe_generation = self.resume_generation;
-        let session_id = self
-            .pending_resumed_widget_replay
-            .as_ref()
-            .map(|r| r.session_id.clone())
+        let (probe_generation, existing_session, cleared_error) =
+            self.reconnect.begin_manual_retry();
+        if let Some(err) = cleared_error
+            && self.message.as_deref() == Some(err.as_str())
+        {
+            self.message = None;
+        }
+        let session_id = existing_session
             .or_else(|| self.connection_session_id().map(str::to_owned))
             .or_else(|| self.state.as_ref().map(|s| s.id.clone()));
         if self.connected() {
@@ -2132,16 +1498,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(test)]
-        {
-            self.test_drive_sync_status_requests += 1;
-        }
-        self.resume_generation = self.resume_generation.wrapping_add(1);
-        let probe_generation = self.resume_generation;
-        self.last_drive_sync_status_probe_epoch =
-            Some(crate::connection::next_subscription_epoch());
-        self.status_probe_subscription_recovery_attempted = false;
-        self.fresh_subscription_stale_retries = 0;
+        let probe_generation = self.reconnect.begin_drive_status_probe();
+        self.drive_sync
+            .record_status_probe_epoch(crate::connection::next_subscription_epoch());
         let session = expected_session
             .map(str::to_owned)
             .or_else(|| self.connection_session_id().map(str::to_owned))
@@ -2156,73 +1515,19 @@ impl Notebook {
 
     fn downgrade_all_cached_widgets(&mut self) {
         for entry in self.outputs.values_mut() {
-            entry.widget_ids.clear();
-            for item in &mut entry.values {
-                if let OutputItem::Result(presented) = item
-                    && let PresentedOutput::Widget(spec) = presented.as_ref()
-                {
-                    let replacement = match spec.as_ref() {
-                        crate::widgets::WidgetSpec::Markdown { text } => {
-                            PresentedOutput::Markdown(text.clone().into())
-                        }
-                        other => PresentedOutput::Text(other.plain_summary().into()),
-                    };
-                    *presented = Arc::new(replacement);
-                }
-            }
+            entry.downgrade_widgets();
         }
     }
 
     fn downgrade_cached_widgets_for_owner(&mut self, owner: &OutputOwner) {
-        let Some(entry) = self.outputs.get_mut(owner) else {
-            return;
-        };
-        entry.widget_ids.clear();
-        for item in &mut entry.values {
-            if let OutputItem::Result(presented) = item
-                && let PresentedOutput::Widget(spec) = presented.as_ref()
-            {
-                let replacement = match spec.as_ref() {
-                    crate::widgets::WidgetSpec::Markdown { text } => {
-                        PresentedOutput::Markdown(text.clone().into())
-                    }
-                    other => PresentedOutput::Text(other.plain_summary().into()),
-                };
-                *presented = Arc::new(replacement);
-            }
-        }
-    }
-
-    fn prune_widget_owner_references(&mut self, owner: &OutputOwner) {
-        let mut pruned_widgets = Vec::new();
-        self.widget_owners.retain(|widget_id, owners| {
-            owners.remove(owner);
-            if owners.is_empty() {
-                pruned_widgets.push(widget_id.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for widget_id in pruned_widgets {
-            self.widgets.prune_id(&widget_id);
+        if let Some(entry) = self.outputs.get_mut(owner) {
+            entry.downgrade_widgets();
         }
     }
 
     fn reset_kernel_widgets(&mut self) {
         self.widgets.clear();
-        self.widget_owners.clear();
-        self.pending_reconnect_widget_owners.clear();
-        self.unverified_widget_owners.clear();
-        self.unverified_output_retry_attempts.clear();
-        self.pending_reconnect_widget_flush = false;
-        if let Some(replay) = self.pending_resumed_widget_replay.as_mut() {
-            if replay.reconcile_pull_on_catchup.is_some() {
-                replay.deferred_kernel_generation = None;
-            } else {
-                self.pending_resumed_widget_replay = None;
-            }
-        }
+        self.reconnect.on_kernel_widgets_reset();
         self.reset_widget_client_identity();
         self.downgrade_all_cached_widgets();
     }
@@ -2243,402 +1548,62 @@ impl Notebook {
         operation_id: Option<&str>,
         outcome_conflict: bool,
     ) -> DrivePullDiscardConfirmation {
-        if outcome_conflict {
-            return DrivePullDiscardConfirmation::ConfirmedPreserve;
-        }
-        let Some(op_id) = operation_id else {
-            return DrivePullDiscardConfirmation::Unconfirmed;
-        };
-        let Some((observed_op, committed, discard_drafts)) =
-            self.last_observed_drive_pull_outcome.as_ref()
-        else {
-            return DrivePullDiscardConfirmation::Unconfirmed;
-        };
-        if observed_op != op_id {
-            return DrivePullDiscardConfirmation::Unconfirmed;
-        }
-        if *committed && *discard_drafts {
-            DrivePullDiscardConfirmation::ConfirmedDiscard
-        } else {
-            DrivePullDiscardConfirmation::ConfirmedPreserve
-        }
+        self.drive_sync
+            .direct_reply_confirmation(operation_id, outcome_conflict)
     }
 
-    fn has_pending_drive_recovery_newer_than(&self, subscription_epoch: u64) -> bool {
-        let pending_pull_waiting = self
-            .pending_destructive_pull
-            .as_ref()
-            .is_some_and(|p| p.disconnected);
-        let sync_loss_waiting = self.active_drive_sync_transport_lost;
-        if !pending_pull_waiting && !sync_loss_waiting {
-            return false;
-        }
-        let older_than_pull = self.pending_destructive_pull.as_ref().is_some_and(|p| {
-            p.disconnected && subscription_epoch <= p.recovery_epoch.unwrap_or(p.initiated_epoch)
-        });
-        let older_than_sync = sync_loss_waiting
-            && self
-                .active_drive_sync_recovery_epoch
-                .is_some_and(|e| subscription_epoch <= e);
-        let older_than_probe = self
-            .last_drive_sync_status_probe_epoch
-            .is_some_and(|e| subscription_epoch <= e);
-        older_than_pull || older_than_sync || older_than_probe
-    }
-
-    fn pending_pull_matches_path_digest(
-        &self,
-        pending: &PendingDestructiveDrivePull,
-        digest: &str,
-    ) -> bool {
-        for candidate in [pending.server_path.as_deref(), pending.path.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            if notebook_path_digest(candidate) == digest {
-                return true;
-            }
-            if self.remote.is_none() {
-                if let Ok(canon) = std::fs::canonicalize(candidate)
-                    && notebook_path_digest(&canon) == digest
-                {
-                    return true;
-                }
-                if let Ok(abs) = turbobook::absolute(candidate)
-                    && notebook_path_digest(&abs) == digest
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconcile_drive_sync_in_flight(
         &mut self,
-        session_id: &str,
-        path: Option<&Path>,
-        path_digest: Option<&str>,
-        source_event: Option<u64>,
+        target: DriveReconcileTarget<'_>,
         drive_state: &DriveSyncServerState,
         source: DriveSyncReconcileSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ev) = source_event {
-            if ev < self.last_drive_sync_state_event {
-                return;
-            }
-            self.last_drive_sync_state_event = ev;
-        }
-        if let Some(outcome) = &drive_state.last_pull_outcome {
-            self.last_observed_drive_pull_outcome = Some(outcome.clone());
-        }
-        let confirmed_active_floor = self
-            .active_drive_sync_confirmed_event
-            .into_iter()
-            .chain(
-                self.pending_destructive_pull
-                    .as_ref()
-                    .and_then(|pending| pending.confirmed_started_at_event),
-            )
-            .max();
-        let is_earlier_than_confirmed_active =
-            !matches!(source, DriveSyncReconcileSource::AuthoritativeProbe)
-                && source_event
-                    .zip(confirmed_active_floor)
-                    .is_some_and(|(ev, floor)| ev < floor);
-        if !is_earlier_than_confirmed_active || drive_state.in_flight {
-            self.server_drive_sync_in_flight = drive_state.in_flight;
-        }
-        let mut schedule_sync_competing_followup = false;
-        if self.active_drive_sync_id.is_some() {
-            let same_session = self
-                .state
-                .as_ref()
-                .is_none_or(|state| state.id == session_id);
-            let active_op = self.active_drive_sync_operation_id.as_deref();
-            // NEVER treat an unidentified (`operation_id: None`) in-flight op as confirmation
-            // that our own Drive sync is running — treat it as competing/ambiguous!
-            let sync_still_active = drive_state.in_flight
-                && active_op.is_some()
-                && drive_state.operation_id.as_deref() == active_op;
-            let competing_active = same_session && drive_state.in_flight && !sync_still_active;
-            if sync_still_active && same_session {
-                if let Some(ev) = source_event {
-                    self.active_drive_sync_confirmed_event = Some(
-                        self.active_drive_sync_confirmed_event
-                            .map_or(ev, |prev| prev.max(ev)),
-                    );
-                }
-            } else if competing_active {
-                // Record competing or unidentified in-flight ops BOTH before AND after transport
-                // failure is detected.
-                self.active_drive_sync_observed_competing = true;
-            } else if self.active_drive_sync_transport_lost {
-                let matching_pull_completion = active_op.is_some_and(|op| {
-                    drive_state
-                        .last_pull_outcome
-                        .as_ref()
-                        .is_some_and(|(done_op, _, _)| done_op == op)
-                });
-                let confirmed_after_start = self
-                    .active_drive_sync_confirmed_event
-                    .zip(source_event)
-                    .is_some_and(|(start, ev)| ev > start)
-                    && !drive_state.in_flight
-                    && drive_state.operation_id.as_deref() != active_op;
-                let coupled_destructive_pull = self
-                    .pending_destructive_pull
-                    .as_ref()
-                    .is_some_and(|p| active_op == Some(p.operation_id.as_str()));
-                let sync_floor_ok = source_event
-                    .zip(self.active_drive_sync_confirmed_event)
-                    .is_none_or(|(ev, floor)| ev >= floor);
-                let reconnect_after_sync = matches!(
-                    source,
-                    DriveSyncReconcileSource::ReconnectedProjection { subscription_epoch }
-                        if self
-                            .active_drive_sync_recovery_epoch
-                            .is_none_or(|epoch| subscription_epoch > epoch)
-                );
-                let probe_confirms_absent = (source
-                    == DriveSyncReconcileSource::AuthoritativeProbe
-                    || reconnect_after_sync)
-                    && !drive_state.in_flight
-                    && drive_state.operation_id.as_deref() != active_op
-                    && sync_floor_ok;
-                let may_release = !same_session
-                    || matching_pull_completion
-                    || probe_confirms_absent
-                    || (!coupled_destructive_pull && confirmed_after_start);
-                if may_release {
-                    self.active_drive_sync_id = None;
-                    self.active_drive_sync_operation_id = None;
-                    self.active_drive_sync_transport_lost = false;
-                    self.active_drive_sync_recovery_epoch = None;
-                    self.active_drive_sync_confirmed_event = None;
-                    self.active_drive_sync_observed_competing = false;
-                    self.active_drive_sync_pending_probe_generation = None;
-                    self.active_drive_sync_delayed_busy_probe_event = None;
-                    self.prune_stale_deferred_drive_status();
-                } else if same_session
-                    && !drive_state.in_flight
-                    && !coupled_destructive_pull
-                    && sync_floor_ok
-                    && self.active_drive_sync_observed_competing
-                    && self.active_drive_sync_pending_probe_generation
-                        != Some(self.resume_generation)
-                {
-                    schedule_sync_competing_followup = true;
-                }
-            }
-        }
-        let Some(pending) = &self.pending_destructive_pull else {
-            if schedule_sync_competing_followup && self.connected() {
-                self.request_drive_sync_status_snapshot(Some(session_id), window, cx);
-            } else if !self.active_drive_sync_transport_lost {
-                self.last_drive_sync_status_probe_epoch = None;
-            }
-            return;
-        };
-        let same_session = pending
-            .session_id
-            .as_deref()
-            .is_none_or(|expected| expected == session_id);
-        let same_path_by_path = |actual: &Path| {
-            pending.path.as_deref().is_some_and(|expected| {
-                crate::workspace::same_notebook_path(Some(actual), expected)
-            }) || pending.server_path.as_deref().is_some_and(|expected| {
-                crate::workspace::same_notebook_path(Some(actual), expected)
-            })
-        };
-        let same_path = match (path, path_digest) {
-            (Some(actual), Some(digest)) => {
-                same_path_by_path(actual) || self.pending_pull_matches_path_digest(pending, digest)
-            }
-            (Some(actual), None) => same_path_by_path(actual),
-            (None, Some(digest)) => self.pending_pull_matches_path_digest(pending, digest),
-            (None, None) => pending.path.is_none() && pending.server_path.is_none(),
-        };
-        if !same_session || !same_path {
-            self.pending_destructive_pull = None;
-            if self.active_drive_sync_transport_lost {
-                self.active_drive_sync_id = None;
-                self.active_drive_sync_operation_id = None;
-                self.active_drive_sync_transport_lost = false;
-                self.active_drive_sync_recovery_epoch = None;
-                self.active_drive_sync_confirmed_event = None;
-                self.active_drive_sync_observed_competing = false;
-                self.active_drive_sync_pending_probe_generation = None;
-                self.active_drive_sync_delayed_busy_probe_event = None;
-            }
-            self.last_drive_sync_status_probe_epoch = None;
+        let current_session_id = self.state.as_ref().map(|state| state.id.as_str());
+        let is_remote = self.remote.is_some();
+        let connected = self.connected();
+        let effects = self.drive_sync.reconcile(DriveReconcileInput {
+            session_id: target.session_id,
+            current_session_id,
+            path: target.path,
+            path_digest: target.path_digest,
+            source_event: target.source_event,
+            drive_state,
+            source,
+            is_remote,
+            connected,
+            resume_generation: self.reconnect.probe_generation(),
+        });
+        if effects.prune_stale_deferred {
             self.prune_stale_deferred_drive_status();
+        }
+        if effects.clear_confirming_message
+            && self.message.as_deref() == Some("Confirming Google Drive pull status…")
+        {
+            self.message = None;
+        }
+        if let Some(drafts) = effects.discard_drafts {
+            self.discard_local_drafts_after_pull(&drafts, window, cx);
+        } else if effects.resume_draft_sync {
             self.note_draft_sync(window, cx);
+        }
+        if effects.drain_pending_replacements {
             self.drain_pending_replacements(window, cx);
-            return;
         }
-        // NEVER treat an unidentified (`operation_id: None`) in-flight op as confirmation
-        // that our own pull is running — require an exact matching `operation_id`!
-        let op_still_active = drive_state.in_flight
-            && drive_state.operation_id.as_deref() == Some(pending.operation_id.as_str());
-        if op_still_active {
-            if let Some(ev) = source_event
-                && let Some(pending) = self.pending_destructive_pull.as_mut()
-            {
-                pending.confirmed_started_at_event = Some(
-                    pending
-                        .confirmed_started_at_event
-                        .map_or(ev, |prev| prev.max(ev)),
-                );
-            }
-            return;
-        }
-        if drive_state.in_flight {
-            // Competing or unidentified (`None`) op observed: record across the pull's entire
-            // lifetime (BOTH before AND after transport failure is detected!).
-            if let Some(pending) = self.pending_destructive_pull.as_mut() {
-                pending.observed_competing_sync = true;
-            }
-            return;
-        }
-        if pending.disconnected {
-            let matching_completion = drive_state
-                .last_pull_outcome
-                .as_ref()
-                .is_some_and(|(op_id, _, _)| op_id == &pending.operation_id);
-            let confirmed_floor_ok = source_event
-                .zip(pending.confirmed_started_at_event)
-                .is_none_or(|(ev, floor)| ev >= floor);
-            let required_epoch = pending.recovery_epoch.unwrap_or(pending.initiated_epoch);
-            let reconnect_proves_after_pending = matches!(
-                source,
-                DriveSyncReconcileSource::ReconnectedProjection { subscription_epoch }
-                    if subscription_epoch > required_epoch
-            );
-            let probe_confirms_not_running = (source
-                == DriveSyncReconcileSource::AuthoritativeProbe
-                || reconnect_proves_after_pending)
-                && !drive_state.in_flight
-                && drive_state.operation_id.as_deref() != Some(pending.operation_id.as_str())
-                && confirmed_floor_ok;
-            // NEVER let an intermediate subscription event (`StreamEvent`) or an earlier queued
-            // reconnect projection without a matching completion release a disconnected /
-            // unconfirmed destructive pull!
-            if !confirmed_floor_ok || (!matching_completion && !probe_confirms_not_running) {
-                if confirmed_floor_ok
-                    && !drive_state.in_flight
-                    && pending.observed_competing_sync
-                    && self.connected()
-                    && pending.pending_status_probe_generation != Some(self.resume_generation)
-                {
-                    self.request_drive_sync_status_snapshot(Some(session_id), window, cx);
-                }
-                return;
-            }
-            let pending = self.pending_destructive_pull.take().expect("pending pull");
-            if self.message.as_deref() == Some("Confirming Google Drive pull status…") {
-                self.message = None;
-            }
-            if self.active_drive_sync_transport_lost
-                && self.active_drive_sync_operation_id.as_deref()
-                    == Some(pending.operation_id.as_str())
-            {
-                self.active_drive_sync_id = None;
-                self.active_drive_sync_operation_id = None;
-                self.active_drive_sync_transport_lost = false;
-                self.active_drive_sync_recovery_epoch = None;
-                self.active_drive_sync_confirmed_event = None;
-                self.active_drive_sync_observed_competing = false;
-                self.active_drive_sync_pending_probe_generation = None;
-                self.active_drive_sync_delayed_busy_probe_event = None;
-            }
-            if !self.active_drive_sync_transport_lost {
-                self.last_drive_sync_status_probe_epoch = None;
-            }
-            self.prune_stale_deferred_drive_status();
-            // Discard captured drafts ONLY when the server explicitly confirms our matching
-            // `operation_id` committed AND `discard_drafts == true`. NEVER infer commit from
-            // `drive_sync_failed`, conflict commits (`discard_drafts == false`), or mismatched IDs!
-            let confirmed_discard_drafts = drive_state.last_pull_outcome.as_ref().is_some_and(
-                |(op_id, committed, discard_drafts)| {
-                    op_id == &pending.operation_id && *committed && *discard_drafts
-                },
-            );
-            if confirmed_discard_drafts {
-                self.discard_local_drafts_after_pull(&pending.drafts, window, cx);
-            } else {
-                self.note_draft_sync(window, cx);
-            }
-            self.drain_pending_replacements(window, cx);
+        if effects.request_status_probe {
+            self.request_drive_sync_status_snapshot(Some(target.session_id), window, cx);
         }
     }
 
     fn reconcile_local_drive_meta(&mut self, state: &mut Snapshot, change_kind: Option<&str>) {
-        if self.remote.is_some() {
-            self.pending_local_drive_meta = None;
-            return;
-        }
-        let Some((pushed_path, pushed_meta)) = &self.pending_local_drive_meta else {
-            return;
-        };
-        if !crate::workspace::same_notebook_path(state.path.as_deref(), pushed_path) {
-            self.pending_local_drive_meta = None;
-            return;
-        }
-        if state
-            .drive
-            .as_ref()
-            .is_some_and(|drive| drive.file_id == pushed_meta.file_id)
-        {
-            self.pending_local_drive_meta = None;
-            return;
-        }
-        let dirty = state.dirty() || self.has_draft();
-        if let Some(disk_meta) = turbobook::drive::status_for_path(pushed_path, dirty) {
-            if disk_meta.file_id != pushed_meta.file_id {
-                self.pending_local_drive_meta = None;
-                if state
-                    .drive
-                    .as_ref()
-                    .is_none_or(|drive| drive.file_id != disk_meta.file_id)
-                {
-                    state.drive = Some(disk_meta);
-                }
-                return;
-            }
-            let mut preserved = disk_meta;
-            if preserved.state == turbobook::drive::DriveSyncState::Synced && dirty {
-                preserved.state = turbobook::drive::DriveSyncState::Dirty;
-            }
-            state.drive = Some(preserved);
-            return;
-        }
-        if matches!(change_kind, Some("drive_synced")) {
-            self.pending_local_drive_meta = None;
-            return;
-        }
-        let mut preserved = pushed_meta.clone();
-        if preserved.state == turbobook::drive::DriveSyncState::Synced && dirty {
-            preserved.state = turbobook::drive::DriveSyncState::Dirty;
-        }
-        state.drive = Some(preserved);
+        let is_remote = self.remote.is_some();
+        let has_draft = self.has_draft();
+        self.drive_sync
+            .reconcile_local_meta(state, is_remote, has_draft, change_kind);
     }
 
-    #[cfg(test)]
-    fn project(&mut self, projection: Projection, window: &mut Window, cx: &mut Context<Self>) {
-        self.project_with_reconnect_at_epoch(
-            projection,
-            false,
-            crate::connection::next_subscription_epoch(),
-            window,
-            cx,
-        );
-    }
-
-    fn project_with_reconnect_at_epoch(
+    pub(crate) fn project_with_reconnect_at_epoch(
         &mut self,
         projection: Projection,
         reconnected: bool,
@@ -2646,7 +1611,7 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next_kernel_generation = state_kernel_generation(&projection.state);
+        let next_kernel_generation = projection.state.kernel_generation;
         let next_drive_sync = DriveSyncServerState::from_session_state(&projection.state);
         self.apply_projection_with_state_flags_at_epoch(
             projection,
@@ -2654,48 +1619,6 @@ impl Notebook {
             next_drive_sync,
             reconnected,
             subscription_epoch,
-            window,
-            cx,
-        );
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_projection_with_kernel_generation(
-        &mut self,
-        projection: Projection,
-        next_kernel_generation: u64,
-        reconnected: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let next_drive_sync = DriveSyncServerState::from_session_state(&projection.state);
-        self.apply_projection_with_state_flags_at_epoch(
-            projection,
-            next_kernel_generation,
-            next_drive_sync,
-            reconnected,
-            crate::connection::next_subscription_epoch(),
-            window,
-            cx,
-        );
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_projection_with_state_flags(
-        &mut self,
-        projection: Projection,
-        next_kernel_generation: u64,
-        next_drive_sync: DriveSyncServerState,
-        reconnected: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_projection_with_state_flags_at_epoch(
-            projection,
-            next_kernel_generation,
-            next_drive_sync,
-            reconnected,
-            crate::connection::next_subscription_epoch(),
             window,
             cx,
         );
@@ -2734,7 +1657,6 @@ impl Notebook {
         self.kernel_generation = Some(next_kernel_generation);
         if new_session {
             self.last_kernel_generation_event = projection_sequence;
-            self.last_drive_sync_state_event = projection_sequence;
         } else {
             self.last_kernel_generation_event =
                 self.last_kernel_generation_event.max(projection_sequence);
@@ -2742,55 +1664,31 @@ impl Notebook {
         self.connecting = false;
         let stale_reconnect_for_drive_probe = reconnected
             && !new_session
-            && self.has_pending_drive_recovery_newer_than(subscription_epoch);
+            && self
+                .drive_sync
+                .has_pending_recovery_newer_than(subscription_epoch);
         // Validate any deferred Drive status reconciliation against the active pull/sync
-        // `(operation_id, recovery_epoch, resume_generation)` BEFORE bumping `resume_generation`!
+        // `(operation_id, recovery_epoch, probe_generation)` BEFORE bumping `probe_generation`!
         let completed_replay_probe_idle = !new_session
-            && self
-                .pending_resumed_widget_replay
-                .as_ref()
-                .is_some_and(|r| {
-                    r.session_id == projection.cursor.session
-                        && r.target_sequence
-                            .is_some_and(|target| projection_sequence >= target)
-                        && r.reconcile_pull_on_catchup
-                            .as_ref()
-                            .is_some_and(|deferred| {
-                                !deferred.drive_state.in_flight
-                                    && self.deferred_drive_status_matches_active(deferred)
-                            })
-                });
-        if new_session || (reconnected && !stale_reconnect_for_drive_probe) {
-            self.resume_generation = self.resume_generation.wrapping_add(1);
-        }
-        let completed_resumed_replay = !new_session
-            && self
-                .pending_resumed_widget_replay
-                .as_ref()
-                .is_some_and(|r| {
-                    r.session_id == projection.cursor.session
-                        && r.target_sequence
-                            .is_none_or(|target| projection_sequence >= target)
-                });
-        let completed_replay_state = if new_session
-            || self
-                .pending_resumed_widget_replay
-                .as_ref()
-                .is_some_and(|r| {
-                    r.session_id != projection.cursor.session
-                        || r.target_sequence
-                            .is_none_or(|target| projection_sequence >= target)
-                }) {
-            self.pending_resumed_widget_replay.take()
-        } else {
-            None
-        };
-        let _ = completed_replay_state;
-        if new_session
-            || (reconnected && !stale_reconnect_for_drive_probe)
-            || completed_resumed_replay
+            && self.reconnect.projection_completes_idle_drive_probe(
+                &projection.cursor.session,
+                projection_sequence,
+                |deferred| {
+                    self.drive_sync
+                        .deferred_status_matches_active(deferred, self.reconnect.probe_generation())
+                },
+            );
+        let (completed_resumed_replay, cleared_error) = self.reconnect.on_projection(
+            &projection.cursor.session,
+            projection_sequence,
+            new_session,
+            reconnected,
+            stale_reconnect_for_drive_probe,
+        );
+        if let Some(err) = cleared_error
+            && self.message.as_deref() == Some(err.as_str())
         {
-            self.clear_status_probe_recovery_state();
+            self.message = None;
         }
         let previous_cell_output_owners: HashMap<String, OutputOwner> = self
             .cell_outputs
@@ -2806,7 +1704,7 @@ impl Notebook {
                     .map(|run_id| (cell_id.clone(), run_id.clone()))
             })
             .collect();
-        let previous_pull_outcome = self.last_observed_drive_pull_outcome.clone();
+        let previous_pull_outcome = self.drive_sync.last_observed_pull_outcome().cloned();
         let previous_cell_output_counts: HashMap<OutputOwner, usize> = self
             .cell_outputs
             .values()
@@ -2871,15 +1769,15 @@ impl Notebook {
                         latest_completed_run_by_cell
                             .get(cell_id)
                             .is_some_and(|latest| latest.id == run.id)
-                            && !cell.previous_session
                             && cell.outputs.count > 0
-                            && cell.result_revision.is_some()
-                            && cell.result_revision == run.revision
-                            && (cell.result_actor.is_none()
-                                || cell
-                                    .result_actor
-                                    .as_ref()
-                                    .is_some_and(|actor| actor.id == run.actor.id))
+                            && cell_result_matches_run(
+                                cell.previous_session,
+                                cell.result_revision,
+                                cell.result_actor.as_ref(),
+                                run.outcome.is_some(),
+                                run.revision,
+                                &run.actor.id,
+                            )
                     }
                 }
             };
@@ -2892,32 +1790,15 @@ impl Notebook {
         self.cached_output_bytes = 0;
         self.stream_lines.clear();
         self.stream_text.clear();
-        let mut changed_owners: HashSet<OutputOwner> = HashSet::new();
         if new_session {
-            self.active_drive_sync_id = None;
-            self.active_drive_sync_operation_id = None;
-            self.active_drive_sync_transport_lost = false;
-            self.active_drive_sync_recovery_epoch = None;
-            self.active_drive_sync_confirmed_event = None;
-            self.active_drive_sync_observed_competing = false;
-            self.active_drive_sync_pending_probe_generation = None;
-            self.active_drive_sync_delayed_busy_probe_event = None;
-            self.last_drive_sync_status_probe_epoch = None;
-            self.pending_destructive_pull = None;
-            self.server_drive_sync_in_flight = next_drive_sync.in_flight;
-            self.last_observed_drive_pull_outcome = next_drive_sync.last_pull_outcome.clone();
-            self.pending_local_drive_meta = None;
+            self.drive_sync
+                .on_new_session(projection_sequence, &next_drive_sync);
             self.detached_cell_runs.clear();
             self.expired_run_outputs.clear();
             self.widgets.clear();
             if switching_session {
                 self.reset_widget_client_identity();
             }
-            self.widget_owners.clear();
-            self.pending_reconnect_widget_owners.clear();
-            self.unverified_widget_owners.clear();
-            self.unverified_output_retry_attempts.clear();
-            self.pending_reconnect_widget_flush = false;
             self.colab_forms.clear_all();
             self.stdin_input = None;
             self.controls = keys::Controls::default();
@@ -2927,73 +1808,23 @@ impl Notebook {
                 self.reset_kernel_widgets();
             } else {
                 // Reconcile surviving widgets across same-session snapshots/reloads even if a
-                // cell's OutputOwner generation or a surviving run's output count changed,
-                // updating stored cell owners while tracking any changed owners so reconnect
-                // retries wait for output hydration to verify the widget still exists.
-                self.widget_owners.retain(|_, owners| {
-                    let mut updated = HashSet::with_capacity(owners.len());
-                    for owner in owners.iter() {
-                        match owner {
-                            OutputOwner::Cell { id, .. } => {
-                                if let Some((current_owner, current_count)) =
-                                    live_cell_owners.get(id.as_str())
-                                {
-                                    let count_changed = previous_cell_output_counts
-                                        .get(current_owner)
-                                        .is_some_and(|prev| prev != current_count);
-                                    if current_owner != owner || count_changed {
-                                        changed_owners.insert(current_owner.clone());
-                                    }
-                                    updated.insert(current_owner.clone());
-                                }
-                            }
-                            OutputOwner::Run { .. } => {
-                                if let Some(current_count) = live_run_owners.get(owner) {
-                                    let count_changed = previous_run_output_counts
-                                        .get(owner)
-                                        .is_some_and(|prev| prev != current_count);
-                                    if count_changed {
-                                        changed_owners.insert(owner.clone());
-                                    }
-                                    updated.insert(owner.clone());
-                                }
-                            }
-                        }
-                    }
-                    *owners = updated;
-                    !owners.is_empty()
-                });
-                let keep_widgets: HashSet<String> = self.widget_owners.keys().cloned().collect();
-                self.widgets.retain_ids(&keep_widgets);
-                let migrate_owner_set = |set: &mut HashSet<OutputOwner>| {
-                    let prev = std::mem::take(set);
-                    for owner in prev {
-                        match &owner {
-                            OutputOwner::Cell { id, .. } => {
-                                if let Some((current_owner, _)) = live_cell_owners.get(id.as_str())
-                                {
-                                    set.insert(current_owner.clone());
-                                }
-                            }
-                            OutputOwner::Run { .. } => {
-                                if live_run_owners.contains_key(&owner) {
-                                    set.insert(owner);
-                                }
-                            }
-                        }
-                    }
-                };
-                migrate_owner_set(&mut self.pending_reconnect_widget_owners);
-                migrate_owner_set(&mut self.unverified_widget_owners);
-                self.pending_reconnect_widget_owners
-                    .extend(changed_owners.iter().cloned());
-                for owner in &changed_owners {
-                    self.unverified_widget_owners.remove(owner);
-                }
-                self.unverified_output_retry_attempts.retain(|owner, _| {
-                    self.unverified_widget_owners.contains(owner)
-                        || self.pending_reconnect_widget_owners.contains(owner)
-                });
+                // cell's OutputOwner generation or a surviving run's output count changed.
+                // Only mark changed owners as pending reconnect verification when a reconnect
+                // or resumed-replay flush is actually active so ordinary same-session
+                // projections never trigger verification hydration or flush unrelated
+                // `Exhausted` / `RetryScheduled` widgets.
+                let reconnect_verification_active = reconnected
+                    || completed_resumed_replay
+                    || self.reconnect.is_replay_pending()
+                    || self.widgets.needs_reconnect_flush()
+                    || self.widgets.has_any_unverified_owners();
+                let _ = self.widgets.reconcile_owners_for_projection(
+                    &live_cell_owners,
+                    &live_run_owners,
+                    &previous_cell_output_counts,
+                    &previous_run_output_counts,
+                    reconnect_verification_active,
+                );
             }
             let live_cells: HashSet<&str> =
                 projection.cells.iter().map(|c| c.id.as_str()).collect();
@@ -3011,7 +1842,7 @@ impl Notebook {
         self.plot_lightbox = None;
         self.plot_lightbox_return_focus = None;
         self.lsp.clear_popups();
-        // Defense-in-depth (F5): when a same-session Projection replaces a cell's outputs
+        // Defense-in-depth: when a same-session Projection replaces a cell's outputs
         // with an empty result (`outputs.count == 0`) while its output generation advanced
         // (or a Drive pull committed) and NO new run finished for that cell, detach the
         // historical in-session run ID so it cannot re-attach to the empty restored cell
@@ -3075,13 +1906,9 @@ impl Notebook {
         );
         if !new_session {
             let projection_reconcile_source = if completed_replay_probe_idle
-                || self.pending_destructive_pull.as_ref().is_some_and(|p| {
-                    p.confirmed_started_at_event
-                        .is_some_and(|start| projection_sequence > start)
-                })
                 || self
-                    .active_drive_sync_confirmed_event
-                    .is_some_and(|start| projection_sequence > start)
+                    .drive_sync
+                    .projection_has_confirmed_newer_event(projection_sequence)
             {
                 DriveSyncReconcileSource::AuthoritativeProbe
             } else if reconnected {
@@ -3090,10 +1917,12 @@ impl Notebook {
                 DriveSyncReconcileSource::StreamEvent
             };
             self.reconcile_drive_sync_in_flight(
-                &projection_session,
-                projection_path.as_deref(),
-                None,
-                Some(projection_sequence),
+                DriveReconcileTarget {
+                    session_id: &projection_session,
+                    path: projection_path.as_deref(),
+                    path_digest: None,
+                    source_event: Some(projection_sequence),
+                },
                 &next_drive_sync,
                 projection_reconcile_source,
                 window,
@@ -3106,46 +1935,29 @@ impl Notebook {
             if !reconnected
                 && !next_drive_sync.in_flight
                 && self.connected()
-                && self.pending_resumed_widget_replay.is_none()
-                && self.pending_destructive_pull.as_ref().is_some_and(|p| {
-                    p.disconnected
-                        && p.pending_status_probe_generation != Some(self.resume_generation)
-                        && self
-                            .last_drive_sync_status_probe_epoch
-                            .is_none_or(|e| e <= p.recovery_epoch.unwrap_or(p.initiated_epoch))
-                })
+                && !self.reconnect.is_replay_pending()
+                && self
+                    .drive_sync
+                    .needs_manual_reconnect_projection_probe(self.reconnect.probe_generation())
             {
                 self.request_drive_sync_status_snapshot(Some(&projection_session), window, cx);
             }
         }
-        let needs_reconnect_flush = self.widgets.take_needs_reconnect_flush();
+        let needs_reconnect_flush = self.widgets.needs_reconnect_flush();
         if !new_session
             && !kernel_changed
             && (reconnected
                 || completed_resumed_replay
                 || needs_reconnect_flush
-                || !self.unverified_widget_owners.is_empty())
+                || self.widgets.has_any_unverified_owners())
         {
             if reconnected {
                 self.agent_ssh_reconnected(cx);
                 self.retry_failed_experiment_history(window, cx);
             }
-            self.pending_reconnect_widget_flush = true;
-            let owners_to_hydrate: Vec<OutputOwner> = self
-                .pending_reconnect_widget_owners
-                .iter()
-                .chain(self.unverified_widget_owners.iter())
-                .cloned()
-                .collect();
-            for owner in owners_to_hydrate {
+            self.widgets.mark_reconnect_pending();
+            for owner in self.widgets.owners_needing_verification() {
                 if let Some(range) = self.output_range_for_owner(&owner) {
-                    self.hydrate_output(&range, window, cx);
-                }
-            }
-            self.try_flush_verified_reconnect_widgets(window, cx);
-        } else if !new_session && !kernel_changed && self.pending_reconnect_widget_flush {
-            for owner in &changed_owners {
-                if let Some(range) = self.output_range_for_owner(owner) {
                     self.hydrate_output(&range, window, cx);
                 }
             }
@@ -3178,34 +1990,13 @@ impl Notebook {
         self.schedule_lsp_sync(window, cx);
     }
 
-    fn apply(
+    pub(crate) fn apply(
         &mut self,
         change: SessionChange,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let next_kernel_generation = change.state.as_ref().map(state_kernel_generation);
-        let next_drive_sync = change
-            .state
-            .as_ref()
-            .map(DriveSyncServerState::from_session_state);
-        self.apply_change_with_state_flags(
-            change,
-            next_kernel_generation,
-            next_drive_sync,
-            window,
-            cx,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_change_with_kernel_generation(
-        &mut self,
-        change: SessionChange,
-        next_kernel_generation: Option<u64>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+        let next_kernel_generation = change.state.as_ref().map(|s| s.kernel_generation);
         let next_drive_sync = change
             .state
             .as_ref()
@@ -3276,8 +2067,8 @@ impl Notebook {
             .is_some_and(|(op, committed, _)| {
                 *committed
                     && self
-                        .last_observed_drive_pull_outcome
-                        .as_ref()
+                        .drive_sync
+                        .last_observed_pull_outcome()
                         .map(|(p, _, _)| p)
                         != Some(op)
             });
@@ -3296,34 +2087,22 @@ impl Notebook {
                     if let Some(old) = replaced
                         && old.owner != cell.outputs.owner
                     {
-                        let awaiting_reconnect = self.pending_reconnect_widget_flush
-                            || self.pending_resumed_widget_replay.is_some()
-                            || self.unverified_widget_owners.contains(&old.owner);
+                        let awaiting_reconnect = self.widgets.needs_reconnect_flush()
+                            || self.reconnect.is_replay_pending()
+                            || self.widgets.is_owner_failed(&old.owner);
                         let tracked_for_old = awaiting_reconnect
                             && cell.outputs.count > 0
-                            && self
-                                .widget_owners
-                                .values()
-                                .any(|owners| owners.contains(&old.owner));
+                            && self.widgets.has_any_owners_matching_owner(&old.owner);
                         if tracked_for_old {
-                            for owners in self.widget_owners.values_mut() {
-                                if owners.remove(&old.owner) {
-                                    owners.insert(cell.outputs.owner.clone());
-                                }
-                            }
-                            self.pending_reconnect_widget_owners.remove(&old.owner);
-                            self.unverified_widget_owners.remove(&old.owner);
-                            self.unverified_output_retry_attempts.remove(&old.owner);
-                            self.pending_reconnect_widget_owners
-                                .insert(cell.outputs.owner.clone());
+                            self.widgets.migrate_cell_owner_for_reconnect(
+                                &old.owner,
+                                cell.outputs.owner.clone(),
+                            );
                             self.evict_cached_output(&old.owner);
                             reconnect_hydrate_ranges.push(cell.outputs.clone());
                         } else {
                             removed_unverified_owner |=
-                                self.pending_reconnect_widget_owners.remove(&old.owner);
-                            removed_unverified_owner |=
-                                self.unverified_widget_owners.remove(&old.owner);
-                            self.unverified_output_retry_attempts.remove(&old.owner);
+                                self.widgets.clear_owner_verification(&old.owner);
                             self.remove_cached_output(&old.owner);
                         }
                     }
@@ -3332,10 +2111,7 @@ impl Notebook {
                             || run_finished_cell_id.as_deref() == Some(id.as_str());
                         let cell_owner = cell.outputs.owner.clone();
                         removed_unverified_owner |=
-                            self.pending_reconnect_widget_owners.remove(&cell_owner);
-                        removed_unverified_owner |=
-                            self.unverified_widget_owners.remove(&cell_owner);
-                        self.unverified_output_retry_attempts.remove(&cell_owner);
+                            self.widgets.clear_owner_verification(&cell_owner);
                         self.remove_cached_output(&cell_owner);
                         let cell_run_ids: Vec<String> = self
                             .runs
@@ -3363,16 +2139,13 @@ impl Notebook {
                         for run_id in cell_run_ids {
                             let run_owner = OutputOwner::Run { id: run_id };
                             removed_unverified_owner |=
-                                self.pending_reconnect_widget_owners.remove(&run_owner);
-                            removed_unverified_owner |=
-                                self.unverified_widget_owners.remove(&run_owner);
-                            self.unverified_output_retry_attempts.remove(&run_owner);
+                                self.widgets.clear_owner_verification(&run_owner);
                             if self.outputs.contains_key(&run_owner)
                                 && !self.output_owner_pinned(&run_owner, window)
                             {
                                 self.remove_cached_output(&run_owner);
                             } else {
-                                self.prune_widget_owner_references(&run_owner);
+                                self.widgets.prune_owner_references(&run_owner);
                                 self.downgrade_cached_widgets_for_owner(&run_owner);
                             }
                         }
@@ -3398,30 +2171,15 @@ impl Notebook {
                     self.detached_cell_runs.remove(&id);
                     if let Some(output) = self.cell_outputs.remove(&id) {
                         removed_unverified_owner |=
-                            self.pending_reconnect_widget_owners.remove(&output.owner);
-                        removed_unverified_owner |=
-                            self.unverified_widget_owners.remove(&output.owner);
-                        self.unverified_output_retry_attempts.remove(&output.owner);
+                            self.widgets.clear_owner_verification(&output.owner);
                         self.remove_cached_output(&output.owner);
                     }
                     // Also prune any remaining `OutputOwner::Cell { id, .. }` generations and
                     // EVERY `OutputOwner::Run { id: run_id }` belonging to the deleted cell so
                     // deleted-cell run widgets cannot survive incremental resume or retry!
-                    let extra_cell_owners: Vec<OutputOwner> = self
-                        .widget_owners
-                        .values()
-                        .flatten()
-                        .chain(self.pending_reconnect_widget_owners.iter())
-                        .chain(self.unverified_widget_owners.iter())
-                        .filter(|owner| matches!(owner, OutputOwner::Cell { id: cid, .. } if cid == &id))
-                        .cloned()
-                        .collect();
-                    for cell_owner in extra_cell_owners {
+                    for cell_owner in self.widgets.owners_for_cell(&id) {
                         removed_unverified_owner |=
-                            self.pending_reconnect_widget_owners.remove(&cell_owner);
-                        removed_unverified_owner |=
-                            self.unverified_widget_owners.remove(&cell_owner);
-                        self.unverified_output_retry_attempts.remove(&cell_owner);
+                            self.widgets.clear_owner_verification(&cell_owner);
                         self.remove_cached_output(&cell_owner);
                     }
                     let deleted_run_ids: Vec<String> = self
@@ -3434,16 +2192,13 @@ impl Notebook {
                     for run_id in deleted_run_ids {
                         let run_owner = OutputOwner::Run { id: run_id };
                         removed_unverified_owner |=
-                            self.pending_reconnect_widget_owners.remove(&run_owner);
-                        removed_unverified_owner |=
-                            self.unverified_widget_owners.remove(&run_owner);
-                        self.unverified_output_retry_attempts.remove(&run_owner);
+                            self.widgets.clear_owner_verification(&run_owner);
                         if self.outputs.contains_key(&run_owner)
                             && !self.output_owner_pinned(&run_owner, window)
                         {
                             self.remove_cached_output(&run_owner);
                         } else {
-                            self.prune_widget_owner_references(&run_owner);
+                            self.widgets.prune_owner_references(&run_owner);
                             self.downgrade_cached_widgets_for_owner(&run_owner);
                         }
                     }
@@ -3480,26 +2235,20 @@ impl Notebook {
                     if let Some(old_run_id) = superseded {
                         let old_owner = OutputOwner::Run { id: old_run_id };
                         removed_unverified_owner |=
-                            self.pending_reconnect_widget_owners.remove(&old_owner);
-                        removed_unverified_owner |=
-                            self.unverified_widget_owners.remove(&old_owner);
-                        self.unverified_output_retry_attempts.remove(&old_owner);
+                            self.widgets.clear_owner_verification(&old_owner);
                         if self.outputs.contains_key(&old_owner)
                             && !self.output_owner_pinned(&old_owner, window)
                         {
                             self.remove_cached_output(&old_owner);
                         } else {
-                            self.prune_widget_owner_references(&old_owner);
+                            self.widgets.prune_owner_references(&old_owner);
                         }
                     }
                 }
                 RunChange::Output { id, outputs } => {
                     if outputs.count == 0 {
                         removed_unverified_owner |=
-                            self.pending_reconnect_widget_owners.remove(&outputs.owner);
-                        removed_unverified_owner |=
-                            self.unverified_widget_owners.remove(&outputs.owner);
-                        self.unverified_output_retry_attempts.remove(&outputs.owner);
+                            self.widgets.clear_owner_verification(&outputs.owner);
                     }
                     if let Some(view) = self.runs.get_mut(&id) {
                         view.outputs = outputs;
@@ -3529,7 +2278,7 @@ impl Notebook {
                 || state.drive != meta.drive
                 || next_drive_sync
                     .as_ref()
-                    .is_some_and(|ds| ds.in_flight != self.server_drive_sync_in_flight)
+                    .is_some_and(|ds| ds.in_flight != self.drive_sync.server_in_flight())
                 || stdin_changed
                 || telemetry_changed;
             if state.pause != meta.pause {
@@ -3578,10 +2327,12 @@ impl Notebook {
         }
         if let Some(drive_state) = next_drive_sync {
             self.reconcile_drive_sync_in_flight(
-                &state_session_id,
-                state_path.as_deref(),
-                None,
-                Some(state_event),
+                DriveReconcileTarget {
+                    session_id: &state_session_id,
+                    path: state_path.as_deref(),
+                    path_digest: None,
+                    source_event: Some(state_event),
+                },
                 &drive_state,
                 DriveSyncReconcileSource::StreamEvent,
                 window,
@@ -3643,7 +2394,7 @@ impl Notebook {
     }
 
     fn upsert_run(&mut self, run: RunState, update_activity_scroll: bool) -> Option<String> {
-        let kernel_generation = run_state_kernel_generation(&run);
+        let kernel_generation = run.kernel_generation;
         self.upsert_run_with_kernel_generation(run, update_activity_scroll, kernel_generation)
     }
 
@@ -3759,13 +2510,6 @@ impl Notebook {
         self.expired_run_outputs.contains(run_id)
     }
 
-    #[cfg(test)]
-    pub(super) fn output_owner_has_error(&self, owner: &OutputOwner) -> bool {
-        self.outputs
-            .get(owner)
-            .is_some_and(|entry| entry.error.is_some())
-    }
-
     pub(crate) fn cell_fallback_range_for_run(
         &self,
         cell_id: &str,
@@ -3793,14 +2537,7 @@ impl Notebook {
             return None;
         }
         let cell = self.cell(cell_id)?;
-        if cell.previous_session
-            || cell.result_revision.is_none()
-            || view.run.revision != cell.result_revision
-            || !cell
-                .result_actor
-                .as_ref()
-                .is_some_and(|actor| actor.id == view.run.actor)
-        {
+        if !run_matches_cell_result(cell, &view.run) {
             return None;
         }
         self.cell_outputs
@@ -3819,9 +2556,6 @@ impl Notebook {
         if cell.kind == CellKind::Markdown {
             return None;
         }
-        if cell.previous_session || cell.result_revision.is_none() {
-            return None;
-        }
         let latest_id = self.runs_by_cell.get(cell_id)?.latest.as_deref()?;
         if self
             .detached_cell_runs
@@ -3831,14 +2565,7 @@ impl Notebook {
             return None;
         }
         let view = self.runs.get(latest_id)?;
-        let matches_cell_result = view.run.outcome.is_some()
-            && view.outputs.count > 0
-            && view.run.revision == cell.result_revision
-            && cell
-                .result_actor
-                .as_ref()
-                .is_some_and(|actor| actor.id == view.run.actor);
-        matches_cell_result.then_some(view)
+        (view.outputs.count > 0 && run_matches_cell_result(cell, &view.run)).then_some(view)
     }
 
     /// Select the current displayed output range for a cell — shared between the notebook cell
@@ -3925,29 +2652,16 @@ impl Notebook {
                     .get(id)
                     .and_then(|idx| idx.latest.as_deref())
                     .filter(|run_id| {
-                        self.runs.get(*run_id).is_some_and(|view| {
-                            view.run.outcome.is_some()
-                                && cell.result_revision.is_some()
-                                && view.run.revision == cell.result_revision
-                                && (cell.result_actor.is_none()
-                                    || cell
-                                        .result_actor
-                                        .as_ref()
-                                        .is_some_and(|actor| actor.id == view.run.actor))
-                        })
+                        self.runs
+                            .get(*run_id)
+                            .is_some_and(|view| run_matches_cell_result(cell, &view.run))
                     })
                     .or_else(|| {
                         cell.result_revision?;
                         self.activity_rows.iter().find_map(|run_id| {
                             let view = self.runs.get(run_id)?;
                             (view.run.cell.as_deref() == Some(id)
-                                && view.run.outcome.is_some()
-                                && view.run.revision == cell.result_revision
-                                && (cell.result_actor.is_none()
-                                    || cell
-                                        .result_actor
-                                        .as_ref()
-                                        .is_some_and(|actor| actor.id == view.run.actor)))
+                                && run_matches_cell_result(cell, &view.run))
                             .then_some(run_id.as_str())
                         })
                     });
@@ -3990,21 +2704,9 @@ impl Notebook {
             Vec::new()
         };
         if prune_widgets {
-            let mut pruned_widgets = Vec::new();
-            self.widget_owners.retain(|widget_id, owners| {
-                owners.remove(owner);
-                if owners.is_empty() {
-                    pruned_widgets.push(widget_id.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            for widget_id in pruned_widgets {
-                self.widgets.prune_id(&widget_id);
-            }
+            self.widgets.prune_owner_references(owner);
             for widget_id in removed_widgets {
-                if !self.widget_owners.contains_key(&widget_id)
+                if !self.widgets.has_widget_owner(&widget_id)
                     && !self
                         .outputs
                         .values()
@@ -4077,11 +2779,7 @@ impl Notebook {
     }
 
     fn prune_output_cache(&mut self, window: &Window) {
-        #[cfg(test)]
-        let allow_evict = self.connected() || self.force_output_eviction;
-        #[cfg(not(test))]
-        let allow_evict = self.connected();
-        if !allow_evict {
+        if !self.connected() {
             return;
         }
         self.prune_output_cache_inner(window);
@@ -4290,11 +2988,8 @@ impl Notebook {
             && is_output_permanently_expired(error)
         {
             self.expired_run_outputs.insert(id.clone());
-            let was_verifying = self.pending_reconnect_widget_owners.remove(owner)
-                || self.unverified_widget_owners.remove(owner);
-            self.unverified_output_retry_attempts.remove(owner);
-            if was_verifying {
-                self.prune_widget_owner_references(owner);
+            if self.widgets.clear_owner_verification(owner) {
+                self.widgets.prune_owner_references(owner);
             }
             self.evict_cached_output(owner);
             if let Some(cell_id) = self.runs.get(id).and_then(|v| v.run.cell.clone()) {
@@ -4393,47 +3088,27 @@ impl Notebook {
             && entry.values.len() == before_items;
         let recorded_set: HashSet<&str> = recorded_widgets.iter().map(String::as_str).collect();
         if fully_loaded_owner_ok {
-            let mut pruned_widgets = Vec::new();
-            self.widget_owners.retain(|widget_id, owners| {
-                if !recorded_set.contains(widget_id.as_str()) {
-                    owners.remove(owner);
-                }
-                if owners.is_empty() {
-                    pruned_widgets.push(widget_id.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            for widget_id in pruned_widgets {
-                self.widgets.prune_id(&widget_id);
-            }
+            self.widgets
+                .reconcile_loaded_owner_widgets(owner, &recorded_set);
         }
         if let Some(producing_gen) = interactive_gen {
             for widget_id in recorded_widgets {
-                self.widget_owners
-                    .entry(widget_id.clone())
-                    .or_default()
-                    .insert(owner.clone());
+                self.widgets
+                    .record_widget_owner(widget_id.clone(), owner.clone());
                 self.widgets
                     .bind_widget_generation(&widget_id, producing_gen);
             }
         }
-        let was_awaiting_verification = self.pending_reconnect_widget_owners.contains(owner)
-            || self.unverified_widget_owners.contains(owner);
-        if was_awaiting_verification {
+        if self.widgets.is_owner_verifying(owner) {
             if fully_loaded_owner_ok {
-                self.pending_reconnect_widget_owners.remove(owner);
-                self.unverified_widget_owners.remove(owner);
-                self.unverified_output_retry_attempts.remove(owner);
-                self.pending_reconnect_widget_flush = true;
+                self.widgets.clear_owner_verification(owner);
+                self.widgets.mark_reconnect_pending();
                 self.try_flush_verified_reconnect_widgets(window, cx);
             } else if had_fetch_error {
-                // Keep failed output reads in `unverified_widget_owners` so pending widget updates
-                // for this owner stay blocked (even when other owners finish!) until a subsequent
-                // read succeeds and confirms the widget still exists.
-                self.pending_reconnect_widget_owners.remove(owner);
-                self.unverified_widget_owners.insert(owner.clone());
+                // Keep failed output reads in `owner_verification` as `Failed` so pending widget
+                // updates for this owner stay blocked (even when other owners finish!) until a
+                // subsequent read succeeds and confirms the widget still exists.
+                self.widgets.mark_owner_failed(owner.clone());
                 if let Some(err_msg) = self.outputs.get(owner).and_then(|e| e.error.clone()) {
                     self.message = Some(err_msg);
                 }
@@ -4513,9 +3188,7 @@ impl Notebook {
         {
             return;
         }
-        #[cfg(test)]
-        self.test_retried_output_owners.push(range.owner.clone());
-        self.unverified_output_retry_attempts.remove(&range.owner);
+        self.widgets.reset_owner_retry_attempts(&range.owner);
         if let Some(entry) = self.outputs.get_mut(&range.owner) {
             if entry.pending.is_some() {
                 return;
@@ -4528,11 +3201,10 @@ impl Notebook {
     }
 
     fn rehydrate_unverified_widget_owners(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.connection.is_none() || self.unverified_widget_owners.is_empty() {
+        if self.connection.is_none() || !self.widgets.has_failed_owners() {
             return;
         }
-        let owners: Vec<OutputOwner> = self.unverified_widget_owners.iter().cloned().collect();
-        for owner in owners {
+        for owner in self.widgets.failed_owners() {
             if let Some(range) = self.output_range_for_owner(&owner) {
                 if let Some(entry) = self.outputs.get_mut(&owner) {
                     if entry.pending.is_some() {
@@ -4552,18 +3224,12 @@ impl Notebook {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        const MAX_UNVERIFIED_OUTPUT_AUTO_RETRIES: u8 = 2;
         if self.connection.is_none() {
             return;
         }
-        let attempts = self
-            .unverified_output_retry_attempts
-            .entry(owner.clone())
-            .or_insert(0);
-        if *attempts >= MAX_UNVERIFIED_OUTPUT_AUTO_RETRIES {
+        let Some(attempts) = self.widgets.next_unverified_output_retry_attempt(&owner) else {
             return;
-        }
-        *attempts += 1;
+        };
         let delay = Duration::from_millis(250 * u64::from(1u8 << attempts.saturating_sub(1)));
         let generation = self.generation;
         let timer = cx.background_executor().timer(delay);
@@ -4572,7 +3238,7 @@ impl Notebook {
             let _ = weak.update_in(cx, |this, window, cx| {
                 if this.generation != generation
                     || this.connection.is_none()
-                    || !this.unverified_widget_owners.contains(&owner)
+                    || !this.widgets.is_owner_failed(&owner)
                 {
                     return;
                 }
@@ -4653,8 +3319,10 @@ impl Notebook {
             return;
         }
         #[cfg(test)]
-        if self.connection.is_none() && self.test_connected_override {
-            self.test_commands.push(command);
+        if self.connection.is_none()
+            && let Some(transport) = &mut self.test_transport
+        {
+            transport.commands.push(command);
             cx.notify();
             return;
         }
@@ -4677,7 +3345,7 @@ impl Notebook {
     pub fn connected(&self) -> bool {
         #[cfg(test)]
         {
-            self.connection.is_some() || self.test_connected_override
+            self.connection.is_some() || self.test_transport.is_some()
         }
         #[cfg(not(test))]
         {
@@ -4878,7 +3546,7 @@ impl Notebook {
     }
 
     pub(crate) fn plan_commit_sql_into(&mut self, id: &str, cx: &App) -> Option<Request> {
-        if self.pending_destructive_pull.is_some() {
+        if self.has_pending_destructive_pull() {
             return None;
         }
         let edit = self.sql_into_edit.take()?;
@@ -5080,7 +3748,7 @@ impl Notebook {
     }
 
     pub fn source_readonly(&self, id: &str) -> bool {
-        self.close_editor_in_flight || self.inherited_cell(id) || !self.can_select_cell(id)
+        self.close.is_closing_editor() || self.inherited_cell(id) || !self.can_select_cell(id)
     }
 
     fn can_select_cell(&self, id: &str) -> bool {
@@ -5343,10 +4011,7 @@ impl Notebook {
                         let was_unsaved = this.has_draft();
                         let _ = this.sync_field_dirty_flag(&key, cx);
                         this.local_draft_generation = this.local_draft_generation.wrapping_add(1);
-                        if this.close_after_draft
-                            || this.pending_close
-                            || this.active_close_attempt.is_some()
-                        {
+                        if this.close.has_pending_close() {
                             this.cancel_pending_close_deferred(cx);
                         }
                         this.has_draft() != was_unsaved
@@ -5481,19 +4146,7 @@ impl Notebook {
     }
 
     pub(crate) fn receive(&mut self, state: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
-        let next_kernel_generation = snapshot_kernel_generation(&state);
-        let next_drive_sync = DriveSyncServerState::from_snapshot(&state);
-        self.receive_with_state_flags(state, next_kernel_generation, next_drive_sync, window, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn receive_with_kernel_generation(
-        &mut self,
-        state: Snapshot,
-        next_kernel_generation: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+        let next_kernel_generation = state.kernel_generation;
         let next_drive_sync = DriveSyncServerState::from_snapshot(&state);
         self.receive_with_state_flags(state, next_kernel_generation, next_drive_sync, window, cx);
     }
@@ -5517,23 +4170,21 @@ impl Notebook {
         let first = self.state.is_none();
         if switching_session || first {
             self.last_kernel_generation_event = state.event;
-            self.last_drive_sync_state_event = state.event;
         } else {
             self.last_kernel_generation_event = self.last_kernel_generation_event.max(state.event);
-            self.last_drive_sync_state_event = self.last_drive_sync_state_event.max(state.event);
         }
         if switching_session {
             self.kernel_generation = Some(next_kernel_generation);
             self.reset_kernel_widgets();
-            self.pending_local_drive_meta = None;
-            self.last_observed_drive_pull_outcome = next_drive_sync.last_pull_outcome.clone();
         } else {
             self.sync_kernel_generation(next_kernel_generation);
-            if let Some(outcome) = &next_drive_sync.last_pull_outcome {
-                self.last_observed_drive_pull_outcome = Some(outcome.clone());
-            }
         }
-        self.server_drive_sync_in_flight = next_drive_sync.in_flight;
+        self.drive_sync.on_snapshot_received(
+            state.event,
+            switching_session,
+            first,
+            &next_drive_sync,
+        );
         self.reconcile_local_drive_meta(&mut state, None);
         let source_changed = self.state.as_ref().is_none_or(|old| {
             old.id != state.id
@@ -5797,11 +4448,7 @@ impl Notebook {
             self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
             // Only actual user edits cancel an active Save-and-Close attempt; publication
             // acknowledgements clearing cell 1 while cell 2 remains dirty must NOT cancel it.
-            if from_user_edit
-                && (self.close_after_draft
-                    || self.pending_close
-                    || self.active_close_attempt.is_some())
-            {
+            if from_user_edit && self.close.has_pending_close() {
                 self.cancel_pending_close_deferred(cx);
             }
         }
@@ -5824,7 +4471,7 @@ impl Notebook {
     }
 
     fn draft_suppressed_by_destructive_pull(&self) -> bool {
-        self.pending_destructive_pull.is_some()
+        self.has_pending_destructive_pull()
     }
 
     fn schedule_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5865,8 +4512,10 @@ impl Notebook {
         let sent = self.pending_draft.clone();
         self.sending_draft = true;
         #[cfg(test)]
-        if self.connection.is_none() && self.test_connected_override {
-            self.test_sent_drafts.push(sent.clone().map(Draft::from));
+        if self.connection.is_none()
+            && let Some(transport) = &mut self.test_transport
+        {
+            transport.sent_drafts.push(sent.clone().map(Draft::from));
             self.finish_draft_reply(sent, Ok(Reply::Ok), window, cx);
             return;
         }
@@ -5901,15 +4550,15 @@ impl Notebook {
             Ok(_) => {
                 self.draft_saved = sent;
                 let closed = self
-                    .active_close_attempt
+                    .close
+                    .active_attempt_id()
                     .is_some_and(|attempt_id| self.finish_close_after_save(attempt_id, window, cx));
                 if !closed {
                     self.schedule_draft(window, cx);
                 }
             }
             Err(error) => {
-                let was_closing = std::mem::take(&mut self.close_after_draft);
-                if was_closing || self.pending_close || self.active_close_attempt.is_some() {
+                if self.close.has_pending_close() {
                     self.cancel_pending_close(window, cx);
                 }
                 self.message = Some(explain(NotebookAction::StoreDraft, &error));
@@ -6107,10 +4756,15 @@ impl Notebook {
         ));
     }
 
-    pub fn pick_interpreter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn prompt_for_interpreter(
+        &mut self,
+        apply: fn(&mut Self, Option<PathBuf>, &mut Window, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         #[cfg(feature = "mac-app-store")]
         {
-            let _ = window;
+            let _ = (apply, window);
             self.message = Some(
                 "Mac App Store builds run inside the sandbox with the bundled Python or Google Colab."
                     .into(),
@@ -6130,7 +4784,7 @@ impl Notebook {
                 let _ = weak.update_in(cx, |this, window, cx| match result {
                     Ok(Some(paths)) => {
                         if let Some(path) = paths.into_iter().next() {
-                            this.connect(Some(path), window, cx);
+                            apply(this, Some(path), window, cx);
                         }
                     }
                     Err(error) => {
@@ -6144,7 +4798,12 @@ impl Notebook {
         }
     }
 
+    pub fn pick_interpreter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt_for_interpreter(Self::connect, window, cx);
+    }
+
     fn publish(&mut self, run: bool, finish: Action, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_pending_chord();
         let id = self.active.clone();
         self.publish_cell(id, run, finish, window, cx);
     }
@@ -6179,8 +4838,8 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_destructive_pull.is_some() {
-            if self.pending_close {
+        if self.has_pending_destructive_pull() {
+            if self.close.has_pending_close() {
                 self.cancel_pending_close(window, cx);
             }
             self.controls.advance = 0;
@@ -6192,7 +4851,7 @@ impl Notebook {
             return;
         }
         if self.publishing || !self.pending_replacements.is_empty() {
-            if self.pending_close {
+            if self.close.has_pending_close() {
                 self.cancel_pending_close(window, cx);
             }
             return;
@@ -6220,10 +4879,10 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_destructive_pull.is_some() {
+        if self.has_pending_destructive_pull() {
             if run {
                 self.controls.advance = 0;
-                if self.pending_close {
+                if self.close.has_pending_close() {
                     self.cancel_pending_close(window, cx);
                 }
                 self.message =
@@ -6235,7 +4894,7 @@ impl Notebook {
             return;
         }
         if self.publishing || !self.pending_replacements.is_empty() {
-            if self.pending_close {
+            if self.close.has_pending_close() {
                 self.cancel_pending_close(window, cx);
             }
             return;
@@ -6255,7 +4914,7 @@ impl Notebook {
             return;
         }
         if composing(&field.input, window, cx) {
-            if self.pending_close {
+            if self.close.has_pending_close() {
                 self.cancel_pending_close(window, cx);
             }
             return;
@@ -6303,7 +4962,7 @@ impl Notebook {
             }
         };
         if !self.connected() {
-            if self.pending_close {
+            if self.close.has_pending_close() {
                 self.cancel_pending_close(window, cx);
             }
             self.message = Some("Reconnect before publishing your draft.".into());
@@ -6318,7 +4977,7 @@ impl Notebook {
                 }
                 if this.reconcile_publish_reply(&id, draft, accepted, window, cx) {
                     finish(this, window, cx);
-                } else if this.pending_close {
+                } else if this.close.has_pending_close() {
                     this.cancel_pending_close(window, cx);
                 }
             }),
@@ -6334,8 +4993,8 @@ impl Notebook {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_destructive_pull.is_some() {
-            if self.pending_close {
+        if self.has_pending_destructive_pull() {
+            if self.close.has_pending_close() {
                 self.cancel_pending_close_deferred(cx);
             }
             self.controls.advance = 0;
@@ -6346,11 +5005,13 @@ impl Notebook {
             return;
         }
         #[cfg(test)]
-        if self.connection.is_none() && self.test_connected_override {
-            self.test_submitted_cells.push(submission);
-            if self.test_hold_submitted_cells {
+        if self.connection.is_none()
+            && let Some(transport) = &mut self.test_transport
+        {
+            transport.submitted_cells.push(submission);
+            if transport.hold_submitted_cells {
                 self.publishing = true;
-                self.test_pending_submit_finish = Some(finish);
+                transport.pending_submit_finish = Some(finish);
             }
             return;
         }
@@ -6376,19 +5037,11 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         let finish = self
-            .test_pending_submit_finish
-            .take()
+            .test_transport
+            .as_mut()
+            .and_then(|t| t.pending_submit_finish.take())
             .unwrap_or_else(|| Box::new(|_, _, _, _| {}));
         self.published(result, finish, window, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn finish_published_for_test(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.finish_published(window, cx);
     }
 
     fn published(
@@ -6404,7 +5057,7 @@ impl Notebook {
         }) {
             Ok(accepted) => accepted,
             Err(error) => {
-                let had_pending_close = self.pending_close;
+                let had_pending_close = self.close.has_pending_close();
                 self.reset_publish();
                 // Retain all queued cells in `unpublished_fields` so Save/Close/dirty tracking
                 // never silently drops edits whose queue halted on failure.
@@ -6506,12 +5159,12 @@ impl Notebook {
         }
     }
 
-    fn finish_published(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn finish_published(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(action), Some(state)) = (&self.after_publish, &self.state) else {
             return;
         };
         if state.id != action.accepted.cursor.session {
-            let had_pending_close = self.pending_close;
+            let had_pending_close = self.close.has_pending_close();
             self.reset_publish();
             let halted: Vec<String> = self
                 .pending_replacements
@@ -6539,7 +5192,7 @@ impl Notebook {
                     this.message = None;
                     finish(this, accepted, window, cx);
                 } else {
-                    if this.pending_close {
+                    if this.close.has_pending_close() {
                         this.cancel_pending_close(window, cx);
                     }
                     this.message =
@@ -6564,7 +5217,7 @@ impl Notebook {
         revision: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_close {
+        if self.close.has_pending_close() {
             self.cancel_pending_close_deferred(cx);
         }
         if let Some(field) = self.fields.get_mut(id) {
@@ -6576,46 +5229,6 @@ impl Notebook {
         self.remeasure(id);
         self.message = Some("Choose which edits to keep before you continue.".into());
         cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn plan_resolve_draft_keep_submission(
-        &self,
-        id: &str,
-        cx: &App,
-    ) -> Option<CellSubmission> {
-        let field = self.fields.get(id)?;
-        let conflict_revision = field
-            .conflict
-            .as_ref()
-            .and_then(|conflict| conflict.revision);
-        match conflict_revision {
-            Some(conflict_rev) => {
-                let live_cell = self.cell(id)?;
-                let conflict_published = field
-                    .conflict
-                    .as_ref()
-                    .and_then(|conflict| conflict.published.as_deref());
-                if live_cell.revision != conflict_rev
-                    || conflict_published != Some(live_cell.source.as_str())
-                {
-                    return None;
-                }
-                Some(CellSubmission::Edit {
-                    cell: id.to_owned(),
-                    revision: conflict_rev,
-                    source: field.input.read(cx).value().to_string(),
-                    run: None,
-                })
-            }
-            None if self.cell(id).is_some() => None,
-            None => Some(CellSubmission::Add {
-                kind: field.kind,
-                source: field.input.read(cx).value().to_string(),
-                index: None,
-                run: None,
-            }),
-        }
     }
 
     pub fn resolve_draft(
@@ -6892,8 +5505,8 @@ impl Notebook {
                 .detach();
             } else {
                 #[cfg(test)]
-                if self.test_connected_override {
-                    self.test_commands.push(Request::SetCellCollapsed {
+                if let Some(transport) = &mut self.test_transport {
+                    transport.commands.push(Request::SetCellCollapsed {
                         id: id.to_owned(),
                         collapsed: Some(collapsed),
                         output_collapsed: None,
@@ -6945,8 +5558,8 @@ impl Notebook {
             .detach();
         } else {
             #[cfg(test)]
-            if self.test_connected_override {
-                self.test_commands.push(Request::SetCellCollapsed {
+            if let Some(transport) = &mut self.test_transport {
+                transport.commands.push(Request::SetCellCollapsed {
                     id: id.to_owned(),
                     collapsed: None,
                     output_collapsed: Some(output_collapsed),
@@ -6973,7 +5586,7 @@ impl Notebook {
     pub fn yank_cell(&mut self, cx: &mut Context<Self>) {
         let copied = self.copied_cells(cx);
         cx.set_global(SharedCellClipboard(copied));
-        self.pending_yank = false;
+        self.clear_pending_chord();
         cx.notify();
     }
 
@@ -7005,9 +5618,7 @@ impl Notebook {
         if self.inherited_cell(id) {
             return;
         }
-        self.pending_delete = false;
-        self.pending_yank = false;
-        self.pending_fold = false;
+        self.clear_pending_chord();
         let Some(cell) = self.cell(id) else {
             return;
         };
@@ -7077,9 +5688,7 @@ impl Notebook {
         if self.inherited_cell(id) {
             return;
         }
-        self.pending_delete = false;
-        self.pending_yank = false;
-        self.pending_fold = false;
+        self.clear_pending_chord();
         let top_id = id.to_owned();
         let row = self.row(&top_id);
         let has_below = self.state.as_ref().is_some_and(|state| {
@@ -7166,9 +5775,7 @@ impl Notebook {
         }
         let dirty = self.sync_field_dirty_flag(id, cx);
         self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
-        if dirty
-            && (self.close_after_draft || self.pending_close || self.active_close_attempt.is_some())
-        {
+        if dirty && self.close.has_pending_close() {
             self.cancel_pending_close_deferred(cx);
         }
         self.remeasure(id);
@@ -7293,11 +5900,7 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(test)]
-        {
-            self.drain_calls += 1;
-        }
-        while !self.publishing && self.connected() && self.pending_destructive_pull.is_none() {
+        while !self.publishing && self.connected() && !self.has_pending_destructive_pull() {
             let Some(next) = self.pending_replacements.pop_front() else {
                 break;
             };
@@ -7983,7 +6586,7 @@ impl Notebook {
         if self.source_readonly(id) {
             return;
         }
-        self.pending_delete = false;
+        self.clear_pending_chord();
         if self.active != id {
             let target = id.to_owned();
             let initial_focus = window.focused(cx);
@@ -8165,7 +6768,7 @@ impl Notebook {
         if self.block_if_destructive_drive_pull_active("adding a cell", cx) {
             return;
         }
-        self.pending_delete = false;
+        self.clear_pending_chord();
         let origin = self.active.clone();
         let focus = window.focused(cx);
         self.publish(
@@ -8231,7 +6834,7 @@ impl Notebook {
         {
             return;
         }
-        self.pending_delete = false;
+        self.clear_pending_chord();
         if self.block_if_destructive_drive_pull_active("moving a cell", cx) {
             return;
         }
@@ -8269,7 +6872,7 @@ impl Notebook {
     }
 
     pub fn duplicate_cell(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_delete = false;
+        self.clear_pending_chord();
         if self.block_if_destructive_drive_pull_active("duplicating a cell", cx) {
             return;
         }
@@ -8326,7 +6929,7 @@ impl Notebook {
         if self.inherited_cell(id) {
             return;
         }
-        self.pending_delete = false;
+        self.clear_pending_chord();
         if id.is_empty() {
             if kind != CellKind::Code {
                 self.add_cell_with_kind(None, kind, window, cx);
@@ -8470,40 +7073,7 @@ impl Notebook {
     }
 
     pub fn switch_interpreter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(feature = "mac-app-store")]
-        {
-            let _ = window;
-            self.message = Some(
-                "Mac App Store builds run inside the sandbox with the bundled Python or Google Colab."
-                    .into(),
-            );
-            cx.notify();
-        }
-        #[cfg(not(feature = "mac-app-store"))]
-        {
-            let result = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: false,
-                prompt: Some("Choose Python 3.12 or later".into()),
-            });
-            cx.spawn_in(window, async move |weak, cx| {
-                let Ok(result) = result.await else { return };
-                let _ = weak.update_in(cx, |this, window, cx| match result {
-                    Ok(Some(paths)) => {
-                        if let Some(path) = paths.into_iter().next() {
-                            this.restart_kernel(Some(path), window, cx);
-                        }
-                    }
-                    Err(error) => {
-                        this.message = Some(explain(NotebookAction::ChooseFile, &error));
-                        cx.notify();
-                    }
-                    Ok(None) => {}
-                });
-            })
-            .detach();
-        }
+        self.prompt_for_interpreter(Self::restart_kernel, window, cx);
     }
 
     pub fn delete_cell(
@@ -8582,12 +7152,16 @@ impl Notebook {
         self.publishing || self.after_publish.is_some() || !self.pending_replacements.is_empty()
     }
 
+    pub(crate) fn has_pending_destructive_pull(&self) -> bool {
+        self.drive_sync.has_destructive_pull()
+    }
+
     pub(crate) fn block_if_destructive_drive_pull_active(
         &mut self,
         action_desc: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.pending_destructive_pull.is_some() {
+        if self.has_pending_destructive_pull() {
             self.message = Some(format!(
                 "Wait for the Google Drive pull to finish before {action_desc}."
             ));
@@ -8598,192 +7172,71 @@ impl Notebook {
         }
     }
 
-    pub(crate) fn begin_drive_sync_with_operation_id(
+    pub(crate) fn begin_remote_drive_sync(
         &mut self,
         operation_id: String,
-    ) -> Option<u64> {
-        if self.drive_sync_in_flight() {
-            return None;
-        }
-        self.next_drive_sync_id = self.next_drive_sync_id.wrapping_add(1).max(1);
-        let sync_id = self.next_drive_sync_id;
-        self.active_drive_sync_id = Some(sync_id);
-        self.active_drive_sync_operation_id = Some(operation_id);
-        self.active_drive_sync_transport_lost = false;
-        self.active_drive_sync_recovery_epoch = None;
-        self.active_drive_sync_confirmed_event = None;
-        self.active_drive_sync_observed_competing = false;
-        self.active_drive_sync_pending_probe_generation = None;
-        self.active_drive_sync_delayed_busy_probe_event = None;
-        self.prune_stale_deferred_drive_status();
-        Some(sync_id)
-    }
-
-    pub(crate) fn mark_drive_sync_transport_lost(&mut self, sync_id: Option<u64>) -> bool {
-        let Some(sync_id) = sync_id else {
-            return false;
-        };
-        if self.active_drive_sync_id == Some(sync_id) {
-            self.active_drive_sync_transport_lost = true;
-            self.active_drive_sync_recovery_epoch =
-                Some(crate::connection::next_subscription_epoch());
-            self.active_drive_sync_pending_probe_generation = None;
-            self.active_drive_sync_delayed_busy_probe_event = None;
-            self.prune_stale_deferred_drive_status();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn clear_drive_sync(&mut self, sync_id: Option<u64>) -> bool {
-        let Some(sync_id) = sync_id else {
-            return false;
-        };
-        if self.active_drive_sync_id == Some(sync_id) {
-            self.active_drive_sync_id = None;
-            self.active_drive_sync_operation_id = None;
-            self.active_drive_sync_transport_lost = false;
-            self.active_drive_sync_recovery_epoch = None;
-            self.active_drive_sync_confirmed_event = None;
-            self.active_drive_sync_observed_competing = false;
-            self.active_drive_sync_pending_probe_generation = None;
-            self.active_drive_sync_delayed_busy_probe_event = None;
-            self.prune_stale_deferred_drive_status();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn begin_local_drive_push(&mut self) -> Option<u64> {
-        if self.drive_sync_in_flight() {
-            return None;
-        }
-        self.next_drive_sync_id = self.next_drive_sync_id.wrapping_add(1).max(1);
-        let push_id = self.next_drive_sync_id;
-        self.active_local_drive_push_id = Some(push_id);
-        Some(push_id)
-    }
-
-    pub(crate) fn clear_local_drive_push(&mut self, push_id: Option<u64>) -> bool {
-        let Some(push_id) = push_id else {
-            return false;
-        };
-        if self.active_local_drive_push_id == Some(push_id) {
-            self.active_local_drive_push_id = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn begin_pending_destructive_drive_pull(
-        &mut self,
+        destructive_pull: bool,
         cx: &App,
     ) -> Option<(u64, HashMap<String, FieldSnapshot>)> {
-        self.begin_pending_destructive_drive_pull_with_operation_id(
-            uuid::Uuid::new_v4().to_string(),
-            cx,
-        )
-    }
-
-    pub(crate) fn begin_pending_destructive_drive_pull_with_operation_id(
-        &mut self,
-        operation_id: String,
-        cx: &App,
-    ) -> Option<(u64, HashMap<String, FieldSnapshot>)> {
-        if self.pending_destructive_pull.is_some() {
-            return None;
-        }
-        self.next_destructive_pull_id = self.next_destructive_pull_id.wrapping_add(1).max(1);
-        let pull_id = self.next_destructive_pull_id;
-        let drafts = self.snapshot_local_drafts_for_pull(cx);
+        let drafts = if destructive_pull {
+            self.snapshot_local_drafts_for_pull(cx)
+        } else {
+            HashMap::new()
+        };
         let session_id = self
             .connection_session_id()
             .map(str::to_owned)
             .or_else(|| self.state.as_ref().map(|s| s.id.clone()));
         let server_path = self.state.as_ref().and_then(|s| s.path.clone());
         let path = self.path.clone().or_else(|| server_path.clone());
-        let initiated_epoch = crate::connection::next_subscription_epoch();
-        self.draft_timer.take();
-        self.pending_destructive_pull = Some(PendingDestructiveDrivePull {
-            id: pull_id,
+        let mode = if destructive_pull {
+            RemoteSyncMode::DestructivePull {
+                drafts: drafts.clone(),
+            }
+        } else {
+            RemoteSyncMode::PushOrCleanPull
+        };
+        let sync_id = self.drive_sync.begin_remote_sync(RemoteDriveSyncStart {
             operation_id,
             session_id,
             path,
             server_path,
-            disconnected: false,
-            initiated_epoch,
-            recovery_epoch: None,
-            confirmed_started_at_event: None,
-            observed_competing_sync: false,
-            pending_status_probe_generation: None,
-            last_delayed_busy_probe_event: None,
-            drafts: drafts.clone(),
-        });
+            mode,
+            initiated_epoch: crate::connection::next_subscription_epoch(),
+        })?;
+        if destructive_pull {
+            self.draft_timer.take();
+        }
         self.prune_stale_deferred_drive_status();
-        Some((pull_id, drafts))
+        Some((sync_id, drafts))
     }
 
-    pub(crate) fn mark_pending_destructive_drive_pull_disconnected(
-        &mut self,
-        pull_id: Option<u64>,
-    ) -> bool {
-        let Some(pull_id) = pull_id else {
-            return false;
-        };
-        if let Some(pending) = &mut self.pending_destructive_pull
-            && pending.id == pull_id
-        {
-            pending.disconnected = true;
-            pending.recovery_epoch = Some(crate::connection::next_subscription_epoch());
-            pending.pending_status_probe_generation = None;
-            pending.last_delayed_busy_probe_event = None;
+    pub(crate) fn mark_drive_sync_awaiting_status(&mut self, sync_id: Option<u64>) -> bool {
+        let updated = self.drive_sync.mark_awaiting_authoritative_status(
+            sync_id,
+            crate::connection::next_subscription_epoch(),
+        );
+        if updated {
             self.prune_stale_deferred_drive_status();
-            true
-        } else {
-            false
         }
+        updated
     }
 
-    pub(crate) fn mark_pending_destructive_drive_pull_awaiting_confirmation(
-        &mut self,
-        pull_id: Option<u64>,
-    ) -> bool {
-        let Some(pull_id) = pull_id else {
-            return false;
-        };
-        if let Some(pending) = &mut self.pending_destructive_pull
-            && pending.id == pull_id
-        {
-            pending.disconnected = true;
-            pending.recovery_epoch = Some(crate::connection::next_subscription_epoch());
-            pending.pending_status_probe_generation = None;
-            pending.last_delayed_busy_probe_event = None;
+    /// Clear active remote Drive sync if `sync_id` matches. Returns `(cleared, was_destructive)`.
+    pub(crate) fn clear_remote_drive_sync(&mut self, sync_id: Option<u64>) -> (bool, bool) {
+        let result = self.drive_sync.clear_remote_sync(sync_id);
+        if result.0 {
             self.prune_stale_deferred_drive_status();
-            true
-        } else {
-            false
         }
+        result
     }
 
-    pub(crate) fn clear_pending_destructive_drive_pull(&mut self, pull_id: Option<u64>) -> bool {
-        let Some(pull_id) = pull_id else {
-            return false;
-        };
-        if self
-            .pending_destructive_pull
-            .as_ref()
-            .is_some_and(|pending| pending.id == pull_id)
-        {
-            self.pending_destructive_pull = None;
-            self.prune_stale_deferred_drive_status();
-            true
-        } else {
-            false
-        }
+    pub(crate) fn begin_local_drive_push(&mut self) -> Option<u64> {
+        self.drive_sync.begin_local_push()
+    }
+
+    pub(crate) fn clear_local_drive_push(&mut self, push_id: Option<u64>) -> bool {
+        self.drive_sync.clear_local_push(push_id)
     }
 
     pub(crate) fn field_confirmed_for_destructive_pull_discard(
@@ -8793,9 +7246,10 @@ impl Notebook {
         cx: &mut App,
     ) -> bool {
         let Some(snapshot) = self
-            .pending_destructive_pull
-            .as_ref()
-            .and_then(|pending| pending.drafts.get(id))
+            .drive_sync
+            .active_destructive_pull()
+            .and_then(|pending| pending.drafts())
+            .and_then(|drafts| drafts.get(id))
         else {
             return false;
         };
@@ -8816,7 +7270,7 @@ impl Notebook {
         if self.block_if_destructive_drive_pull_active("deleting a cell", cx) {
             return;
         }
-        self.pending_delete = false;
+        self.clear_pending_chord();
         let row = self.row(&id);
         let delete_snapshot = self.capture_field_snapshot(&id, cx);
         let cell = id.clone();
@@ -9203,18 +7657,15 @@ impl Notebook {
             cx.stop_propagation();
             return;
         }
-        if !(!field_focused && no_mods && key.key == "d") && self.pending_delete {
-            self.pending_delete = false;
-            cx.notify();
-        }
-        if !(!field_focused && no_mods && key.key == "y") && self.pending_yank {
-            self.pending_yank = false;
-            cx.notify();
-        }
-        if !(!field_focused && no_mods && matches!(key.key.as_str(), "z" | "c" | "o" | "a"))
-            && self.pending_fold
-        {
-            self.pending_fold = false;
+        let keep_chord = !field_focused
+            && no_mods
+            && match self.controls.pending_chord {
+                Some(PendingChord::Delete) => key.key == "d",
+                Some(PendingChord::Yank) => key.key == "y",
+                Some(PendingChord::Fold) => matches!(key.key.as_str(), "z" | "c" | "o" | "a"),
+                None => true,
+            };
+        if !keep_chord && self.controls.pending_chord.take().is_some() {
             cx.notify();
         }
         if vim && field_focused && self.active_prompt().is_some() {
@@ -9355,8 +7806,8 @@ impl Notebook {
                         self.enter(&id, insert, window, cx);
                     }
                 }
-                "a" if no_mods && self.pending_fold => {
-                    self.pending_fold = false;
+                "a" if no_mods && self.is_pending_chord(PendingChord::Fold) => {
+                    self.clear_pending_chord();
                     let id = self.active.clone();
                     self.toggle_cell_collapsed(&id, cx);
                 }
@@ -9372,19 +7823,19 @@ impl Notebook {
                     && self.cell(&self.active).is_some()
                     && !self.inherited_selection() =>
                 {
-                    if self.pending_delete {
-                        self.pending_delete = false;
+                    if self.is_pending_chord(PendingChord::Delete) {
+                        self.clear_pending_chord();
                         self.send_block(BlockAction::Delete, window, cx);
                     } else {
-                        self.pending_delete = true;
+                        self.controls.pending_chord = Some(PendingChord::Delete);
                         cx.notify();
                     }
                 }
                 "y" if no_mods && self.cell(&self.active).is_some() => {
-                    if self.pending_yank {
+                    if self.is_pending_chord(PendingChord::Yank) {
                         self.yank_cell(cx)
                     } else {
-                        self.pending_yank = true;
+                        self.controls.pending_chord = Some(PendingChord::Yank);
                         cx.notify();
                     }
                 }
@@ -9404,14 +7855,14 @@ impl Notebook {
                 }
                 "z" if no_mods => {
                     if self.cell(&self.active).is_some() {
-                        self.pending_fold = true;
+                        self.controls.pending_chord = Some(PendingChord::Fold);
                         cx.notify();
                     } else {
                         return;
                     }
                 }
-                "c" | "o" if no_mods && self.pending_fold => {
-                    self.pending_fold = false;
+                "c" | "o" if no_mods && self.is_pending_chord(PendingChord::Fold) => {
+                    self.clear_pending_chord();
                     let id = self.active.clone();
                     self.set_cell_collapsed(&id, key.key == "c", cx);
                 }
@@ -9682,14 +8133,6 @@ impl Notebook {
         self.note_draft_sync(window, cx);
     }
 
-    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
-    pub(crate) fn set_attached_branch_for_test(
-        &mut self,
-        branch: Option<turbobook::branches::BranchInfo>,
-    ) {
-        self.branches.attached = branch;
-    }
-
     pub(crate) fn record_saved_notebook_bookmark_and_recent(&self, path: &Path, cx: &mut App) {
         if self.remote.is_none() {
             crate::bookmarks::record_save(path, cx);
@@ -9752,7 +8195,7 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         let close_attempt = close.then(|| self.begin_close_attempt());
-        if self.pending_destructive_pull.is_some() {
+        if self.has_pending_destructive_pull() {
             if close_attempt.is_some() {
                 self.cancel_pending_close(window, cx);
             }
@@ -9956,7 +8399,7 @@ impl Notebook {
                     if self.has_live_uncommitted_editor_edits(window, cx) {
                         self.cancel_pending_close(window, cx);
                     } else {
-                        self.close_after_draft = true;
+                        self.close.mark_awaiting_draft_clear(attempt_id);
                         if !self.finish_close_after_save(attempt_id, window, cx) {
                             self.schedule_draft(window, cx);
                         }
@@ -9978,40 +8421,40 @@ impl Notebook {
         }
     }
 
+    pub(crate) fn pending_chord(&self) -> Option<PendingChord> {
+        self.controls.pending_chord
+    }
+
+    pub(crate) fn is_pending_chord(&self, chord: PendingChord) -> bool {
+        self.controls.pending_chord == Some(chord)
+    }
+
+    pub(crate) fn clear_pending_chord(&mut self) -> bool {
+        self.controls.pending_chord.take().is_some()
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.close.is_prompting()
+    }
+
+    pub(crate) fn set_close_prompting(&mut self, active: bool) {
+        self.close.set_prompting(active);
+    }
+
     fn begin_close_attempt(&mut self) -> u64 {
-        self.close_attempt_seq = self.close_attempt_seq.wrapping_add(1).max(1);
-        let attempt_id = self.close_attempt_seq;
-        self.active_close_attempt = Some(attempt_id);
-        self.pending_close = true;
-        attempt_id
+        self.close.begin_attempt()
     }
 
     pub(super) fn is_close_attempt_active(&self, attempt_id: u64) -> bool {
-        self.pending_close && self.active_close_attempt == Some(attempt_id)
+        self.close.is_attempt_active(attempt_id)
     }
 
     pub(crate) fn cancel_pending_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_pending_close_deferred(cx);
     }
 
-    #[cfg(test)]
-    pub(crate) fn arm_close_after_draft_for_test(&mut self) -> u64 {
-        let attempt_id = self.begin_close_attempt();
-        self.close_after_draft = true;
-        attempt_id
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_close_after_draft_for_test(&self) -> bool {
-        self.close_after_draft || self.pending_close || self.active_close_attempt.is_some()
-    }
-
     fn cancel_pending_close_deferred(&mut self, cx: &mut Context<Self>) {
-        let was_readonly = std::mem::take(&mut self.close_editor_in_flight);
-        self.pending_close = false;
-        self.close_after_draft = false;
-        self.active_close_attempt = None;
-        self.close_attempt_seq = self.close_attempt_seq.wrapping_add(1);
+        let was_readonly = self.close.cancel();
         if was_readonly {
             cx.notify();
         }
@@ -10033,9 +8476,8 @@ impl Notebook {
     }
 
     pub(crate) fn needs_close_confirmation(&self, cx: &App) -> bool {
-        if self.closing
-            || self.close_after_draft
-            || self.close_editor_in_flight
+        if self.is_closing()
+            || self.close.is_busy_for_ask_close()
             || self.publishing
             || !self.pending_replacements.is_empty()
             || self.needs_agent_close_confirmation(cx)
@@ -10053,7 +8495,7 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.close_after_draft || !self.is_close_attempt_active(attempt_id) {
+        if !self.close.is_awaiting_draft_clear() || !self.is_close_attempt_active(attempt_id) {
             return false;
         }
         if self.has_live_uncommitted_editor_edits(window, cx) {
@@ -10061,7 +8503,7 @@ impl Notebook {
             return false;
         }
         if self.draft_saved.is_none() && !self.sending_draft {
-            self.close_after_draft = false;
+            self.close.clear_awaiting_draft_clear();
             self.finish_close(attempt_id, true, window, cx);
             true
         } else {
@@ -10070,7 +8512,7 @@ impl Notebook {
     }
 
     pub fn ask_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.closing || self.close_after_draft || self.close_editor_in_flight {
+        if self.is_closing() || self.close.is_busy_for_ask_close() {
             return false;
         }
         if self.publishing || !self.pending_replacements.is_empty() {
@@ -10079,9 +8521,9 @@ impl Notebook {
             cx.notify();
             return false;
         }
-        self.closing = true;
+        self.set_close_prompting(true);
         cx.defer_in(window, |this, window, cx| {
-            this.closing = false;
+            this.set_close_prompting(false);
             let entered = std::rc::Rc::new(std::cell::Cell::new(false));
             let entered_flag = entered.clone();
             this.check_agent_before_leaving(
@@ -10092,7 +8534,7 @@ impl Notebook {
                     this.confirm_close(window, cx);
                 }),
             );
-            if !entered.get() && !this.closing {
+            if !entered.get() && !this.is_closing() {
                 this.cancel_pending_close(window, cx);
             }
         });
@@ -10129,16 +8571,13 @@ impl Notebook {
                 }
             }),
         );
-        if !entered.get() && !self.closing && self.is_close_attempt_active(attempt_id) {
+        if !entered.get() && !self.is_closing() && self.is_close_attempt_active(attempt_id) {
             self.cancel_pending_close(window, cx);
         }
     }
 
     fn remove_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_close = false;
-        self.close_after_draft = false;
-        self.active_close_attempt = None;
-        self.close_editor_in_flight = false;
+        self.close.reset_pending();
         self.lsp.shutdown(cx);
         self.detach_agent_window(window, cx);
         if let Some(workspace) = self
@@ -10168,7 +8607,7 @@ impl Notebook {
             self.remove_window(window, cx);
             return;
         }
-        self.closing = true;
+        self.set_close_prompting(true);
         let choices = facts.choices();
         let labels: Vec<_> = choices.iter().map(|choice| choice.label()).collect();
         let answer = window.prompt(
@@ -10181,7 +8620,7 @@ impl Notebook {
         cx.spawn_in(window, async move |weak, cx| {
             let choice = answer.await.ok().and_then(|index| choices.get(index));
             let _ = weak.update_in(cx, |this, window, cx| {
-                this.closing = false;
+                this.set_close_prompting(false);
                 let will_close =
                     matches!(choice, Some(CloseChoice::Save | CloseChoice::Close { .. }));
                 let live_has_draft = this.has_live_uncommitted_editor_edits(window, cx);
@@ -10216,7 +8655,7 @@ impl Notebook {
                             }),
                         );
                         if !entered.get()
-                            && !this.closing
+                            && !this.is_closing()
                             && this.is_close_attempt_active(attempt_id)
                         {
                             this.cancel_pending_close(window, cx);
@@ -10247,7 +8686,7 @@ impl Notebook {
         }
         // Make editors read-only while the irreversible server-side CloseEditor request is
         // in flight; cancel/error restores writability immediately.
-        self.close_editor_in_flight = true;
+        self.close.begin_closing_editor(attempt_id);
         cx.notify();
         self.remote(
             move |client| request(&client, Request::CloseEditor { discard }),
@@ -10267,7 +8706,10 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         if !self.is_close_attempt_active(attempt_id) {
-            let was_readonly = std::mem::take(&mut self.close_editor_in_flight);
+            let was_readonly = self.close.is_closing_editor();
+            if was_readonly {
+                self.close.reset_pending();
+            }
             if matches!(result, Ok(Reply::Ok)) {
                 // The server detached the old editor while this close attempt was cancelled
                 // (e.g. due to subsequent typing); keep the notebook open with all drafts intact
@@ -10287,7 +8729,7 @@ impl Notebook {
         }
         match result {
             Ok(Reply::Ok) => {
-                self.close_editor_in_flight = false;
+                self.close.finish_closing_editor(attempt_id);
                 self.finish_close(attempt_id, false, window, cx);
             }
             Ok(_) => {
@@ -10319,84 +8761,6 @@ fn recovery_detail(unknown_runs: usize) -> String {
         count => detail.push_str(&format!(" {count} previous runs have unknown outcomes. Check their effects before running them again.")),
     }
     detail
-}
-
-#[derive(Clone, Copy)]
-struct CloseFacts {
-    unsaved: bool,
-    active: bool,
-    queued: usize,
-    disconnected: bool,
-}
-
-enum CloseChoice {
-    Save,
-    Close { discard: bool },
-    Reconnect,
-    Cancel,
-}
-
-impl CloseChoice {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Save => "Save and Close",
-            Self::Close { discard: true } => "Close Without Saving",
-            Self::Close { discard: false } => "Close Notebook",
-            Self::Reconnect => "Reconnect",
-            Self::Cancel => "Keep Open",
-        }
-    }
-}
-
-impl CloseFacts {
-    fn new(state: &Snapshot, local_draft: bool, connected: bool) -> Self {
-        let last_editor = state.lifetime == Lifetime::Editor && state.editor_count <= 1;
-        Self {
-            unsaved: local_draft || last_editor && state.dirty(),
-            active: connected && last_editor && state.active.is_some(),
-            queued: if connected && last_editor {
-                state.pending.len()
-            } else {
-                0
-            },
-            disconnected: !connected,
-        }
-    }
-
-    fn needs_prompt(self) -> bool {
-        self.unsaved || self.active || self.queued > 0 || self.disconnected
-    }
-
-    fn choices(self) -> &'static [CloseChoice] {
-        use CloseChoice::{Cancel, Close, Reconnect, Save};
-        match (self.unsaved, self.disconnected) {
-            (true, true) => &[Reconnect, Close { discard: true }, Cancel],
-            (true, false) => &[Save, Close { discard: true }, Cancel],
-            (false, _) => &[Cancel, Close { discard: false }],
-        }
-    }
-
-    fn detail(self) -> String {
-        let mut facts = Vec::new();
-        if self.unsaved {
-            facts.push("This notebook has unsaved edits.".into());
-        }
-        if self.disconnected {
-            facts.push("Python disconnected. Run status is unknown.".into());
-            if self.unsaved {
-                facts.push("Reconnect to save your edits before closing.".into());
-            }
-        }
-        if self.active {
-            facts.push("Closing stops the active run.".into());
-        }
-        match self.queued {
-            0 => {}
-            1 => facts.push("Closing cancels 1 queued run.".into()),
-            count => facts.push(format!("Closing cancels {count} queued runs.")),
-        }
-        facts.join(" ")
-    }
 }
 
 fn cell_language(kind: CellKind) -> &'static str {
@@ -10503,728 +8867,4 @@ fn editor_key(event: &KeyDownEvent) -> Option<KeyEvent> {
 }
 
 #[cfg(test)]
-pub(crate) fn split_source_at(source: &str, byte_offset: usize) -> (String, String) {
-    let idx = source.floor_char_boundary(byte_offset.min(source.len()));
-    let mut top = &source[..idx];
-    let mut bottom = &source[idx..];
-    if let Some(stripped) = top.strip_suffix('\n') {
-        top = stripped;
-    } else if let Some(stripped) = bottom.strip_prefix('\n') {
-        bottom = stripped;
-    }
-    (top.to_owned(), bottom.to_owned())
-}
-
-#[cfg(test)]
-pub(crate) fn merge_sources_pair(top: &str, bottom: &str) -> String {
-    if top.is_empty() {
-        bottom.to_owned()
-    } else if bottom.is_empty() {
-        top.to_owned()
-    } else {
-        format!("{top}\n{bottom}")
-    }
-}
-
-struct ExportCellSpec {
-    stored: StoredCell,
-    output_range: Option<OutputRange>,
-    inline_outputs: Vec<Output>,
-}
-
-struct ExportSpec {
-    title: String,
-    local_source: Option<PathBuf>,
-    client: Option<Client>,
-    cells: Vec<ExportCellSpec>,
-}
-
-const MANAGED_CELL_META_KEYS: &[&str] = &[
-    "exec_count",
-    "exec_ms",
-    "turbobook_result_actor",
-    "turbobook_result_revision",
-    "turbobook_source_revision",
-    "connection",
-    "into",
-    "collapsed",
-    "output_collapsed",
-];
-
-fn hydrate_export_notebook(spec: ExportSpec, format: ExportFormat) -> Result<ExportNotebook> {
-    let include_outputs = matches!(format, ExportFormat::Ipynb | ExportFormat::Html);
-    if !include_outputs {
-        return Ok(ExportNotebook {
-            cells: spec.cells.into_iter().map(|cell| cell.stored).collect(),
-            ..ExportNotebook::default()
-        });
-    }
-    let mut notebook = ExportNotebook::default();
-    let mut disk_cells: HashMap<String, StoredCell> = HashMap::new();
-    if let Some(src) = spec.local_source.as_deref()
-        && let Ok((disk, _)) = turbobook::storage::read_notebook(src)
-    {
-        notebook.metadata = disk.metadata;
-        notebook.extra = disk.extra;
-        for cell in disk.cells {
-            disk_cells.insert(cell.id.clone(), cell);
-        }
-    }
-    let mut hydrated_cells = Vec::with_capacity(spec.cells.len());
-    for mut cell_spec in spec.cells {
-        let disk_match = disk_cells.remove(&cell_spec.stored.id);
-        if let Some(ref disk_cell) = disk_match {
-            for (k, v) in &disk_cell.meta {
-                if MANAGED_CELL_META_KEYS.contains(&k.as_str()) {
-                    continue;
-                }
-                if k == "ipynb"
-                    && let Some(disk_ipynb) = v.as_object()
-                {
-                    let unmanaged_ipynb: serde_json::Map<String, serde_json::Value> = disk_ipynb
-                        .iter()
-                        .filter(|(key, _)| key.as_str() != "cellView")
-                        .map(|(key, val)| (key.clone(), val.clone()))
-                        .collect();
-                    if !unmanaged_ipynb.is_empty() {
-                        let target = cell_spec
-                            .stored
-                            .meta
-                            .entry("ipynb".to_owned())
-                            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-                        if let Some(obj) = target.as_object_mut() {
-                            for (key, val) in unmanaged_ipynb {
-                                obj.entry(key).or_insert(val);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                cell_spec
-                    .stored
-                    .meta
-                    .entry(k.clone())
-                    .or_insert_with(|| v.clone());
-            }
-            for (k, v) in &disk_cell.extra {
-                cell_spec
-                    .stored
-                    .extra
-                    .entry(k.clone())
-                    .or_insert_with(|| v.clone());
-            }
-        }
-        let outputs = match cell_spec.output_range.as_ref() {
-            // An authoritative session output count of 0 means outputs were cleared:
-            // never fall back to stale disk outputs.
-            Some(range) if range.count == 0 => Vec::new(),
-            Some(range) => {
-                if let Some(client) = spec.client.as_ref() {
-                    let mut fetched = Vec::with_capacity(range.count);
-                    for index in 0..range.count {
-                        fetched.push(client.fetch_output(range, index)?);
-                    }
-                    fetched
-                } else if !cell_spec.inline_outputs.is_empty() {
-                    cell_spec.inline_outputs
-                } else {
-                    bail!(
-                        "Cannot export full cell outputs while disconnected from Python. Reconnect to the session and try exporting again."
-                    );
-                }
-            }
-            None => cell_spec.inline_outputs,
-        };
-        cell_spec.stored.outputs = outputs;
-        hydrated_cells.push(cell_spec.stored);
-    }
-    notebook.cells = hydrated_cells;
-    Ok(notebook)
-}
-
-fn write_export_file(dest: &Path, format: ExportFormat, spec: ExportSpec) -> Result<()> {
-    let title = spec.title.clone();
-    let notebook = hydrate_export_notebook(spec, format)?;
-    match format {
-        ExportFormat::Ipynb => {
-            let bytes = turbobook::ipynb::build_ipynb_bytes(&notebook)?;
-            turbobook::write_atomic(dest, &bytes)?;
-        }
-        ExportFormat::Py => {
-            let text = export_cells_py(&notebook.cells);
-            turbobook::write_atomic(dest, text.as_bytes())?;
-        }
-        ExportFormat::Md => {
-            let text = export_cells_md(&notebook.cells);
-            turbobook::write_atomic(dest, text.as_bytes())?;
-        }
-        ExportFormat::Html => {
-            let text = export_cells_html(&title, &notebook.cells);
-            turbobook::write_atomic(dest, text.as_bytes())?;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn export_cells_py(cells: &[StoredCell]) -> String {
-    let mut out = String::new();
-    for (idx, StoredCell { kind, source, .. }) in cells.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        match kind {
-            CellKind::Code => {
-                out.push_str("# %%\n");
-                out.push_str(source);
-                if !source.ends_with('\n') {
-                    out.push('\n');
-                }
-            }
-            CellKind::Markdown => {
-                out.push_str("# %% [markdown]\n");
-                for line in source.lines() {
-                    if line.is_empty() {
-                        out.push_str("#\n");
-                    } else {
-                        out.push_str("# ");
-                        out.push_str(line);
-                        out.push('\n');
-                    }
-                }
-            }
-            CellKind::Sql => {
-                out.push_str("# %% [sql]\n");
-                for line in source.lines() {
-                    if line.is_empty() {
-                        out.push_str("#\n");
-                    } else {
-                        out.push_str("# ");
-                        out.push_str(line);
-                        out.push('\n');
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-pub(crate) fn export_cells_md(cells: &[StoredCell]) -> String {
-    let mut out = String::new();
-    for (idx, StoredCell { kind, source, .. }) in cells.iter().enumerate() {
-        if idx > 0 {
-            out.push_str("\n\n");
-        }
-        match kind {
-            CellKind::Markdown => out.push_str(source.trim_end()),
-            CellKind::Code => {
-                out.push_str("```python\n");
-                out.push_str(source.trim_end());
-                out.push_str("\n```");
-            }
-            CellKind::Sql => {
-                out.push_str("```sql\n");
-                out.push_str(source.trim_end());
-                out.push_str("\n```");
-            }
-        }
-    }
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    out
-}
-
-fn escape_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn render_inline_markdown_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix('`')
-            && let Some(end) = after.find('`')
-        {
-            out.push_str("<code>");
-            out.push_str(&escape_html(&after[..end]));
-            out.push_str("</code>");
-            rest = &after[end + 1..];
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix("**")
-            && let Some(end) = after.find("**")
-            && end > 0
-        {
-            out.push_str("<strong>");
-            out.push_str(&render_inline_markdown_html(&after[..end]));
-            out.push_str("</strong>");
-            rest = &after[end + 2..];
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix('*')
-            && !after.starts_with('*')
-            && let Some(end) = after.find('*')
-            && end > 0
-        {
-            out.push_str("<em>");
-            out.push_str(&render_inline_markdown_html(&after[..end]));
-            out.push_str("</em>");
-            rest = &after[end + 1..];
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix('[')
-            && let Some(mid) = after.find("](")
-            && let Some(close) = after[mid + 2..].find(')')
-        {
-            let label = &after[..mid];
-            let url = after[mid + 2..mid + 2 + close].trim();
-            let is_external_http = url.starts_with("https://") || url.starts_with("http://");
-            let safe_url = !url.chars().any(char::is_control)
-                && !url.contains('\\')
-                && !url.starts_with("//")
-                && (is_external_http
-                    || url.starts_with("mailto:")
-                    || url.starts_with('#')
-                    || (!url.is_empty() && !url.contains(':')));
-            if safe_url {
-                out.push_str("<a href=\"");
-                out.push_str(&escape_html(url));
-                if is_external_http {
-                    out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
-                } else {
-                    out.push_str("\" rel=\"noopener noreferrer\">");
-                }
-                out.push_str(&escape_html(label));
-                out.push_str("</a>");
-                rest = &after[mid + 2 + close + 1..];
-                continue;
-            }
-        }
-        let ch = rest.chars().next().unwrap();
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-        rest = &rest[ch.len_utf8()..];
-    }
-    out
-}
-
-fn render_markdown_html(source: &str) -> String {
-    let mut out = String::new();
-    let lines: Vec<&str> = source.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            i += 1;
-            continue;
-        }
-        if let Some(fence_rest) = trimmed.strip_prefix("```") {
-            let lang = fence_rest.trim();
-            i += 1;
-            let mut code = String::new();
-            while i < lines.len() && !lines[i].trim().starts_with("```") {
-                if !code.is_empty() {
-                    code.push('\n');
-                }
-                code.push_str(lines[i]);
-                i += 1;
-            }
-            if i < lines.len() {
-                i += 1;
-            }
-            if lang.is_empty() {
-                out.push_str("<pre><code>");
-            } else {
-                out.push_str("<pre><code class=\"language-");
-                out.push_str(&escape_html(lang));
-                out.push_str("\">");
-            }
-            out.push_str(&escape_html(&code));
-            out.push_str("</code></pre>\n");
-            continue;
-        }
-        if matches!(trimmed, "---" | "***" | "___") {
-            out.push_str("<hr>\n");
-            i += 1;
-            continue;
-        }
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
-            let text = trimmed[hashes + 1..].trim();
-            out.push_str(&format!(
-                "<h{hashes}>{}</h{hashes}>\n",
-                render_inline_markdown_html(text)
-            ));
-            i += 1;
-            continue;
-        }
-        if trimmed.starts_with("> ") || trimmed == ">" {
-            out.push_str("<blockquote><p>");
-            let mut first = true;
-            while i < lines.len() {
-                let t = lines[i].trim();
-                let Some(content) = t.strip_prefix("> ").or_else(|| (t == ">").then_some(""))
-                else {
-                    break;
-                };
-                if !first {
-                    out.push_str("<br>");
-                }
-                out.push_str(&render_inline_markdown_html(content));
-                first = false;
-                i += 1;
-            }
-            out.push_str("</p></blockquote>\n");
-            continue;
-        }
-        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
-            out.push_str("<ul>\n");
-            while i < lines.len() {
-                let t = lines[i].trim();
-                let Some(item) = t
-                    .strip_prefix("- ")
-                    .or_else(|| t.strip_prefix("* "))
-                    .or_else(|| t.strip_prefix("+ "))
-                else {
-                    break;
-                };
-                out.push_str("<li>");
-                out.push_str(&render_inline_markdown_html(item));
-                out.push_str("</li>\n");
-                i += 1;
-            }
-            out.push_str("</ul>\n");
-            continue;
-        }
-        fn ordered_item(s: &str) -> Option<&str> {
-            let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if digits > 0 && s[digits..].starts_with(". ") {
-                Some(&s[digits + 2..])
-            } else {
-                None
-            }
-        }
-        if ordered_item(trimmed).is_some() {
-            out.push_str("<ol>\n");
-            while i < lines.len() {
-                let Some(item) = ordered_item(lines[i].trim()) else {
-                    break;
-                };
-                out.push_str("<li>");
-                out.push_str(&render_inline_markdown_html(item));
-                out.push_str("</li>\n");
-                i += 1;
-            }
-            out.push_str("</ol>\n");
-            continue;
-        }
-        out.push_str("<p>");
-        let mut first = true;
-        while i < lines.len() {
-            let t = lines[i].trim();
-            if t.is_empty()
-                || t.starts_with("```")
-                || t.starts_with("> ")
-                || t.starts_with("- ")
-                || t.starts_with("* ")
-                || t.starts_with("+ ")
-                || ordered_item(t).is_some()
-                || matches!(t, "---" | "***" | "___")
-                || {
-                    let h = t.bytes().take_while(|&b| b == b'#').count();
-                    (1..=6).contains(&h) && t.as_bytes().get(h) == Some(&b' ')
-                }
-            {
-                break;
-            }
-            if !first {
-                out.push_str("<br>");
-            }
-            out.push_str(&render_inline_markdown_html(t));
-            first = false;
-            i += 1;
-        }
-        out.push_str("</p>\n");
-    }
-    out
-}
-
-fn render_output_html(output: &Output) -> String {
-    if let Some(widget_json) = output.data.get("application/vnd.turbobook.widget+json")
-        && let Some(spec) = crate::widgets::WidgetSpec::parse(widget_json)
-    {
-        return format!(
-            "<div class=\"out widget\">{}</div>\n",
-            escape_html(&spec.plain_summary())
-        );
-    }
-    if let Some(table_json) = output.data.get("application/vnd.turbobook.table+json")
-        && let Some(preview) = crate::output::Preview::parse(table_json)
-    {
-        let mut html = String::from("<div class=\"out table-wrap\"><table><thead><tr>");
-        for col in &preview.columns {
-            html.push_str("<th>");
-            html.push_str(&escape_html(&col.name));
-            html.push_str("</th>");
-        }
-        html.push_str("</tr></thead><tbody>");
-        for (row_ix, row) in preview.rows.iter().enumerate() {
-            html.push_str("<tr>");
-            for (col_ix, cell) in row.iter().enumerate() {
-                let shown = preview
-                    .columns
-                    .get(col_ix)
-                    .map(|c| c.display(row_ix, cell))
-                    .unwrap_or_else(|| cell.clone());
-                html.push_str("<td>");
-                html.push_str(&escape_html(shown.as_ref()));
-                html.push_str("</td>");
-            }
-            html.push_str("</tr>");
-        }
-        html.push_str("</tbody></table>");
-        let caption = preview.caption();
-        if !caption.is_empty() {
-            html.push_str("<div class=\"out-caption\">");
-            html.push_str(&escape_html(&caption));
-            html.push_str("</div>");
-        }
-        html.push_str("</div>\n");
-        return html;
-    }
-    if let Some(png_b64) = output.data.get("image/png") {
-        let cleaned: String = png_b64
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        if !cleaned.is_empty() {
-            return format!(
-                "<div class=\"out image\"><img src=\"data:image/png;base64,{}\" alt=\"Cell output image\"></div>\n",
-                escape_html(&cleaned)
-            );
-        }
-    }
-    if let Some(svg) = output.data.get("image/svg+xml")
-        && !svg.trim().is_empty()
-    {
-        let encoded = BASE64_STANDARD.encode(svg.as_bytes());
-        return format!(
-            "<div class=\"out image\"><img src=\"data:image/svg+xml;base64,{encoded}\" alt=\"Cell output SVG\"></div>\n"
-        );
-    }
-    if let Some(md) = output.data.get("text/markdown")
-        && !md.trim().is_empty()
-    {
-        return format!("<div class=\"out md\">{}</div>\n", render_markdown_html(md));
-    }
-    if let Some(latex) = output.data.get("text/latex")
-        && !latex.trim().is_empty()
-    {
-        return format!("<pre class=\"out latex\">{}</pre>\n", escape_html(latex));
-    }
-    if let Some(json_str) = output.data.get("application/json") {
-        let pretty = serde_json::from_str::<serde_json::Value>(json_str)
-            .ok()
-            .and_then(|v| serde_json::to_string_pretty(&v).ok())
-            .unwrap_or_else(|| json_str.clone());
-        return format!("<pre class=\"out json\">{}</pre>\n", escape_html(&pretty));
-    }
-    if output.kind == "error" || !output.traceback.is_empty() || output.ename.is_some() {
-        let text = if !output.traceback.is_empty() {
-            crate::output::strip_ansi(&output.traceback.concat())
-        } else if let (Some(name), Some(val)) = (&output.ename, &output.evalue) {
-            format!("{name}: {val}")
-        } else {
-            output
-                .ename
-                .clone()
-                .or_else(|| output.text.clone())
-                .unwrap_or_else(|| "Error".into())
-        };
-        return format!("<pre class=\"out error\">{}</pre>\n", escape_html(&text));
-    }
-    let text = output
-        .text
-        .as_deref()
-        .or_else(|| output.data.get("text/plain").map(String::as_str))
-        .unwrap_or_default();
-    if text.is_empty() {
-        return String::new();
-    }
-    let clean = crate::output::strip_ansi(text);
-    let class = match (output.kind.as_str(), output.name.as_deref()) {
-        ("stderr", _) | ("stream", Some("stderr")) => "out stream stderr",
-        ("stdout", _) | ("stream", Some("stdout")) => "out stream stdout",
-        _ => "out text",
-    };
-    format!("<pre class=\"{class}\">{}</pre>\n", escape_html(&clean))
-}
-
-pub(crate) fn export_cells_html(title: &str, cells: &[StoredCell]) -> String {
-    let mut body = String::new();
-    for cell in cells {
-        match cell.kind {
-            CellKind::Markdown => {
-                body.push_str("<section class=\"cell md\"><div class=\"md-body\">\n");
-                body.push_str(&render_markdown_html(&cell.source));
-                body.push_str("</div></section>\n");
-            }
-            CellKind::Code | CellKind::Sql => {
-                let is_sql = cell.kind == CellKind::Sql;
-                let class = if is_sql { "cell code sql" } else { "cell code" };
-                body.push_str(&format!("<section class=\"{class}\">"));
-                let mut meta_parts = Vec::new();
-                if let Some(count) = cell.exec_count() {
-                    meta_parts.push(format!("[{count}]"));
-                }
-                if is_sql {
-                    meta_parts.push("SQL".into());
-                    if let Some(conn) = cell.sql_connection() {
-                        meta_parts.push(format!("connection: {conn}"));
-                    }
-                    if let Some(into) = cell.sql_into() {
-                        meta_parts.push(format!("into: {into}"));
-                    }
-                }
-                if !meta_parts.is_empty() {
-                    body.push_str("<div class=\"cell-meta\">");
-                    body.push_str(&escape_html(&meta_parts.join(" · ")));
-                    body.push_str("</div>");
-                }
-                body.push_str("<pre class=\"source\"><code>");
-                body.push_str(&escape_html(&cell.source));
-                body.push_str("</code></pre>");
-                if !cell.outputs.is_empty() {
-                    let is_stale_output = cell
-                        .result_revision()
-                        .is_some_and(|res_rev| res_rev != cell.source_revision());
-                    let mut rendered_outputs = String::new();
-                    for out in &cell.outputs {
-                        rendered_outputs.push_str(&render_output_html(out));
-                    }
-                    if !rendered_outputs.is_empty() {
-                        if is_stale_output {
-                            body.push_str("<div class=\"outputs stale\">\n");
-                            body.push_str("<div class=\"stale-warning\" role=\"note\">Stale output: cell source was edited after this output was produced.</div>\n");
-                        } else {
-                            body.push_str("<div class=\"outputs\">\n");
-                        }
-                        body.push_str(&rendered_outputs);
-                        body.push_str("</div>");
-                    }
-                }
-                body.push_str("</section>\n");
-            }
-        }
-    }
-    format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">\n<title>{}</title>\n<style>body{{font-family:-apple-system,system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1.5rem;color:#1f1f22;background:#fff;line-height:1.55}}.cell{{margin:0 0 14px;border:1px solid rgba(0,0,0,.1);border-radius:0}}.cell-meta{{padding:6px 12px;font:11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#666;border-bottom:1px solid rgba(0,0,0,.08);background:#f2f2f4}}pre{{margin:0;padding:12px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}.cell.code>.source{{background:#f7f7f8}}.md-body{{padding:12px 16px}}.md-body h1,.md-body h2,.md-body h3{{margin:.6em 0 .35em}}.md-body p{{margin:.45em 0}}.md-body code{{background:#f2f2f4;padding:1px 4px;font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}}.md-body pre{{background:#f7f7f8;border:1px solid rgba(0,0,0,.08);margin:.5em 0}}.md-body blockquote{{margin:.5em 0;padding-left:12px;border-left:3px solid rgba(0,0,0,.18);color:#555}}.outputs{{border-top:1px solid rgba(0,0,0,.08);background:#fff}}.stale-warning{{padding:6px 12px;font:11.5px/1.35 -apple-system,system-ui,sans-serif;color:#8a4b00;background:#fff8e6;border-bottom:1px solid rgba(138,75,0,.18)}}.out{{padding:10px 12px;border-top:1px solid rgba(0,0,0,.05)}}.out:first-child{{border-top:none}}.out.stderr{{color:#8a4b00;background:#fffaf0}}.out.error{{color:#a81c1c;background:#fff5f5}}.out.image img{{max-width:100%;height:auto;display:block}}.out.table-wrap{{overflow:auto}}.out.table-wrap table{{border-collapse:collapse;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;width:100%}}.out.table-wrap th,.out.table-wrap td{{border:1px solid rgba(0,0,0,.1);padding:4px 8px;text-align:left}}.out.table-wrap th{{background:#f5f5f7}}.out-caption{{font-size:11px;color:#666;margin-top:6px}}.out.widget{{font-size:12.5px;color:#333;background:#f9f9fb}}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
-        escape_html(title)
-    )
-}
-
-#[cfg(test)]
 pub(crate) mod tests;
-
-#[cfg(test)]
-mod m5_m8_tests {
-    use super::*;
-    use gpui_kit::TestAppContext;
-    use std::{cell::Cell as Counter, rc::Rc};
-
-    #[gpui_kit::test]
-    fn streaming_burst_into_capped_transcript_skips_notebook_notify(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let window = cx.add_window(|w, cx| {
-            let mut book = Notebook::unconnected(None, cx);
-            book.receive(tests::state(1, "x = 1"), w, cx);
-            book.enter_now("cell", true, false, w, cx);
-            book
-        });
-        cx.run_until_parked();
-
-        let owner = OutputOwner::Run { id: "run-1".into() };
-        let token_1 = Arc::new(());
-        window
-            .update(cx, |book, w, cx| {
-                let entry = book.outputs.entry(owner.clone()).or_default();
-                entry.pending = Some(token_1.clone());
-                let initial = (0..15).map(|i| format!("line {i}\n")).collect::<String>();
-                book.complete_output(
-                    &owner,
-                    &token_1,
-                    Ok(vec![PresentedOutput::Stream(
-                        StreamChannel::Stdout,
-                        initial.into(),
-                    )]),
-                    w,
-                    cx,
-                );
-            })
-            .unwrap();
-        cx.run_until_parked();
-
-        let notify_count = Rc::new(Counter::new(0));
-        let _obs = window
-            .update(cx, |_, _, cx| {
-                let count = notify_count.clone();
-                let entity = cx.entity();
-                App::observe(cx, &entity, move |_, _| count.set(count.get() + 1))
-            })
-            .unwrap();
-
-        let token_2 = Arc::new(());
-        window
-            .update(cx, |book, w, cx| {
-                let entry = book.outputs.get_mut(&owner).unwrap();
-                entry.pending = Some(token_2.clone());
-                book.complete_output(
-                    &owner,
-                    &token_2,
-                    Ok(vec![PresentedOutput::Stream(
-                        StreamChannel::Stdout,
-                        "burst line 16\nburst line 17\n".into(),
-                    )]),
-                    w,
-                    cx,
-                );
-            })
-            .unwrap();
-
-        assert_eq!(
-            notify_count.get(),
-            0,
-            "streaming burst into an already-capped TranscriptPane must not invalidate Notebook"
-        );
-        window
-            .update(cx, |book, _, _| {
-                let copied = book
-                    .copy_cell_output_text(&OutputRange {
-                        owner: owner.clone(),
-                        count: 2,
-                    })
-                    .unwrap();
-                assert!(copied.contains("burst line 17"));
-            })
-            .unwrap();
-    }
-}

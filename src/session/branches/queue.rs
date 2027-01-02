@@ -55,7 +55,7 @@ impl Branch {
         self.waiting = false;
         drop(self.lease.take());
         let path = self.dir.join(format!("{}.lease", config.id));
-        let _lock = storage::lock(&self.dir.join("queue.lock"))?;
+        let _lock = storage::lock_guard(&self.dir.join("queue.lock"))?;
         let queue = self.queue()?;
         storage::remove(&path)?;
         storage::write_json(&self.dir.join("queue.json"), &queue)?;
@@ -92,7 +92,7 @@ impl Branch {
         }
         let lock_path = self.dir.join("queue.lock");
         let _lock = match deadline {
-            Some(d) if !reserve => match storage::lock_with_deadline(&lock_path, d) {
+            Some(d) if !reserve => match storage::lock_guard_with_deadline(&lock_path, d) {
                 Ok(lock) => lock,
                 Err(error)
                     if error
@@ -104,8 +104,8 @@ impl Branch {
                 }
                 Err(error) => return Err(error),
             },
-            Some(d) => storage::lock_with_deadline(&lock_path, d)?,
-            None => storage::lock(&lock_path)?,
+            Some(d) => storage::lock_guard_with_deadline(&lock_path, d)?,
+            None => storage::lock_guard(&lock_path)?,
         };
         let mut queue = self.queue()?;
         let ticket = Ticket {
@@ -114,7 +114,7 @@ impl Branch {
         };
         if reserve {
             if self.lease.is_none() {
-                let lease = storage::lock(&path)?;
+                let lease = storage::lock_guard(&path)?;
                 queue.push(ticket.clone());
                 storage::write_json(&self.dir.join("queue.json"), &queue)?;
                 self.lease = Some(lease);

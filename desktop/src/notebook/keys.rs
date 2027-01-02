@@ -3,6 +3,13 @@
 use super::*;
 use turbobook::protocol::{BlockAction, Cursor, Outcome};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingChord {
+    Delete,
+    Yank,
+    Fold,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Destination {
     Stay,
@@ -22,12 +29,12 @@ pub(crate) struct Overlay {
     pub scroll: gpui_kit::ScrollHandle,
 }
 
-struct PendingBlock {
-    cursor: Cursor,
-    selection: Vec<String>,
-    previous: String,
-    row: usize,
-    focus: Option<FocusHandle>,
+pub(super) struct PendingBlock {
+    pub(super) cursor: Cursor,
+    pub(super) selection: Vec<String>,
+    pub(super) previous: String,
+    pub(super) row: usize,
+    pub(super) focus: Option<FocusHandle>,
 }
 
 #[derive(Default)]
@@ -36,9 +43,10 @@ pub(crate) struct Controls {
     pub compact: HashSet<String>,
     pub latest: Option<String>,
     pub overlay: Option<Overlay>,
-    block: Option<PendingBlock>,
+    pub(super) block: Option<PendingBlock>,
     pub advance: usize,
     pub reading: Option<Pixels>,
+    pub(crate) pending_chord: Option<PendingChord>,
     layout: Option<LayoutAnchor>,
     #[cfg(feature = "scroll-benchmark")]
     pub(super) benchmark_started: bool,
@@ -69,9 +77,7 @@ impl Notebook {
     }
 
     pub(crate) fn cancel_cell_keys(&mut self) {
-        self.pending_delete = false;
-        self.pending_yank = false;
-        self.pending_fold = false;
+        self.clear_pending_chord();
         self.controls.anchor = None;
         self.controls.advance = 0;
     }
@@ -175,23 +181,6 @@ impl Notebook {
             window,
             cx,
         );
-    }
-
-    #[cfg(test)]
-    pub(super) fn arm_pending_block_for_test(
-        &mut self,
-        cursor: Cursor,
-        previous: String,
-        focus: Option<FocusHandle>,
-    ) {
-        self.publishing = true;
-        self.controls.block = Some(PendingBlock {
-            cursor,
-            selection: Vec::new(),
-            previous,
-            row: 0,
-            focus,
-        });
     }
 
     pub(super) fn finish_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {

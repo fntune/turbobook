@@ -35,35 +35,6 @@ pub(crate) struct ReceivedFrame {
     pub subscription_epoch: u64,
 }
 
-impl ReceivedFrame {
-    #[cfg(test)]
-    pub(crate) fn new(frame: StreamFrame) -> Self {
-        Self {
-            frame,
-            reconnected: false,
-            subscription_epoch: next_subscription_epoch(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reconnected(frame: StreamFrame) -> Self {
-        Self {
-            frame,
-            reconnected: true,
-            subscription_epoch: next_subscription_epoch(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reconnected_at_epoch(frame: StreamFrame, subscription_epoch: u64) -> Self {
-        Self {
-            frame,
-            reconnected: true,
-            subscription_epoch,
-        }
-    }
-}
-
 struct AttachmentState {
     attachment: Option<Attachment>,
     /// Monotonic reader ID currently owned by `Connection`.
@@ -71,6 +42,8 @@ struct AttachmentState {
     active_reader_id: Option<u64>,
     /// True while a single thread holds exclusive ownership of SSH `reattach_as`.
     reattaching: bool,
+    /// True while an asynchronous background follow-up is ensuring attachment liveness.
+    sync_in_flight: bool,
 }
 
 struct AttachmentCoordinator {
@@ -85,6 +58,7 @@ impl AttachmentCoordinator {
                 attachment: Some(attachment),
                 active_reader_id: Some(active_reader_id),
                 reattaching: false,
+                sync_in_flight: false,
             }),
             changed: Condvar::new(),
         }
@@ -218,12 +192,49 @@ impl AttachmentCoordinator {
         }
     }
 
-    fn activate_reader(&self, next_reader_id: u64) -> bool {
+    fn activate_reader(&self, next_reader_id: u64, reattach_editor_on_reconnect: bool) -> bool {
         let mut state = self.state.lock().expect("attachment coordinator lock");
         state.active_reader_id = Some(next_reader_id);
-        let needs_sync = state.reattaching || state.attachment.is_none();
+        let needs_sync = reattach_editor_on_reconnect
+            && (state.reattaching || state.attachment.is_none())
+            && !state.sync_in_flight;
+        if needs_sync {
+            state.sync_in_flight = true;
+        }
         self.changed.notify_all();
         needs_sync
+    }
+
+    fn finish_background_sync(&self) {
+        let mut state = self.state.lock().expect("attachment coordinator lock");
+        state.sync_in_flight = false;
+        self.changed.notify_all();
+    }
+
+    fn run_background_attachment_sync(&self, client: &Client) {
+        struct ClearOnExit<'a>(&'a AttachmentCoordinator);
+        impl Drop for ClearOnExit<'_> {
+            fn drop(&mut self) {
+                self.0.finish_background_sync();
+            }
+        }
+        let guard = ClearOnExit(self);
+        loop {
+            if self.ensure_attachment_live(client).is_err() {
+                break;
+            }
+            // Clear `sync_in_flight` atomically under the same lock only once the live
+            // connection holds an attachment and no concurrent reattach is in flight.
+            let mut state = self.state.lock().expect("attachment coordinator lock");
+            if state.active_reader_id.is_none()
+                || (state.attachment.is_some() && !state.reattaching)
+            {
+                state.sync_in_flight = false;
+                self.changed.notify_all();
+                std::mem::forget(guard);
+                return;
+            }
+        }
     }
 
     fn close_connection(&self) -> Option<Attachment> {
@@ -232,15 +243,6 @@ impl AttachmentCoordinator {
         let old = state.attachment.take();
         self.changed.notify_all();
         old
-    }
-
-    #[cfg(test)]
-    fn has_live_attachment(&self) -> bool {
-        self.state
-            .lock()
-            .expect("attachment coordinator lock")
-            .attachment
-            .is_some()
     }
 }
 
@@ -290,22 +292,6 @@ impl FreshSubscription {
             first_frame: Some(first_frame),
             frames: Some(frames),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_first_frame_for_test(&mut self) -> ReceivedFrame {
-        self.first_frame
-            .take()
-            .expect("fresh subscription missing first frame")
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_frames_for_test(
-        &mut self,
-    ) -> async_channel::Receiver<Result<ReceivedFrame>> {
-        self.frames
-            .take()
-            .expect("fresh subscription missing frame receiver")
     }
 }
 
@@ -460,13 +446,6 @@ impl Connection {
         Self::from_client_with_reattach_policy(client, reattach_editor_on_reconnect)
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_client_with_ssh_reattach_for_test(
-        client: Client,
-    ) -> Result<(Self, async_channel::Receiver<Result<ReceivedFrame>>)> {
-        Self::from_client_with_reattach_policy(client, true)
-    }
-
     fn from_client_with_reattach_policy(
         client: Client,
         reattach_editor_on_reconnect: bool,
@@ -523,19 +502,13 @@ impl Connection {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn open_fresh_subscription(&self) -> Result<FreshSubscription> {
-        self.fresh_subscription_starter().open()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_live_attachment_for_test(&self) -> bool {
-        self.coordinator.has_live_attachment()
-    }
-
     /// Replace ONLY the subscription reader handle on this connection, cleanly retiring
     /// the previous subscription socket while keeping the existing `Attachment`, `actor`
     /// identity, and `Client` completely intact.
+    ///
+    /// Runs on the GPUI main thread and MUST NEVER block on SSH reattachment or condvar waits;
+    /// if the retired SSH reader was mid-reattach at handoff time, attachment liveness is
+    /// verified asynchronously on a background thread.
     pub(crate) fn install_fresh_subscription(
         &mut self,
         mut fresh: FreshSubscription,
@@ -543,13 +516,24 @@ impl Connection {
         ReceivedFrame,
         async_channel::Receiver<Result<ReceivedFrame>>,
     ) {
-        let needs_attachment_sync = self.coordinator.activate_reader(fresh.reader_id);
+        let needs_attachment_sync = self
+            .coordinator
+            .activate_reader(fresh.reader_id, self.reattach_editor_on_reconnect);
         if let Some(next_reader) = fresh.reader.take() {
             let old_reader = std::mem::replace(&mut self.reader, next_reader);
             close_reader(&old_reader);
         }
-        if self.reattach_editor_on_reconnect && needs_attachment_sync {
-            let _ = self.coordinator.ensure_attachment_live(&self.client);
+        if needs_attachment_sync {
+            let coordinator = Arc::clone(&self.coordinator);
+            let client = self.client.clone();
+            let spawned = thread::Builder::new()
+                .name("notebook-attachment-sync".into())
+                .spawn(move || {
+                    coordinator.run_background_attachment_sync(&client);
+                });
+            if spawned.is_err() {
+                self.coordinator.finish_background_sync();
+            }
         }
         (
             fresh
@@ -729,373 +713,79 @@ pub(crate) fn explain(action: turbobook::feedback::Action, error: &anyhow::Error
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fixtures::sample_projection;
+    use std::collections::HashSet;
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicUsize;
+    use turbobook::protocol::Draft;
 
-    #[test]
-    fn reconnect_limiter_blocks_rapid_loops_but_allows_spaced_recoveries() {
-        let mut limiter = ReconnectLimiter::new();
-        let t0 = std::time::Instant::now();
-        assert!(limiter.allow(t0));
-        assert!(limiter.allow(t0 + std::time::Duration::from_millis(100)));
-        assert!(limiter.allow(t0 + std::time::Duration::from_millis(200)));
-        assert!(!limiter.allow(t0 + std::time::Duration::from_millis(300)));
-        assert!(limiter.allow(t0 + RECONNECT_BURST_WINDOW + std::time::Duration::from_millis(10)));
+    fn has_live_attachment(conn: &Connection) -> bool {
+        conn.coordinator
+            .state
+            .lock()
+            .expect("attachment coordinator lock")
+            .attachment
+            .is_some()
     }
 
-    #[test]
-    fn next_received_frame_tags_only_first_frame_after_reconnect() {
-        use std::path::PathBuf;
-        use turbobook::protocol::{Projection, SessionState};
-
-        let make_projection = |seq: u64| {
-            StreamFrame::Projection(Box::new(Projection {
-                cursor: Cursor {
-                    session: "sess-1".into(),
-                    sequence: seq,
-                },
-                state: SessionState {
-                    path: None,
-                    python: PathBuf::from("python3"),
-                    lifetime: Lifetime::Editor,
-                    revision: 1,
-                    saved_revision: 1,
-                    drafts: Vec::new(),
-                    editor_count: 1,
-                    active: None,
-                    pending: Vec::new(),
-                    pause: None,
-                    unknown_runs: Vec::new(),
-                    recovery_available: false,
-                    recovered_drafts: Vec::new(),
-                    backend: Default::default(),
-                    kernel_pid: None,
-                    kernel_rss_bytes: None,
-                    python_version: None,
-                    vars_generation: 0,
-                    stdin_prompt: None,
-                    drive: None,
-                    draft_generation: 0,
-                    kernel_generation: 0,
-                    drive_sync_in_flight: false,
-                    drive_sync_operation_id: None,
-                    last_drive_pull_outcome: None,
-                },
-                cells: Vec::new(),
-                runs: Vec::new(),
-            }))
-        };
-
-        let mut cursor = None;
-        let mut resumed = false;
-
-        // 1. Initial connect snapshot is NOT marked reconnected.
-        let initial = next_received_frame(make_projection(1), &mut cursor, &mut resumed, 10);
-        assert!(!initial.reconnected);
-        assert_eq!(initial.subscription_epoch, 10);
-        assert_eq!(cursor.as_ref().map(|c| c.sequence), Some(1));
-
-        // 2. Ordinary mid-stream snapshot is NOT marked reconnected.
-        let ordinary = next_received_frame(make_projection(2), &mut cursor, &mut resumed, 10);
-        assert!(!ordinary.reconnected);
-        assert_eq!(ordinary.subscription_epoch, 10);
-        assert_eq!(cursor.as_ref().map(|c| c.sequence), Some(2));
-
-        // 3. Automatic subscription reconnect delivering a full snapshot IS tagged
-        //    `reconnected = true` on that first frame, carries the new epoch, and clears `resumed`.
-        resumed = true;
-        let after_reconnect =
-            next_received_frame(make_projection(5), &mut cursor, &mut resumed, 11);
-        assert!(after_reconnect.reconnected);
-        assert_eq!(after_reconnect.subscription_epoch, 11);
-        assert!(!resumed);
-        assert_eq!(cursor.as_ref().map(|c| c.sequence), Some(5));
-
-        let subsequent = next_received_frame(make_projection(6), &mut cursor, &mut resumed, 11);
-        assert!(!subsequent.reconnected);
-        assert_eq!(subsequent.subscription_epoch, 11);
-        assert_eq!(cursor.as_ref().map(|c| c.sequence), Some(6));
-    }
-
-    #[test]
-    fn open_fresh_subscription_keeps_actor_attachment_and_leaves_old_reader_intact_on_failure() {
-        use std::io::{BufRead as _, BufReader, Write as _};
-        use std::os::unix::net::UnixListener;
-        use std::path::PathBuf;
-        use std::sync::atomic::AtomicUsize;
-        use turbobook::protocol::{Projection, SessionState};
-
-        let dir = tempfile::tempdir().unwrap();
-        let session_id = "0123456789abcdef0123456789abcdef";
-        let sock_path = dir.path().join(format!("{session_id}.sock"));
-        let listener = UnixListener::bind(&sock_path).unwrap();
-
-        let attach_count = Arc::new(AtomicUsize::new(0));
-        let subscribe_count = Arc::new(AtomicUsize::new(0));
-        let subscribe_actors = Arc::new(Mutex::new(Vec::<String>::new()));
-        let (old_stream_tx, old_stream_rx) = std::sync::mpsc::channel::<String>();
-        let old_stream_rx = Arc::new(Mutex::new(Some(old_stream_rx)));
-
-        let attach_count_srv = Arc::clone(&attach_count);
-        let subscribe_count_srv = Arc::clone(&subscribe_count);
-        let subscribe_actors_srv = Arc::clone(&subscribe_actors);
-        let old_stream_rx_srv = Arc::clone(&old_stream_rx);
-
-        let make_projection = |seq: u64| {
-            StreamFrame::Projection(Box::new(Projection {
-                cursor: Cursor {
-                    session: session_id.into(),
-                    sequence: seq,
-                },
-                state: SessionState {
-                    path: None,
-                    python: PathBuf::from("python3"),
-                    lifetime: Lifetime::Editor,
-                    revision: seq,
-                    saved_revision: 1,
-                    drafts: Vec::new(),
-                    editor_count: 1,
-                    active: None,
-                    pending: Vec::new(),
-                    pause: None,
-                    unknown_runs: Vec::new(),
-                    recovery_available: false,
-                    recovered_drafts: Vec::new(),
-                    backend: Default::default(),
-                    kernel_pid: None,
-                    kernel_rss_bytes: None,
-                    python_version: None,
-                    vars_generation: 0,
-                    stdin_prompt: None,
-                    drive: None,
-                    draft_generation: 0,
-                    kernel_generation: 0,
-                    drive_sync_in_flight: false,
-                    drive_sync_operation_id: None,
-                    last_drive_pull_outcome: None,
-                },
-                cells: Vec::new(),
-                runs: Vec::new(),
-            }))
-        };
-
-        let server = thread::spawn(move || {
-            let mut keep_alive = Vec::new();
-            for incoming in listener.incoming() {
-                let Ok(stream) = incoming else { break };
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    continue;
-                }
-                let env: serde_json::Value = serde_json::from_str(&line).unwrap();
-                let actor = env["actor"].as_str().unwrap_or_default().to_owned();
-                let req_kind = env["request"]["command"]
-                    .as_str()
-                    .or_else(|| env["request"].as_str())
-                    .unwrap_or_default();
-                let mut stream = reader.into_inner();
-                match req_kind {
-                    "attach_as" => {
-                        attach_count_srv.fetch_add(1, Ordering::SeqCst);
-                        let reply = serde_json::to_string(&Reply::Ok).unwrap();
-                        writeln!(stream, "{reply}").unwrap();
-                        stream.flush().unwrap();
-                        // Hold attachment socket open until server thread ends.
-                        keep_alive.push(stream);
-                    }
-                    "subscribe" => {
-                        let n = subscribe_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
-                        subscribe_actors_srv.lock().unwrap().push(actor);
-                        match n {
-                            1 => {
-                                // Initial subscription: send Projection(seq=1), then wait on channel
-                                // to send a Change(seq=2) AFTER a failed fresh-subscription attempt.
-                                let proj = serde_json::to_string(&make_projection(1)).unwrap();
-                                writeln!(stream, "{proj}").unwrap();
-                                stream.flush().unwrap();
-                                let rx = old_stream_rx_srv.lock().unwrap().take().unwrap();
-                                thread::spawn(move || {
-                                    while let Ok(msg) = rx.recv() {
-                                        if writeln!(stream, "{msg}").is_err() {
-                                            break;
-                                        }
-                                        let _ = stream.flush();
-                                    }
-                                });
-                            }
-                            2 => {
-                                // Second subscribe (attempt #1 of open_fresh_subscription):
-                                // close immediately BEFORE sending a Projection -> MUST fail
-                                // without retiring reader #1!
-                                drop(stream);
-                            }
-                            3 => {
-                                // Third subscribe (attempt #2 of open_fresh_subscription):
-                                // send a complete Projection(seq=5), then stay open!
-                                let proj = serde_json::to_string(&make_projection(5)).unwrap();
-                                writeln!(stream, "{proj}").unwrap();
-                                stream.flush().unwrap();
-                                keep_alive.push(stream);
-                            }
-                            _ => break,
-                        }
-                    }
-                    "stop" => {
-                        let reply = serde_json::to_string(&Reply::Ok).unwrap();
-                        let _ = writeln!(stream, "{reply}");
-                        let _ = stream.flush();
-                        break;
-                    }
-                    _ => {
-                        let reply = serde_json::to_string(&Reply::Ok).unwrap();
-                        let _ = writeln!(stream, "{reply}");
-                        let _ = stream.flush();
-                    }
-                }
+    fn wait_for_live_attachment(conn: &Connection, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = conn
+            .coordinator
+            .state
+            .lock()
+            .expect("attachment coordinator lock");
+        while state.attachment.is_none() || state.reattaching || state.sync_in_flight {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (next, wait_res) = conn
+                .coordinator
+                .changed
+                .wait_timeout(state, remaining)
+                .expect("attachment coordinator wait");
+            state = next;
+            if wait_res.timed_out() {
+                return state.attachment.is_some() && !state.reattaching && !state.sync_in_flight;
             }
-            drop(keep_alive);
-        });
-
-        let client = Client::connect_in(dir.path().to_path_buf(), session_id).unwrap();
-        let (mut conn, old_frames) = Connection::from_client(client).unwrap();
-        let original_actor = conn.actor().to_owned();
-        assert_eq!(attach_count.load(Ordering::SeqCst), 1);
-
-        // Initial projection arrives on reader #1.
-        let first = old_frames.recv_blocking().unwrap().unwrap();
-        assert!(!first.reconnected);
-        assert!(matches!(first.frame, StreamFrame::Projection(ref p) if p.cursor.sequence == 1));
-
-        // Failed fresh subscription MUST NOT call attach_as and MUST leave reader #1 alive!
-        let failed = conn.open_fresh_subscription();
-        assert!(failed.is_err());
-        assert_eq!(attach_count.load(Ordering::SeqCst), 1);
-        assert_eq!(conn.actor(), original_actor);
-
-        // Reader #1 MUST STILL deliver subsequent frames undisturbed!
-        let change_json = serde_json::to_string(&StreamFrame::Change(Box::new(
-            turbobook::protocol::SessionChange {
-                cursor: Cursor {
-                    session: session_id.into(),
-                    sequence: 2,
-                },
-                kind: "noop".into(),
-                actor: None,
-                state: None,
-                cell: None,
-                run: None,
-                edit: None,
-            },
-        )))
-        .unwrap();
-        old_stream_tx.send(change_json).unwrap();
-        let still_alive = old_frames.recv_blocking().unwrap().unwrap();
-        assert!(matches!(still_alive.frame, StreamFrame::Change(ref c) if c.cursor.sequence == 2));
-
-        // Successful fresh subscription validates first Projection(seq=5), keeps EXACT same actor
-        // with ZERO additional AttachAs calls, and swaps ONLY the reader!
-        let fresh = conn.open_fresh_subscription().unwrap();
-        assert_eq!(attach_count.load(Ordering::SeqCst), 1);
-        assert_eq!(conn.actor(), original_actor);
-        let (first_fresh, _new_frames) = conn.install_fresh_subscription(fresh);
-        assert!(first_fresh.reconnected);
-        assert!(first_fresh.subscription_epoch > first.subscription_epoch);
-        assert!(
-            matches!(first_fresh.frame, StreamFrame::Projection(ref p) if p.cursor.sequence == 5)
-        );
-        assert_eq!(conn.actor(), original_actor);
-
-        // Every subscribe call used the exact same actor ID.
-        let actors = subscribe_actors.lock().unwrap().clone();
-        assert_eq!(
-            actors,
-            vec![
-                original_actor.clone(),
-                original_actor.clone(),
-                original_actor
-            ]
-        );
-
-        let _ = conn.client().call(Request::Stop { force: true });
-        drop(old_stream_tx);
-        drop(conn);
-        let _ = server.join();
+        }
+        true
     }
 
-    #[test]
-    fn ssh_reader_mid_reattach_racing_install_fresh_subscription_retains_live_same_actor_attachment()
-     {
-        use std::collections::HashSet;
-        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-        use std::os::unix::net::UnixListener;
-        use std::path::PathBuf;
-        use std::sync::atomic::AtomicUsize;
-        use turbobook::protocol::{Draft, Projection, SessionState};
+    fn projection_frame(session_id: &str, seq: u64) -> StreamFrame {
+        StreamFrame::Projection(Box::new(sample_projection(session_id, seq, Vec::new())))
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let session_id = "fedcba9876543210fedcba9876543210";
-        let sock_path = dir.path().join(format!("{session_id}.sock"));
+    struct MockSshServer {
+        attached_actors: Arc<Mutex<HashSet<String>>>,
+        drop_sub1_tx: std::sync::mpsc::Sender<()>,
+        reattach_entered_rx: std::sync::mpsc::Receiver<()>,
+        reattach_release_tx: std::sync::mpsc::Sender<()>,
+        thread: thread::JoinHandle<()>,
+    }
+
+    fn spawn_mock_ssh_reattach_server(
+        dir: &std::path::Path,
+        session_id: &str,
+        fail_reattach_attempts: std::ops::Range<usize>,
+    ) -> MockSshServer {
+        let sock_path = dir.join(format!("{session_id}.sock"));
         let listener = UnixListener::bind(&sock_path).unwrap();
 
         let attached_actors = Arc::new(Mutex::new(HashSet::<String>::new()));
         let attach_count = Arc::new(AtomicUsize::new(0));
         let subscribe_count = Arc::new(AtomicUsize::new(0));
-
-        // Channel to trigger EOF on reader #1's stream.
         let (drop_sub1_tx, drop_sub1_rx) = std::sync::mpsc::channel::<()>();
         let drop_sub1_rx = Arc::new(Mutex::new(Some(drop_sub1_rx)));
-        // Synchronization so the test deterministically calls `install_fresh_subscription`
-        // WHILE old reader #1 is blocked mid-`reattach_as`!
         let (reattach_entered_tx, reattach_entered_rx) = std::sync::mpsc::channel::<()>();
         let (reattach_release_tx, reattach_release_rx) = std::sync::mpsc::channel::<()>();
         let reattach_entered_tx = Arc::new(Mutex::new(Some(reattach_entered_tx)));
         let reattach_release_rx = Arc::new(Mutex::new(Some(reattach_release_rx)));
 
         let attached_actors_srv = Arc::clone(&attached_actors);
-        let attach_count_srv = Arc::clone(&attach_count);
-        let subscribe_count_srv = Arc::clone(&subscribe_count);
-        let drop_sub1_rx_srv = Arc::clone(&drop_sub1_rx);
-        let reattach_entered_srv = Arc::clone(&reattach_entered_tx);
-        let reattach_release_srv = Arc::clone(&reattach_release_rx);
-
-        let make_projection = |seq: u64| {
-            StreamFrame::Projection(Box::new(Projection {
-                cursor: Cursor {
-                    session: session_id.into(),
-                    sequence: seq,
-                },
-                state: SessionState {
-                    path: None,
-                    python: PathBuf::from("python3"),
-                    lifetime: Lifetime::Editor,
-                    revision: seq,
-                    saved_revision: 1,
-                    drafts: Vec::new(),
-                    editor_count: 1,
-                    active: None,
-                    pending: Vec::new(),
-                    pause: None,
-                    unknown_runs: Vec::new(),
-                    recovery_available: false,
-                    recovered_drafts: Vec::new(),
-                    backend: Default::default(),
-                    kernel_pid: None,
-                    kernel_rss_bytes: None,
-                    python_version: None,
-                    vars_generation: 0,
-                    stdin_prompt: None,
-                    drive: None,
-                    draft_generation: 0,
-                    kernel_generation: 0,
-                    drive_sync_in_flight: false,
-                    drive_sync_operation_id: None,
-                    last_drive_pull_outcome: None,
-                },
-                cells: Vec::new(),
-                runs: Vec::new(),
-            }))
-        };
-
-        let server = thread::spawn(move || {
+        let session_owned = session_id.to_owned();
+        let thread = thread::spawn(move || {
             let mut keep_alive = Vec::new();
             for incoming in listener.incoming() {
                 let Ok(stream) = incoming else { break };
@@ -1114,16 +804,15 @@ mod tests {
                 let mut stream = reader.into_inner();
                 match req_kind.as_str() {
                     "attach_as" => {
-                        let n = attach_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let n = attach_count.fetch_add(1, Ordering::SeqCst) + 1;
                         let attached_actors_watch = Arc::clone(&attached_actors_srv);
                         let entered = (n == 2)
-                            .then(|| reattach_entered_srv.lock().unwrap().take())
+                            .then(|| reattach_entered_tx.lock().unwrap().take())
                             .flatten();
                         let release = (n == 2)
-                            .then(|| reattach_release_srv.lock().unwrap().take())
+                            .then(|| reattach_release_rx.lock().unwrap().take())
                             .flatten();
-                        // Spawn per-attachment thread so blocking reattach #2 never blocks
-                        // concurrent subscribe / draft RPCs!
+                        let should_fail = fail_reattach_attempts.contains(&n);
                         thread::spawn(move || {
                             if let Some(tx) = entered {
                                 let _ = tx.send(());
@@ -1131,10 +820,13 @@ mod tests {
                             if let Some(rx) = release {
                                 let _ = rx.recv();
                             }
+                            if should_fail {
+                                drop(stream);
+                                return;
+                            }
                             attached_actors_watch.lock().unwrap().insert(actor.clone());
                             let reply = serde_json::to_string(&Reply::Ok).unwrap();
                             if writeln!(stream, "{reply}").is_ok() && stream.flush().is_ok() {
-                                // Track editor detachment when client drops its Attachment socket!
                                 let mut buf = [0u8; 16];
                                 while matches!(stream.read(&mut buf), Ok(k) if k > 0) {}
                             }
@@ -1142,28 +834,26 @@ mod tests {
                         });
                     }
                     "subscribe" => {
-                        let n = subscribe_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let n = subscribe_count.fetch_add(1, Ordering::SeqCst) + 1;
                         match n {
                             1 => {
-                                let proj = serde_json::to_string(&make_projection(1)).unwrap();
+                                let proj =
+                                    serde_json::to_string(&projection_frame(&session_owned, 1))
+                                        .unwrap();
                                 writeln!(stream, "{proj}").unwrap();
                                 stream.flush().unwrap();
-                                let rx = drop_sub1_rx_srv.lock().unwrap().take().unwrap();
+                                let rx = drop_sub1_rx.lock().unwrap().take().unwrap();
                                 thread::spawn(move || {
                                     let _ = rx.recv();
                                     drop(stream);
                                 });
                             }
-                            2 => {
-                                let proj = serde_json::to_string(&make_projection(5)).unwrap();
+                            _ => {
+                                let proj =
+                                    serde_json::to_string(&projection_frame(&session_owned, 5))
+                                        .unwrap();
                                 writeln!(stream, "{proj}").unwrap();
                                 stream.flush().unwrap();
-                                keep_alive.push(stream);
-                            }
-                            _ => {
-                                let proj = serde_json::to_string(&make_projection(6)).unwrap();
-                                let _ = writeln!(stream, "{proj}");
-                                let _ = stream.flush();
                                 keep_alive.push(stream);
                             }
                         }
@@ -1199,59 +889,246 @@ mod tests {
             drop(keep_alive);
         });
 
-        let client = Client::connect_in(dir.path().to_path_buf(), session_id).unwrap();
-        let (mut conn, old_frames) =
-            Connection::from_client_with_ssh_reattach_for_test(client).unwrap();
-        let original_actor = conn.actor().to_owned();
-        let first = old_frames.recv_blocking().unwrap().unwrap();
-        assert!(matches!(first.frame, StreamFrame::Projection(ref p) if p.cursor.sequence == 1));
-        assert!(conn.has_live_attachment_for_test());
+        MockSshServer {
+            attached_actors,
+            drop_sub1_tx,
+            reattach_entered_rx,
+            reattach_release_tx,
+            thread,
+        }
+    }
 
-        // 1. Open a fresh subscription BEFORE old reader #1 starts reattaching.
-        let fresh = conn.open_fresh_subscription().unwrap();
+    #[test]
+    fn reconnect_limiter_blocks_rapid_loops_but_allows_spaced_recoveries() {
+        let mut limiter = ReconnectLimiter::new();
+        let t0 = std::time::Instant::now();
+        assert!(limiter.allow(t0));
+        assert!(limiter.allow(t0 + std::time::Duration::from_millis(100)));
+        assert!(limiter.allow(t0 + std::time::Duration::from_millis(200)));
+        assert!(!limiter.allow(t0 + std::time::Duration::from_millis(300)));
+        assert!(limiter.allow(t0 + RECONNECT_BURST_WINDOW + std::time::Duration::from_millis(10)));
+    }
 
-        // 2. Kill old reader #1's stream so reader #1 drops the old SSH attachment and blocks
-        //    mid-`reattach_as` on the server!
-        drop_sub1_tx.send(()).unwrap();
-        reattach_entered_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("old reader #1 must enter reattach_as");
-        assert!(
-            !conn.has_live_attachment_for_test(),
-            "attachment is temporarily absent while old reader #1 is mid-reattach_as"
-        );
+    #[test]
+    fn next_received_frame_tags_only_first_frame_after_reconnect() {
+        let mut cursor = None;
+        let mut resumed = false;
 
-        // 3. Release `reattach_as` shortly after `install_fresh_subscription` begins retiring
-        //    old reader #1 so retirement happens strictly WHILE old reader #1 is mid-`reattach_as`!
-        let releaser = thread::spawn(move || {
-            thread::sleep(std::time::Duration::from_millis(40));
-            let _ = reattach_release_tx.send(());
+        let initial =
+            next_received_frame(projection_frame("sess-1", 1), &mut cursor, &mut resumed, 10);
+        assert!(!initial.reconnected);
+        assert_eq!(initial.subscription_epoch, 10);
+        assert_eq!(cursor.as_ref().map(|c| c.sequence), Some(1));
+
+        let ordinary =
+            next_received_frame(projection_frame("sess-1", 2), &mut cursor, &mut resumed, 10);
+        assert!(!ordinary.reconnected);
+        assert_eq!(ordinary.subscription_epoch, 10);
+        assert_eq!(cursor.as_ref().map(|c| c.sequence), Some(2));
+
+        resumed = true;
+        let after_reconnect =
+            next_received_frame(projection_frame("sess-1", 5), &mut cursor, &mut resumed, 11);
+        assert!(after_reconnect.reconnected);
+        assert_eq!(after_reconnect.subscription_epoch, 11);
+        assert!(!resumed);
+        assert_eq!(cursor.as_ref().map(|c| c.sequence), Some(5));
+
+        let subsequent =
+            next_received_frame(projection_frame("sess-1", 6), &mut cursor, &mut resumed, 11);
+        assert!(!subsequent.reconnected);
+        assert_eq!(subsequent.subscription_epoch, 11);
+        assert_eq!(cursor.as_ref().map(|c| c.sequence), Some(6));
+    }
+
+    #[test]
+    fn open_fresh_subscription_keeps_actor_attachment_and_leaves_old_reader_intact_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = "0123456789abcdef0123456789abcdef";
+        let sock_path = dir.path().join(format!("{session_id}.sock"));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let attach_count = Arc::new(AtomicUsize::new(0));
+        let subscribe_count = Arc::new(AtomicUsize::new(0));
+        let subscribe_actors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (old_stream_tx, old_stream_rx) = std::sync::mpsc::channel::<String>();
+        let old_stream_rx = Arc::new(Mutex::new(Some(old_stream_rx)));
+
+        let attach_count_srv = Arc::clone(&attach_count);
+        let subscribe_count_srv = Arc::clone(&subscribe_count);
+        let subscribe_actors_srv = Arc::clone(&subscribe_actors);
+        let old_stream_rx_srv = Arc::clone(&old_stream_rx);
+
+        let server = thread::spawn(move || {
+            let mut keep_alive = Vec::new();
+            for incoming in listener.incoming() {
+                let Ok(stream) = incoming else { break };
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let env: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let actor = env["actor"].as_str().unwrap_or_default().to_owned();
+                let req_kind = env["request"]["command"]
+                    .as_str()
+                    .or_else(|| env["request"].as_str())
+                    .unwrap_or_default();
+                let mut stream = reader.into_inner();
+                match req_kind {
+                    "attach_as" => {
+                        attach_count_srv.fetch_add(1, Ordering::SeqCst);
+                        let reply = serde_json::to_string(&Reply::Ok).unwrap();
+                        writeln!(stream, "{reply}").unwrap();
+                        stream.flush().unwrap();
+                        keep_alive.push(stream);
+                    }
+                    "subscribe" => {
+                        let n = subscribe_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        subscribe_actors_srv.lock().unwrap().push(actor);
+                        match n {
+                            1 => {
+                                let proj = serde_json::to_string(&projection_frame(session_id, 1))
+                                    .unwrap();
+                                writeln!(stream, "{proj}").unwrap();
+                                stream.flush().unwrap();
+                                let rx = old_stream_rx_srv.lock().unwrap().take().unwrap();
+                                thread::spawn(move || {
+                                    while let Ok(msg) = rx.recv() {
+                                        if writeln!(stream, "{msg}").is_err() {
+                                            break;
+                                        }
+                                        let _ = stream.flush();
+                                    }
+                                });
+                            }
+                            2 => drop(stream),
+                            3 => {
+                                let proj = serde_json::to_string(&projection_frame(session_id, 5))
+                                    .unwrap();
+                                writeln!(stream, "{proj}").unwrap();
+                                stream.flush().unwrap();
+                                keep_alive.push(stream);
+                            }
+                            _ => break,
+                        }
+                    }
+                    "stop" => {
+                        let reply = serde_json::to_string(&Reply::Ok).unwrap();
+                        let _ = writeln!(stream, "{reply}");
+                        let _ = stream.flush();
+                        break;
+                    }
+                    _ => {
+                        let reply = serde_json::to_string(&Reply::Ok).unwrap();
+                        let _ = writeln!(stream, "{reply}");
+                        let _ = stream.flush();
+                    }
+                }
+            }
+            drop(keep_alive);
         });
 
-        let (first_fresh, _new_frames) = conn.install_fresh_subscription(fresh);
-        releaser.join().unwrap();
+        let client = Client::connect_in(dir.path().to_path_buf(), session_id).unwrap();
+        let (mut conn, old_frames) = Connection::from_client(client).unwrap();
+        let original_actor = conn.actor().to_owned();
+        assert_eq!(attach_count.load(Ordering::SeqCst), 1);
 
+        let first = old_frames.recv_blocking().unwrap().unwrap();
+        assert!(!first.reconnected);
+        assert!(matches!(first.frame, StreamFrame::Projection(ref p) if p.cursor.sequence == 1));
+
+        // Failed fresh subscription must keep reader #1 alive and avoid re-attaching.
+        assert!(conn.fresh_subscription_starter().open().is_err());
+        assert_eq!(attach_count.load(Ordering::SeqCst), 1);
+        assert_eq!(conn.actor(), original_actor);
+
+        let change_json = serde_json::to_string(&StreamFrame::Change(Box::new(
+            turbobook::protocol::SessionChange {
+                cursor: Cursor {
+                    session: session_id.into(),
+                    sequence: 2,
+                },
+                kind: "noop".into(),
+                actor: None,
+                state: None,
+                cell: None,
+                run: None,
+                edit: None,
+            },
+        )))
+        .unwrap();
+        old_stream_tx.send(change_json).unwrap();
+        let still_alive = old_frames.recv_blocking().unwrap().unwrap();
+        assert!(matches!(still_alive.frame, StreamFrame::Change(ref c) if c.cursor.sequence == 2));
+
+        let fresh = conn.fresh_subscription_starter().open().unwrap();
+        assert_eq!(attach_count.load(Ordering::SeqCst), 1);
+        let (first_fresh, _new_frames) = conn.install_fresh_subscription(fresh);
+        assert!(first_fresh.reconnected);
+        assert!(first_fresh.subscription_epoch > first.subscription_epoch);
         assert!(
             matches!(first_fresh.frame, StreamFrame::Projection(ref p) if p.cursor.sequence == 5)
         );
         assert_eq!(conn.actor(), original_actor);
-        assert!(
-            conn.has_live_attachment_for_test(),
-            "Connection MUST retain a live same-actor Attachment after racing old SSH reader mid-reattach"
-        );
-        // Give the detached old reader a moment to finish exiting so we prove it NEVER dropped
-        // the handed-off Attachment on exit!
-        thread::sleep(std::time::Duration::from_millis(30));
-        assert!(
-            conn.has_live_attachment_for_test(),
-            "retired old reader exiting MUST NOT drop the handed-off live Attachment"
-        );
-        assert!(
-            attached_actors.lock().unwrap().contains(&original_actor),
-            "server must still hold the live editor attachment for the exact same actor"
+        assert_eq!(
+            subscribe_actors.lock().unwrap().clone(),
+            vec![
+                original_actor.clone(),
+                original_actor.clone(),
+                original_actor
+            ]
         );
 
-        // 4. Subsequent Request::Draft MUST succeed (NEVER fail with `editor attachment required`)!
+        let _ = conn.client().call(Request::Stop { force: true });
+        drop(old_stream_tx);
+        drop(conn);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn ssh_reader_mid_reattach_racing_install_fresh_subscription_retains_live_same_actor_attachment()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = "fedcba9876543210fedcba9876543210";
+        let srv = spawn_mock_ssh_reattach_server(dir.path(), session_id, 0..0);
+
+        let client = Client::connect_in(dir.path().to_path_buf(), session_id).unwrap();
+        let (mut conn, old_frames) =
+            Connection::from_client_with_reattach_policy(client, true).unwrap();
+        let original_actor = conn.actor().to_owned();
+        let first = old_frames.recv_blocking().unwrap().unwrap();
+        assert!(matches!(first.frame, StreamFrame::Projection(ref p) if p.cursor.sequence == 1));
+        assert!(has_live_attachment(&conn));
+
+        let fresh = conn.fresh_subscription_starter().open().unwrap();
+        srv.drop_sub1_tx.send(()).unwrap();
+        srv.reattach_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("old reader #1 must enter reattach_as");
+        assert!(!has_live_attachment(&conn));
+
+        // Returns immediately without blocking on the in-flight SSH reattach.
+        let (first_fresh, _new_frames) = conn.install_fresh_subscription(fresh);
+        assert!(
+            matches!(first_fresh.frame, StreamFrame::Projection(ref p) if p.cursor.sequence == 5)
+        );
+        assert_eq!(conn.actor(), original_actor);
+
+        let _ = srv.reattach_release_tx.send(());
+        assert!(wait_for_live_attachment(
+            &conn,
+            std::time::Duration::from_secs(2)
+        ));
+        thread::sleep(std::time::Duration::from_millis(30));
+        assert!(has_live_attachment(&conn));
+        assert!(
+            srv.attached_actors
+                .lock()
+                .unwrap()
+                .contains(&original_actor)
+        );
+
         let draft_reply = request(
             &conn.client(),
             Request::Draft {
@@ -1263,13 +1140,63 @@ mod tests {
                 }),
             },
         );
-        assert!(
-            draft_reply.is_ok(),
-            "subsequent draft update must succeed with live attachment, got {draft_reply:?}"
-        );
+        assert!(draft_reply.is_ok(), "draft must succeed: {draft_reply:?}");
 
         let _ = conn.client().call(Request::Stop { force: true });
         drop(conn);
-        let _ = server.join();
+        let _ = srv.thread.join();
+    }
+
+    #[test]
+    fn ssh_reader_failed_reattach_racing_install_fresh_subscription_recovers_attachment_async() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = "00112233445566778899aabbccddeeff";
+        // Fail old reader #1's 3 reattach attempts (n = 2..=4), succeed on async recovery (n >= 5).
+        let srv = spawn_mock_ssh_reattach_server(dir.path(), session_id, 2..5);
+
+        let client = Client::connect_in(dir.path().to_path_buf(), session_id).unwrap();
+        let (mut conn, old_frames) =
+            Connection::from_client_with_reattach_policy(client, true).unwrap();
+        let original_actor = conn.actor().to_owned();
+        let _ = old_frames.recv_blocking().unwrap().unwrap();
+
+        let fresh = conn.fresh_subscription_starter().open().unwrap();
+        srv.drop_sub1_tx.send(()).unwrap();
+        srv.reattach_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("old reader #1 must enter reattach_as");
+
+        let (first_fresh, _new_frames) = conn.install_fresh_subscription(fresh);
+        assert!(
+            matches!(first_fresh.frame, StreamFrame::Projection(ref p) if p.cursor.sequence == 5)
+        );
+        let _ = srv.reattach_release_tx.send(());
+
+        assert!(wait_for_live_attachment(
+            &conn,
+            std::time::Duration::from_secs(3)
+        ));
+        assert!(
+            srv.attached_actors
+                .lock()
+                .unwrap()
+                .contains(&original_actor)
+        );
+        let draft_reply = request(
+            &conn.client(),
+            Request::Draft {
+                draft: Some(Draft {
+                    cell: Some("c1".into()),
+                    base_revision: Some(1),
+                    base: "x = 0".into(),
+                    source: "x = 1".into(),
+                }),
+            },
+        );
+        assert!(draft_reply.is_ok(), "draft must succeed: {draft_reply:?}");
+
+        let _ = conn.client().call(Request::Stop { force: true });
+        drop(conn);
+        let _ = srv.thread.join();
     }
 }

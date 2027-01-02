@@ -207,13 +207,16 @@ fn branch_metadata(state: &crate::branches::BranchState, checkpoints: bool) -> V
     }
 }
 
+fn checked_recoverable(reply: Reply) -> Result<Reply> {
+    match reply.checked() {
+        Ok(checked) => Ok(checked),
+        Err(error) if error.is::<SessionRefusal>() => Err(RecoverableError(error).into()),
+        Err(error) => Err(error),
+    }
+}
+
 fn inspect(client: &Client, action: ExploreOp) -> Result<Value> {
-    let reply = client.call(Request::Explore { action })?;
-    let checked = match reply.checked() {
-        Ok(checked) => checked,
-        Err(error) if error.is::<SessionRefusal>() => return Err(RecoverableError(error).into()),
-        Err(error) => return Err(error),
-    };
+    let checked = checked_recoverable(client.call(Request::Explore { action })?)?;
     let Reply::Exploration(result) = checked else {
         bail!("Unexpected experiment response")
     };
@@ -470,21 +473,16 @@ fn recheck_accepted_review(
     complete_review(client, scope_file, scope, turn, session, policy, review)
 }
 
-pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
-    let scope = Scope::read(scope_file)?;
-    let policy = scope
-        .policy
-        .context("No managed notebook turn is active.")?;
-    ensure!(
-        policy.mode != Mode::Ask,
-        RecoverableError(anyhow::anyhow!("Ask can only use the supplied context."))
-    );
-    let turn = scope.turn_id.clone().context("No active turn")?;
-    let session = scope.session.clone().context("No session selected")?;
-    let client = Client::connect(None, Some(&session))?.named(scope.actor.clone());
-    let tool: ManagedTool =
-        serde_json::from_value(json!({"name":params["name"],"arguments":params["arguments"]}))
-            .map_err(|error| RecoverableError(error.into()))?;
+enum ToolDispatch {
+    Immediate(Value),
+    Review { action: Action, request_id: String },
+}
+
+fn dispatch_tool(
+    client: &Client,
+    policy: crate::guided::Policy,
+    tool: ManagedTool,
+) -> Result<ToolDispatch> {
     let (action, request_id) = match tool {
         ManagedTool::ListBranches {} | ManagedTool::ListCheckpoints {} => {
             let checkpoints = matches!(tool, ManagedTool::ListCheckpoints {});
@@ -493,18 +491,14 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
             } else {
                 BranchRequest::ListBranches
             };
-            let reply = client.call(Request::Branch { action })?;
-            let checked = match reply.checked() {
-                Ok(checked) => checked,
-                Err(error) if error.is::<SessionRefusal>() => {
-                    return Err(RecoverableError(error).into());
-                }
-                Err(error) => return Err(error),
-            };
+            let checked = checked_recoverable(client.call(Request::Branch { action })?)?;
             let Reply::Branch(state) = checked else {
                 bail!("Expected notebook branch metadata")
             };
-            return Ok(branch_metadata(&state, checkpoints));
+            return Ok(ToolDispatch::Immediate(branch_metadata(
+                &state,
+                checkpoints,
+            )));
         }
         ManagedTool::CreateCheckpoint { names, request_id } => (
             Action::Branch {
@@ -550,20 +544,18 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
             },
             request_id,
         ),
-        ManagedTool::InspectRuntime {} => return inspect(&client, ExploreOp::InspectRuntime),
+        ManagedTool::InspectRuntime {} => {
+            return Ok(ToolDispatch::Immediate(inspect(
+                client,
+                ExploreOp::InspectRuntime,
+            )?));
+        }
         ManagedTool::Schema { connection } => {
-            let reply = client.call(Request::IntrospectSchema {
+            let checked = checked_recoverable(client.call(Request::IntrospectSchema {
                 connection,
                 refresh: false,
-            })?;
-            let checked = match reply.checked() {
-                Ok(checked) => checked,
-                Err(error) if error.is::<SessionRefusal>() => {
-                    return Err(RecoverableError(error).into());
-                }
-                Err(error) => return Err(error),
-            };
-            return result_for(checked);
+            })?)?;
+            return Ok(ToolDispatch::Immediate(result_for(checked)?));
         }
         ManagedTool::ProposeCells {
             cells,
@@ -578,16 +570,19 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
         }
         ManagedTool::InspectVariable { name, request_id } => (Action::Preview { name }, request_id),
         ManagedTool::CreateExploration {} => {
-            return inspect(
-                &client,
+            return Ok(ToolDispatch::Immediate(inspect(
+                client,
                 ExploreOp::CreateExploration {
                     id: Uuid::new_v4().to_string(),
                     sandbox: false,
                 },
-            );
+            )?));
         }
         ManagedTool::CloseExploration { exploration } => {
-            return inspect(&client, ExploreOp::CloseExploration { id: exploration });
+            return Ok(ToolDispatch::Immediate(inspect(
+                client,
+                ExploreOp::CloseExploration { id: exploration },
+            )?));
         }
         ManagedTool::ImportVariables {
             exploration,
@@ -606,28 +601,28 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
             request_id,
         ),
     };
-    // Preserve inherited cell references as read-only positioning anchors;
-    // the session clamps insertions past inherited cells while rejecting edits.
-    let anchor = scope.cell.clone().zip(scope.revision);
-    let item = Submission {
-        turn: turn.clone(),
-        request_id,
-        policy,
-        anchor,
-        action,
-    };
+    Ok(ToolDispatch::Review { action, request_id })
+}
+
+fn submit_and_complete_review(
+    client: &Client,
+    scope_file: &Path,
+    scope: &Scope,
+    turn: &str,
+    session: &str,
+    policy: crate::guided::Policy,
+    item: Submission,
+) -> Result<Value> {
     let mut accepted_review = None;
     let initial = match client.call(Request::SubmitReview { item: item.clone() }) {
-        Ok(reply) => match reply.checked() {
+        Ok(reply) => match checked_recoverable(reply) {
             Ok(Reply::Review(review)) => {
                 accepted_review = Some(review.clone());
-                complete_review(&client, scope_file, &scope, &turn, &session, policy, review)
+                complete_review(client, scope_file, scope, turn, session, policy, review)
             }
             Ok(_) => Err(anyhow::anyhow!("Expected notebook review")),
             // Explicit server refusal on initial SubmitReview proves nothing was applied.
-            Err(error) if error.is::<SessionRefusal>() => {
-                return Err(RecoverableError(error).into());
-            }
+            Err(error) if error.is::<RecoverableError>() => return Err(error),
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -641,14 +636,14 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
         return Err(UncertainOutcome(first_error).into());
     }
     let recheck = (|| -> Result<Value> {
-        let retry_client = Client::connect(None, Some(&session))?.named(scope.actor.clone());
+        let retry_client = Client::connect(None, Some(session))?.named(scope.actor.clone());
         if let Some(accepted) = accepted_review {
             return recheck_accepted_review(
                 &retry_client,
                 scope_file,
-                &scope,
-                &turn,
-                &session,
+                scope,
+                turn,
+                session,
                 policy,
                 accepted,
             );
@@ -664,9 +659,9 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
         complete_review(
             &retry_client,
             scope_file,
-            &scope,
-            &turn,
-            &session,
+            scope,
+            turn,
+            session,
             policy,
             review,
         )
@@ -678,93 +673,267 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
     }
 }
 
+pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
+    let scope = Scope::read(scope_file)?;
+    let policy = scope
+        .policy
+        .context("No managed notebook turn is active.")?;
+    ensure!(
+        policy.mode != Mode::Ask,
+        RecoverableError(anyhow::anyhow!("Ask can only use the supplied context."))
+    );
+    let turn = scope.turn_id.clone().context("No active turn")?;
+    let session = scope.session.clone().context("No session selected")?;
+    let client = Client::connect(None, Some(&session))?.named(scope.actor.clone());
+    let tool: ManagedTool =
+        serde_json::from_value(json!({"name":params["name"],"arguments":params["arguments"]}))
+            .map_err(|error| RecoverableError(error.into()))?;
+    let (action, request_id) = match dispatch_tool(&client, policy, tool)? {
+        ToolDispatch::Immediate(value) => return Ok(value),
+        ToolDispatch::Review { action, request_id } => (action, request_id),
+    };
+    // Preserve inherited cell references as read-only positioning anchors;
+    // the session clamps insertions past inherited cells while rejecting edits.
+    let anchor = scope.cell.clone().zip(scope.revision);
+    let item = Submission {
+        turn: turn.clone(),
+        request_id,
+        policy,
+        anchor,
+        action,
+    };
+    submit_and_complete_review(&client, scope_file, &scope, &turn, &session, policy, item)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::Envelope;
+    use crate::protocol::{
+        Actor, ActorKind, Cursor, Envelope, ErrorCause, Lifetime, OutputOwner, OutputRange,
+        Projection, SessionState, StreamFrame,
+    };
     use std::{
         io::BufReader,
-        os::unix::net::UnixListener,
+        os::unix::{
+            fs::OpenOptionsExt as _,
+            net::{UnixListener, UnixStream},
+        },
         sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         thread,
     };
 
-    #[test]
-    fn user_rejected_error_downcasts_cleanly() {
-        let err: anyhow::Error = UserRejected.into();
-        assert!(err.is::<UserRejected>());
-        assert!(err.to_string().contains("rejected"));
+    enum ServerAction {
+        Reply(Box<Reply>),
+        Frame(StreamFrame),
+        Drop,
     }
 
-    #[test]
-    fn guided_call_preserves_inherited_branch_anchor_for_review_submission() -> Result<()> {
-        let session_id = Uuid::new_v4().simple().to_string();
-        let root = crate::client::root()?;
-        let socket = crate::client::session_socket(&root, &session_id);
-        let listener = UnixListener::bind(&socket)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = stop.clone();
-        let seen_anchor = Arc::new(std::sync::Mutex::new(None::<Option<(String, u64)>>));
-        let seen_for_server = seen_anchor.clone();
-        let server = thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stop_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(mut stream) = stream else { break };
-                let mut reader = BufReader::new(match stream.try_clone() {
-                    Ok(clone) => clone,
-                    Err(_) => continue,
-                });
-                let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
-                    continue;
-                };
-                let reply = match env.request {
-                    Request::SubmitReview { item } => {
-                        *seen_for_server.lock().unwrap() = Some(item.anchor.clone());
-                        Reply::Review(Review {
-                            id: "rev-1".into(),
-                            actor: env.actor,
-                            item,
-                            decision: None,
-                            runs: vec![],
-                            cells: vec![],
-                        })
-                    }
-                    _ => Reply::Ok,
-                };
-                let _ = crate::client::send(&mut stream, &reply);
-            }
-        });
+    impl ServerAction {
+        fn reply(reply: Reply) -> Self {
+            Self::Reply(Box::new(reply))
+        }
+    }
 
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let dir = tempfile::tempdir()?;
-        let scope_file = dir.path().join("scope");
+    struct MockGuidedServer {
+        session_id: String,
+        socket: PathBuf,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockGuidedServer {
+        fn start(
+            handler: impl Fn(Envelope, &str) -> ServerAction + Send + 'static,
+        ) -> Result<Self> {
+            let session_id = Uuid::new_v4().simple().to_string();
+            let root = crate::client::root()?;
+            let socket = crate::client::session_socket(&root, &session_id);
+            let listener = UnixListener::bind(&socket)?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let sid = session_id.clone();
+            let handle = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    let Ok(cloned) = stream.try_clone() else {
+                        continue;
+                    };
+                    let mut reader = BufReader::new(cloned);
+                    let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
+                        continue;
+                    };
+                    match handler(env, &sid) {
+                        ServerAction::Reply(reply) => {
+                            let _ = crate::client::send(&mut stream, &*reply);
+                        }
+                        ServerAction::Frame(frame) => {
+                            let _ = crate::client::send(&mut stream, &frame);
+                        }
+                        ServerAction::Drop => drop(stream),
+                    }
+                }
+            });
+            Ok(Self {
+                session_id,
+                socket,
+                stop,
+                handle: Some(handle),
+            })
+        }
+    }
+
+    impl Drop for MockGuidedServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&self.socket);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    fn write_scope(
+        dir: &Path,
+        session_id: &str,
+        actor: &str,
+        policy: Value,
+        anchor: Option<(&str, u64)>,
+    ) -> Result<(PathBuf, std::fs::File)> {
+        let scope_file = dir.join("scope");
         let turn_id = Uuid::new_v4().to_string();
         let lock_path = scope_file.with_added_extension(format!("{turn_id}.lock"));
-        let _owner = std::fs::OpenOptions::new()
+        let owner = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&lock_path)?;
-        _owner.try_lock()?;
-        crate::write_atomic(
-            &scope_file,
-            &serde_json::to_vec(&json!({
-                "actor": "agent:test",
-                "turn_id": turn_id,
-                "notebook": dir.path().join("branch.tb"),
-                "policy": {"mode": "explore", "explore_turbo": false, "live_turbo": false},
-                "session": session_id,
-                "cell": "inh-1",
-                "revision": 1
-            }))?,
-        )?;
+        owner.try_lock()?;
+        let mut payload = json!({
+            "actor": actor,
+            "turn_id": turn_id,
+            "notebook": dir.join("book.tb"),
+            "policy": policy,
+            "session": session_id,
+        });
+        if let Some((cell, revision)) = anchor {
+            payload["cell"] = json!(cell);
+            payload["revision"] = json!(revision);
+        }
+        crate::write_atomic(&scope_file, &serde_json::to_vec(&payload)?)?;
+        Ok((scope_file, owner))
+    }
 
+    fn live_turbo_policy() -> Value {
+        json!({"mode": "live", "explore_turbo": false, "live_turbo": true})
+    }
+
+    fn explore_policy() -> Value {
+        json!({"mode": "explore", "explore_turbo": false, "live_turbo": false})
+    }
+
+    fn succeeded_run(id: &str, cell: &str, actor: &str, source: &str) -> RunState {
+        RunState {
+            id: id.into(),
+            cell: Some(cell.into()),
+            revision: Some(1),
+            source: source.into(),
+            actor: Actor {
+                id: actor.into(),
+                kind: ActorKind::Cli,
+            },
+            started: true,
+            outcome: Some(Outcome::Succeeded),
+            outputs: OutputRange {
+                owner: OutputOwner::Run { id: id.into() },
+                count: 0,
+            },
+            duration_ms: Some(1),
+            kernel_generation: None,
+        }
+    }
+
+    fn projection_frame(session_id: &str, runs: Vec<RunState>) -> StreamFrame {
+        StreamFrame::Projection(Box::new(Projection {
+            cursor: Cursor {
+                session: session_id.into(),
+                sequence: 1,
+            },
+            state: SessionState {
+                path: None,
+                lifetime: Lifetime::Headless,
+                python: PathBuf::from("/usr/bin/python3"),
+                revision: 1,
+                saved_revision: 1,
+                active: None,
+                pending: vec![],
+                pause: None,
+                drafts: vec![],
+                editor_count: 0,
+                recovery_available: false,
+                recovered_drafts: vec![],
+                unknown_runs: vec![],
+                stdin_prompt: None,
+                kernel_pid: None,
+                kernel_rss_bytes: None,
+                python_version: None,
+                vars_generation: 0,
+                backend: crate::colab::KernelBackend::Local,
+                drive: None,
+                draft_generation: 0,
+                kernel_generation: 0,
+                drive_sync_in_flight: false,
+                drive_sync_operation_id: None,
+                last_drive_pull_outcome: None,
+            },
+            cells: vec![],
+            runs,
+        }))
+    }
+
+    fn run_details_reply(id: &str, cell: &str, actor: &str, source: &str) -> Reply {
+        Reply::RunDetails {
+            run: succeeded_run(id, cell, actor, source),
+            pause: None,
+            outputs: vec![],
+            interactive_chart: None,
+        }
+    }
+
+    #[test]
+    fn guided_call_preserves_inherited_branch_anchor_for_review_submission() -> Result<()> {
+        let seen_anchor = Arc::new(Mutex::new(None::<Option<(String, u64)>>));
+        let seen_s = seen_anchor.clone();
+        let server = MockGuidedServer::start(move |env, _| match env.request {
+            Request::SubmitReview { item } => {
+                *seen_s.lock().unwrap() = Some(item.anchor.clone());
+                ServerAction::reply(Reply::Review(Review {
+                    id: "rev-1".into(),
+                    actor: env.actor,
+                    item,
+                    decision: None,
+                    runs: vec![],
+                    cells: vec![],
+                }))
+            }
+            _ => ServerAction::reply(Reply::Ok),
+        })?;
+
+        let dir = tempfile::tempdir()?;
+        let (scope_file, _owner) = write_scope(
+            dir.path(),
+            &server.session_id,
+            "agent:test",
+            explore_policy(),
+            Some(("inh-1", 1)),
+        )?;
         let result = call(
             &json!({
                 "name": "propose_cells",
@@ -780,11 +949,6 @@ mod tests {
             *seen_anchor.lock().unwrap(),
             Some(Some(("inh-1".into(), 1)))
         );
-
-        stop.store(true, Ordering::SeqCst);
-        let _ = std::os::unix::net::UnixStream::connect(&socket);
-        let _ = server.join();
-        let _ = std::fs::remove_file(&socket);
         Ok(())
     }
 
@@ -821,147 +985,49 @@ mod tests {
 
     #[test]
     fn live_turbo_post_acceptance_expired_review_and_run_never_resubmits() -> Result<()> {
-        use crate::protocol::{
-            Actor, ActorKind, Cursor, Lifetime, OutputOwner, OutputRange, Projection, SessionState,
-            StreamFrame,
-        };
-        use std::os::unix::fs::OpenOptionsExt as _;
-        use std::sync::atomic::AtomicUsize;
-
-        let make_scope = |dir: &Path, session_id: &str| -> Result<(PathBuf, std::fs::File)> {
-            let scope_file = dir.join("scope");
-            let turn_id = Uuid::new_v4().to_string();
-            let lock_path = scope_file.with_added_extension(format!("{turn_id}.lock"));
-            let owner = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&lock_path)?;
-            owner.try_lock()?;
-            crate::write_atomic(
-                &scope_file,
-                &serde_json::to_vec(&json!({
-                    "actor": "agent:live-turbo",
-                    "turn_id": turn_id,
-                    "notebook": dir.join("book.tb"),
-                    "policy": {"mode": "live", "explore_turbo": false, "live_turbo": true},
-                    "session": session_id
-                }))?,
-            )?;
-            Ok((scope_file, owner))
-        };
-
         // Case 1: Both review (>30 min) and run expired after acceptance -> UncertainOutcome,
-        // and SubmitReview is sent ONLY ONCE.
-        let session_id = Uuid::new_v4().simple().to_string();
-        let root = crate::client::root()?;
-        let socket = crate::client::session_socket(&root, &session_id);
-        let listener = UnixListener::bind(&socket)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = stop.clone();
+        // and SubmitReview is sent only once.
         let submit_count = Arc::new(AtomicUsize::new(0));
         let submit_s = submit_count.clone();
-        let review_status_count = Arc::new(AtomicUsize::new(0));
-        let status_s = review_status_count.clone();
-        let sid_s = session_id.clone();
-        let server = thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stop_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(mut stream) = stream else { break };
-                let mut reader = BufReader::new(match stream.try_clone() {
-                    Ok(clone) => clone,
-                    Err(_) => continue,
-                });
-                let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
-                    continue;
-                };
-                match env.request {
-                    Request::SubmitReview { item } => {
-                        submit_s.fetch_add(1, Ordering::SeqCst);
-                        let _ = crate::client::send(
-                            &mut stream,
-                            &Reply::Review(Review {
-                                id: "rev-expired".into(),
-                                actor: env.actor,
-                                item,
-                                decision: Some(Decision::Run),
-                                runs: vec!["run-expired".into()],
-                                cells: vec![("c-1".into(), 1)],
-                            }),
-                        );
-                    }
-                    Request::GetReview { .. } => {
-                        status_s.fetch_add(1, Ordering::SeqCst);
-                        let _ = crate::client::send(
-                            &mut stream,
-                            &Reply::Error {
-                                code: "not_found".into(),
-                                message: "The review has expired or the kernel changed.".into(),
-                                cause: None,
-                            },
-                        );
-                    }
-                    Request::Subscribe { .. } => {
-                        // Run expired / evicted from projection.
-                        let frame = StreamFrame::Projection(Box::new(Projection {
-                            cursor: Cursor {
-                                session: sid_s.clone(),
-                                sequence: 1,
-                            },
-                            state: SessionState {
-                                path: None,
-                                lifetime: Lifetime::Headless,
-                                python: PathBuf::from("/usr/bin/python3"),
-                                revision: 1,
-                                saved_revision: 1,
-                                active: None,
-                                pending: vec![],
-                                pause: None,
-                                drafts: vec![],
-                                editor_count: 0,
-                                recovery_available: false,
-                                recovered_drafts: vec![],
-                                unknown_runs: vec![],
-                                stdin_prompt: None,
-                                kernel_pid: None,
-                                kernel_rss_bytes: None,
-                                python_version: None,
-                                vars_generation: 0,
-                                backend: crate::colab::KernelBackend::Local,
-                                drive: None,
-                                draft_generation: 0,
-                                kernel_generation: 0,
-                                drive_sync_in_flight: false,
-                                drive_sync_operation_id: None,
-                                last_drive_pull_outcome: None,
-                            },
-                            cells: vec![],
-                            runs: vec![],
-                        }));
-                        let _ = crate::client::send(&mut stream, &frame);
-                    }
-                    Request::RunDetails { .. } => {
-                        let _ = crate::client::send(
-                            &mut stream,
-                            &Reply::Error {
-                                code: "not_found".into(),
-                                message: "run not found".into(),
-                                cause: None,
-                            },
-                        );
-                    }
-                    _ => {
-                        let _ = crate::client::send(&mut stream, &Reply::Ok);
-                    }
-                }
+        let get_review_count = Arc::new(AtomicUsize::new(0));
+        let get_review_s = get_review_count.clone();
+        let server = MockGuidedServer::start(move |env, sid| match env.request {
+            Request::SubmitReview { item } => {
+                submit_s.fetch_add(1, Ordering::SeqCst);
+                ServerAction::reply(Reply::Review(Review {
+                    id: "rev-expired".into(),
+                    actor: env.actor,
+                    item,
+                    decision: Some(Decision::Run),
+                    runs: vec!["run-expired".into()],
+                    cells: vec![("c-1".into(), 1)],
+                }))
             }
-        });
+            Request::GetReview { .. } => {
+                get_review_s.fetch_add(1, Ordering::SeqCst);
+                ServerAction::reply(Reply::Error {
+                    code: "not_found".into(),
+                    message: "The review has expired or the kernel changed.".into(),
+                    cause: None,
+                })
+            }
+            Request::Subscribe { .. } => ServerAction::Frame(projection_frame(sid, vec![])),
+            Request::RunDetails { .. } => ServerAction::reply(Reply::Error {
+                code: "not_found".into(),
+                message: "run not found".into(),
+                cause: None,
+            }),
+            _ => ServerAction::reply(Reply::Ok),
+        })?;
 
         let dir = tempfile::tempdir()?;
-        let (scope_file, _owner) = make_scope(dir.path(), &session_id)?;
+        let (scope_file, _owner) = write_scope(
+            dir.path(),
+            &server.session_id,
+            "agent:live-turbo",
+            live_turbo_policy(),
+            None,
+        )?;
         let err = call(
             &json!({
                 "name": "propose_cells",
@@ -974,186 +1040,61 @@ mod tests {
             &scope_file,
         )
         .unwrap_err();
-        assert!(
-            err.is::<UncertainOutcome>(),
-            "expected UncertainOutcome after post-acceptance expiry, got: {err:#}"
-        );
-        assert!(
-            !err.is::<RecoverableError>(),
-            "post-acceptance failure must never be RecoverableError"
-        );
-        assert_eq!(
-            submit_count.load(Ordering::SeqCst),
-            1,
-            "SubmitReview MUST NEVER be sent more than once after acceptance"
-        );
-        assert_eq!(
-            review_status_count.load(Ordering::SeqCst),
-            1,
-            "recheck should query existing accepted review read-only"
-        );
+        assert!(err.is::<UncertainOutcome>(), "got: {err:#}");
+        assert!(!err.is::<RecoverableError>());
+        assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+        assert_eq!(get_review_count.load(Ordering::SeqCst), 1);
+        drop(server);
 
-        stop.store(true, Ordering::SeqCst);
-        let _ = std::os::unix::net::UnixStream::connect(&socket);
-        let _ = server.join();
-        let _ = std::fs::remove_file(&socket);
-
-        // Case 2: Review expired (>30 min), first RunDetails fails transiently,
-        // reconnect recovers surviving run read-only via RunDetails without re-submitting.
-        let session_id_2 = Uuid::new_v4().simple().to_string();
-        let socket_2 = crate::client::session_socket(&root, &session_id_2);
-        let listener_2 = UnixListener::bind(&socket_2)?;
-        let stop_2 = Arc::new(AtomicBool::new(false));
-        let stop_2_flag = stop_2.clone();
+        // Case 2: Review expired, first RunDetails fails transiently; reconnect recovers
+        // surviving run read-only via RunDetails without re-submitting.
         let submit_count_2 = Arc::new(AtomicUsize::new(0));
         let submit_2_s = submit_count_2.clone();
         let details_count_2 = Arc::new(AtomicUsize::new(0));
         let details_2_s = details_count_2.clone();
-        let sid_2_s = session_id_2.clone();
-        let server_2 = thread::spawn(move || {
-            for stream in listener_2.incoming() {
-                if stop_2_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(mut stream) = stream else { break };
-                let mut reader = BufReader::new(match stream.try_clone() {
-                    Ok(clone) => clone,
-                    Err(_) => continue,
-                });
-                let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
-                    continue;
-                };
-                match env.request {
-                    Request::SubmitReview { item } => {
-                        submit_2_s.fetch_add(1, Ordering::SeqCst);
-                        let _ = crate::client::send(
-                            &mut stream,
-                            &Reply::Review(Review {
-                                id: "rev-old".into(),
-                                actor: env.actor,
-                                item,
-                                decision: Some(Decision::Run),
-                                runs: vec!["run-surviving".into()],
-                                cells: vec![("c-2".into(), 1)],
-                            }),
-                        );
-                    }
-                    Request::GetReview { .. } => {
-                        let _ = crate::client::send(
-                            &mut stream,
-                            &Reply::Error {
-                                code: "not_found".into(),
-                                message: "The review has expired or the kernel changed.".into(),
-                                cause: None,
-                            },
-                        );
-                    }
-                    Request::Subscribe { .. } => {
-                        let frame = StreamFrame::Projection(Box::new(Projection {
-                            cursor: Cursor {
-                                session: sid_2_s.clone(),
-                                sequence: 1,
-                            },
-                            state: SessionState {
-                                path: None,
-                                lifetime: Lifetime::Headless,
-                                python: PathBuf::from("/usr/bin/python3"),
-                                revision: 1,
-                                saved_revision: 1,
-                                active: None,
-                                pending: vec![],
-                                pause: None,
-                                drafts: vec![],
-                                editor_count: 0,
-                                recovery_available: false,
-                                recovered_drafts: vec![],
-                                unknown_runs: vec![],
-                                stdin_prompt: None,
-                                kernel_pid: None,
-                                kernel_rss_bytes: None,
-                                python_version: None,
-                                vars_generation: 0,
-                                backend: crate::colab::KernelBackend::Local,
-                                drive: None,
-                                draft_generation: 0,
-                                kernel_generation: 0,
-                                drive_sync_in_flight: false,
-                                drive_sync_operation_id: None,
-                                last_drive_pull_outcome: None,
-                            },
-                            cells: vec![],
-                            runs: vec![RunState {
-                                id: "run-surviving".into(),
-                                cell: Some("c-2".into()),
-                                revision: Some(1),
-                                source: "x = 42".into(),
-                                actor: Actor {
-                                    id: env.actor.clone(),
-                                    kind: ActorKind::Cli,
-                                },
-                                started: true,
-                                outcome: Some(Outcome::Succeeded),
-                                outputs: OutputRange {
-                                    owner: OutputOwner::Run {
-                                        id: "run-surviving".into(),
-                                    },
-                                    count: 0,
-                                },
-                                duration_ms: Some(1),
-                                kernel_generation: None,
-                            }],
-                        }));
-                        let _ = crate::client::send(&mut stream, &frame);
-                    }
-                    Request::RunDetails { id } => {
-                        let n = details_2_s.fetch_add(1, Ordering::SeqCst);
-                        if n == 0 {
-                            let _ = crate::client::send(
-                                &mut stream,
-                                &Reply::Error {
-                                    code: "internal".into(),
-                                    message: "transient disconnect".into(),
-                                    cause: None,
-                                },
-                            );
-                        } else {
-                            let _ = crate::client::send(
-                                &mut stream,
-                                &Reply::RunDetails {
-                                    run: RunState {
-                                        id: id.clone(),
-                                        cell: Some("c-2".into()),
-                                        revision: Some(1),
-                                        source: "x = 42".into(),
-                                        actor: Actor {
-                                            id: env.actor,
-                                            kind: ActorKind::Cli,
-                                        },
-                                        started: true,
-                                        outcome: Some(Outcome::Succeeded),
-                                        outputs: OutputRange {
-                                            owner: OutputOwner::Run { id },
-                                            count: 0,
-                                        },
-                                        duration_ms: Some(1),
-                                        kernel_generation: None,
-                                    },
-                                    pause: None,
-                                    outputs: vec![],
-                                    interactive_chart: None,
-                                },
-                            );
-                        }
-                    }
-                    _ => {
-                        let _ = crate::client::send(&mut stream, &Reply::Ok);
-                    }
+        let server_2 = MockGuidedServer::start(move |env, sid| match env.request {
+            Request::SubmitReview { item } => {
+                submit_2_s.fetch_add(1, Ordering::SeqCst);
+                ServerAction::reply(Reply::Review(Review {
+                    id: "rev-old".into(),
+                    actor: env.actor,
+                    item,
+                    decision: Some(Decision::Run),
+                    runs: vec!["run-surviving".into()],
+                    cells: vec![("c-2".into(), 1)],
+                }))
+            }
+            Request::GetReview { .. } => ServerAction::reply(Reply::Error {
+                code: "not_found".into(),
+                message: "The review has expired or the kernel changed.".into(),
+                cause: None,
+            }),
+            Request::Subscribe { .. } => ServerAction::Frame(projection_frame(
+                sid,
+                vec![succeeded_run("run-surviving", "c-2", &env.actor, "x = 42")],
+            )),
+            Request::RunDetails { id } => {
+                if details_2_s.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ServerAction::reply(Reply::Error {
+                        code: "internal".into(),
+                        message: "transient disconnect".into(),
+                        cause: None,
+                    })
+                } else {
+                    ServerAction::reply(run_details_reply(&id, "c-2", &env.actor, "x = 42"))
                 }
             }
-        });
+            _ => ServerAction::reply(Reply::Ok),
+        })?;
 
         let dir_2 = tempfile::tempdir()?;
-        let (scope_file_2, _owner_2) = make_scope(dir_2.path(), &session_id_2)?;
+        let (scope_file_2, _owner_2) = write_scope(
+            dir_2.path(),
+            &server_2.session_id,
+            "agent:live-turbo",
+            live_turbo_policy(),
+            None,
+        )?;
         let recovered = call(
             &json!({
                 "name": "propose_cells",
@@ -1166,225 +1107,43 @@ mod tests {
             &scope_file_2,
         )?;
         assert_eq!(recovered["results"][0]["run"], "run-surviving");
-        assert_eq!(
-            submit_count_2.load(Ordering::SeqCst),
-            1,
-            "SubmitReview MUST only be sent once on read-only run recovery"
-        );
-
-        stop_2.store(true, Ordering::SeqCst);
-        let _ = std::os::unix::net::UnixStream::connect(&socket_2);
-        let _ = server_2.join();
-        let _ = std::fs::remove_file(&socket_2);
-        Ok(())
-    }
-
-    #[test]
-    fn wait_for_decision_queries_get_review_rather_than_review_status() -> Result<()> {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        use std::sync::atomic::AtomicUsize;
-
-        let session_id = Uuid::new_v4().simple().to_string();
-        let root = crate::client::root()?;
-        let socket = crate::client::session_socket(&root, &session_id);
-        let listener = UnixListener::bind(&socket)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = stop.clone();
-        let get_review_calls = Arc::new(AtomicUsize::new(0));
-        let get_review_s = get_review_calls.clone();
-        let review_status_calls = Arc::new(AtomicUsize::new(0));
-        let review_status_s = review_status_calls.clone();
-        let submitted_item = Arc::new(std::sync::Mutex::new(None::<Submission>));
-        let submitted_item_s = submitted_item.clone();
-
-        let server = thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stop_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(mut stream) = stream else { break };
-                let mut reader = BufReader::new(match stream.try_clone() {
-                    Ok(clone) => clone,
-                    Err(_) => continue,
-                });
-                let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
-                    continue;
-                };
-                let reply = match env.request {
-                    Request::SubmitReview { item } => {
-                        *submitted_item_s.lock().unwrap() = Some(item.clone());
-                        Reply::Review(Review {
-                            id: "rev-decided-after-evict".into(),
-                            actor: env.actor,
-                            item,
-                            decision: None,
-                            runs: vec![],
-                            cells: vec![],
-                        })
-                    }
-                    Request::ReviewStatus { .. } => {
-                        review_status_s.fetch_add(1, Ordering::SeqCst);
-                        Reply::Error {
-                            code: "not_found".into(),
-                            message: "review cleared from active reviews".into(),
-                            cause: None,
-                        }
-                    }
-                    Request::GetReview { id } => {
-                        get_review_s.fetch_add(1, Ordering::SeqCst);
-                        let item = submitted_item_s.lock().unwrap().clone().unwrap();
-                        Reply::Review(Review {
-                            id,
-                            actor: env.actor,
-                            item,
-                            decision: Some(Decision::Allow),
-                            runs: vec![],
-                            cells: vec![],
-                        })
-                    }
-                    _ => Reply::Ok,
-                };
-                let _ = crate::client::send(&mut stream, &reply);
-            }
-        });
-
-        let dir = tempfile::tempdir()?;
-        let scope_file = dir.path().join("scope");
-        let turn_id = Uuid::new_v4().to_string();
-        let lock_path = scope_file.with_added_extension(format!("{turn_id}.lock"));
-        let _owner = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&lock_path)?;
-        _owner.try_lock()?;
-        crate::write_atomic(
-            &scope_file,
-            &serde_json::to_vec(&json!({
-                "actor": "agent:guided-test",
-                "turn_id": turn_id,
-                "notebook": dir.path().join("book.tb"),
-                "policy": {"mode": "live", "explore_turbo": false, "live_turbo": false},
-                "session": session_id
-            }))?,
-        )?;
-
-        let result = call(
-            &json!({
-                "name": "create_checkpoint",
-                "arguments": {
-                    "request_id": "req-cp-get-review",
-                    "names": ["x"]
-                }
-            }),
-            &scope_file,
-        )?;
-        assert_eq!(result["decision"], "allow");
-        assert_eq!(
-            review_status_calls.load(Ordering::SeqCst),
-            0,
-            "wait_for_decision must use Request::GetReview, never Request::ReviewStatus"
-        );
-        assert!(
-            get_review_calls.load(Ordering::SeqCst) >= 1,
-            "wait_for_decision must query Request::GetReview"
-        );
-
-        stop.store(true, Ordering::SeqCst);
-        let _ = std::os::unix::net::UnixStream::connect(&socket);
-        let _ = server.join();
-        let _ = std::fs::remove_file(&socket);
+        assert_eq!(submit_count_2.load(Ordering::SeqCst), 1);
         Ok(())
     }
 
     #[test]
     fn guided_call_lost_initial_submit_uses_read_only_find_review_across_expiry_and_recovery()
     -> Result<()> {
-        use crate::protocol::{
-            Actor, ActorKind, Cursor, ErrorCause, Lifetime, OutputOwner, OutputRange, Projection,
-            SessionState, StreamFrame,
-        };
-        use std::os::unix::fs::OpenOptionsExt as _;
-        use std::sync::atomic::AtomicUsize;
-
-        let make_scope = |dir: &Path, session_id: &str| -> Result<(PathBuf, std::fs::File)> {
-            let scope_file = dir.join("scope");
-            let turn_id = Uuid::new_v4().to_string();
-            let lock_path = scope_file.with_added_extension(format!("{turn_id}.lock"));
-            let owner = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&lock_path)?;
-            owner.try_lock()?;
-            crate::write_atomic(
-                &scope_file,
-                &serde_json::to_vec(&json!({
-                    "actor": "agent:live-turbo",
-                    "turn_id": turn_id,
-                    "notebook": dir.join("book.tb"),
-                    "policy": {"mode": "live", "explore_turbo": false, "live_turbo": true},
-                    "session": session_id
-                }))?,
-            )?;
-            Ok((scope_file, owner))
-        };
-
-        let root = crate::client::root()?;
-
-        // Case A: Initial SubmitReview applied on server, response lost, >30 min expires review ->
-        // retry sends strictly read-only Request::FindReview, receives NotFound, returns
-        // UncertainOutcome, and SubmitReview is sent ONLY ONCE!
-        let session_a = Uuid::new_v4().simple().to_string();
-        let socket_a = crate::client::session_socket(&root, &session_a);
-        let listener_a = UnixListener::bind(&socket_a)?;
-        let stop_a = Arc::new(AtomicBool::new(false));
-        let stop_a_flag = stop_a.clone();
+        // Case A: Initial SubmitReview response lost and review expired -> read-only FindReview
+        // returns NotFound -> UncertainOutcome, SubmitReview sent only once.
         let submit_a = Arc::new(AtomicUsize::new(0));
         let submit_a_s = submit_a.clone();
         let find_a = Arc::new(AtomicUsize::new(0));
         let find_a_s = find_a.clone();
-        let server_a = thread::spawn(move || {
-            for stream in listener_a.incoming() {
-                if stop_a_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(mut stream) = stream else { break };
-                let mut reader = BufReader::new(match stream.try_clone() {
-                    Ok(clone) => clone,
-                    Err(_) => continue,
-                });
-                let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
-                    continue;
-                };
-                match env.request {
-                    Request::SubmitReview { .. } => {
-                        submit_a_s.fetch_add(1, Ordering::SeqCst);
-                        // Simulate server applying review, then losing the response before reply!
-                        drop(stream);
-                    }
-                    Request::FindReview { .. } => {
-                        find_a_s.fetch_add(1, Ordering::SeqCst);
-                        let _ = crate::client::send(
-                            &mut stream,
-                            &Reply::Error {
-                                cause: Some(ErrorCause::NotFound),
-                                code: "not_found".into(),
-                                message: "The review was not found or has expired.".into(),
-                            },
-                        );
-                    }
-                    _ => {
-                        let _ = crate::client::send(&mut stream, &Reply::Ok);
-                    }
-                }
+        let server_a = MockGuidedServer::start(move |env, _| match env.request {
+            Request::SubmitReview { .. } => {
+                submit_a_s.fetch_add(1, Ordering::SeqCst);
+                ServerAction::Drop
             }
-        });
+            Request::FindReview { .. } => {
+                find_a_s.fetch_add(1, Ordering::SeqCst);
+                ServerAction::reply(Reply::Error {
+                    cause: Some(ErrorCause::NotFound),
+                    code: "not_found".into(),
+                    message: "The review was not found or has expired.".into(),
+                })
+            }
+            _ => ServerAction::reply(Reply::Ok),
+        })?;
 
         let dir_a = tempfile::tempdir()?;
-        let (scope_a, _owner_a) = make_scope(dir_a.path(), &session_a)?;
+        let (scope_a, _owner_a) = write_scope(
+            dir_a.path(),
+            &server_a.session_id,
+            "agent:live-turbo",
+            live_turbo_policy(),
+            None,
+        )?;
         let err_a = call(
             &json!({
                 "name": "propose_cells",
@@ -1397,166 +1156,59 @@ mod tests {
             &scope_a,
         )
         .unwrap_err();
-        assert!(
-            err_a.is::<UncertainOutcome>(),
-            "expired lost-response SubmitReview must return UncertainOutcome, got: {err_a:#}"
-        );
-        assert_eq!(
-            submit_a.load(Ordering::SeqCst),
-            1,
-            "SubmitReview MUST be sent only once even when initial response is lost"
-        );
-        assert_eq!(
-            find_a.load(Ordering::SeqCst),
-            1,
-            "retry after lost initial SubmitReview response MUST query Request::FindReview"
-        );
+        assert!(err_a.is::<UncertainOutcome>(), "got: {err_a:#}");
+        assert_eq!(submit_a.load(Ordering::SeqCst), 1);
+        assert_eq!(find_a.load(Ordering::SeqCst), 1);
+        drop(server_a);
 
-        stop_a.store(true, Ordering::SeqCst);
-        let _ = std::os::unix::net::UnixStream::connect(&socket_a);
-        let _ = server_a.join();
-        let _ = std::fs::remove_file(&socket_a);
-
-        // Case B: Initial SubmitReview applied on server, response lost, BEFORE expiry ->
-        // retry sends Request::FindReview, receives existing Review, and succeeds cleanly!
-        let session_b = Uuid::new_v4().simple().to_string();
-        let socket_b = crate::client::session_socket(&root, &session_b);
-        let listener_b = UnixListener::bind(&socket_b)?;
-        let stop_b = Arc::new(AtomicBool::new(false));
-        let stop_b_flag = stop_b.clone();
+        // Case B: Initial SubmitReview response lost before expiry -> FindReview recovers
+        // existing Review and completes cleanly without re-submitting.
         let submit_b = Arc::new(AtomicUsize::new(0));
         let submit_b_s = submit_b.clone();
         let find_b = Arc::new(AtomicUsize::new(0));
         let find_b_s = find_b.clone();
-        let stored_review = Arc::new(std::sync::Mutex::new(None::<Review>));
-        let stored_review_s = stored_review.clone();
-        let sid_b_s = session_b.clone();
-        let server_b = thread::spawn(move || {
-            for stream in listener_b.incoming() {
-                if stop_b_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(mut stream) = stream else { break };
-                let mut reader = BufReader::new(match stream.try_clone() {
-                    Ok(clone) => clone,
-                    Err(_) => continue,
+        let stored_review = Arc::new(Mutex::new(None::<Review>));
+        let stored_s = stored_review.clone();
+        let server_b = MockGuidedServer::start(move |env, sid| match env.request {
+            Request::SubmitReview { item } => {
+                submit_b_s.fetch_add(1, Ordering::SeqCst);
+                *stored_s.lock().unwrap() = Some(Review {
+                    id: "rev-found-before-expiry".into(),
+                    actor: env.actor,
+                    item,
+                    decision: Some(Decision::Run),
+                    runs: vec!["run-recovered-once".into()],
+                    cells: vec![("c-recovered".into(), 1)],
                 });
-                let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
-                    continue;
-                };
-                match env.request {
-                    Request::SubmitReview { item } => {
-                        submit_b_s.fetch_add(1, Ordering::SeqCst);
-                        *stored_review_s.lock().unwrap() = Some(Review {
-                            id: "rev-found-before-expiry".into(),
-                            actor: env.actor,
-                            item,
-                            decision: Some(Decision::Run),
-                            runs: vec!["run-recovered-once".into()],
-                            cells: vec![("c-recovered".into(), 1)],
-                        });
-                        // Lose initial response!
-                        drop(stream);
-                    }
-                    Request::FindReview { .. } => {
-                        find_b_s.fetch_add(1, Ordering::SeqCst);
-                        let rev = stored_review_s.lock().unwrap().clone().unwrap();
-                        let _ = crate::client::send(&mut stream, &Reply::Review(rev));
-                    }
-                    Request::Subscribe { .. } => {
-                        let frame = StreamFrame::Projection(Box::new(Projection {
-                            cursor: Cursor {
-                                session: sid_b_s.clone(),
-                                sequence: 1,
-                            },
-                            state: SessionState {
-                                path: None,
-                                lifetime: Lifetime::Headless,
-                                python: PathBuf::from("/usr/bin/python3"),
-                                revision: 1,
-                                saved_revision: 1,
-                                active: None,
-                                pending: vec![],
-                                pause: None,
-                                drafts: vec![],
-                                editor_count: 0,
-                                recovery_available: false,
-                                recovered_drafts: vec![],
-                                unknown_runs: vec![],
-                                stdin_prompt: None,
-                                kernel_pid: None,
-                                kernel_rss_bytes: None,
-                                python_version: None,
-                                vars_generation: 0,
-                                backend: crate::colab::KernelBackend::Local,
-                                drive: None,
-                                draft_generation: 0,
-                                kernel_generation: 0,
-                                drive_sync_in_flight: false,
-                                drive_sync_operation_id: None,
-                                last_drive_pull_outcome: None,
-                            },
-                            cells: vec![],
-                            runs: vec![RunState {
-                                id: "run-recovered-once".into(),
-                                cell: Some("c-recovered".into()),
-                                revision: Some(1),
-                                source: "x = 7".into(),
-                                actor: Actor {
-                                    id: env.actor.clone(),
-                                    kind: ActorKind::Cli,
-                                },
-                                started: true,
-                                outcome: Some(Outcome::Succeeded),
-                                outputs: OutputRange {
-                                    owner: OutputOwner::Run {
-                                        id: "run-recovered-once".into(),
-                                    },
-                                    count: 0,
-                                },
-                                duration_ms: Some(1),
-                                kernel_generation: None,
-                            }],
-                        }));
-                        let _ = crate::client::send(&mut stream, &frame);
-                    }
-                    Request::RunDetails { id } => {
-                        let _ = crate::client::send(
-                            &mut stream,
-                            &Reply::RunDetails {
-                                run: RunState {
-                                    id: id.clone(),
-                                    cell: Some("c-recovered".into()),
-                                    revision: Some(1),
-                                    source: "x = 7".into(),
-                                    actor: Actor {
-                                        id: env.actor,
-                                        kind: ActorKind::Cli,
-                                    },
-                                    started: true,
-                                    outcome: Some(Outcome::Succeeded),
-                                    outputs: OutputRange {
-                                        owner: OutputOwner::Run { id },
-                                        count: 0,
-                                    },
-                                    duration_ms: Some(1),
-                                    kernel_generation: None,
-                                },
-                                pause: None,
-                                outputs: vec![],
-                                interactive_chart: None,
-                            },
-                        );
-                    }
-                    _ => {
-                        let _ = crate::client::send(&mut stream, &Reply::Ok);
-                    }
-                }
+                ServerAction::Drop
             }
-        });
+            Request::FindReview { .. } => {
+                find_b_s.fetch_add(1, Ordering::SeqCst);
+                ServerAction::reply(Reply::Review(stored_s.lock().unwrap().clone().unwrap()))
+            }
+            Request::Subscribe { .. } => ServerAction::Frame(projection_frame(
+                sid,
+                vec![succeeded_run(
+                    "run-recovered-once",
+                    "c-recovered",
+                    &env.actor,
+                    "x = 7",
+                )],
+            )),
+            Request::RunDetails { id } => {
+                ServerAction::reply(run_details_reply(&id, "c-recovered", &env.actor, "x = 7"))
+            }
+            _ => ServerAction::reply(Reply::Ok),
+        })?;
 
         let dir_b = tempfile::tempdir()?;
-        let (scope_b, _owner_b) = make_scope(dir_b.path(), &session_b)?;
+        let (scope_b, _owner_b) = write_scope(
+            dir_b.path(),
+            &server_b.session_id,
+            "agent:live-turbo",
+            live_turbo_policy(),
+            None,
+        )?;
         let ok_b = call(
             &json!({
                 "name": "propose_cells",
@@ -1571,186 +1223,53 @@ mod tests {
         assert_eq!(ok_b["results"][0]["run"], "run-recovered-once");
         assert_eq!(submit_b.load(Ordering::SeqCst), 1);
         assert_eq!(find_b.load(Ordering::SeqCst), 1);
-
-        stop_b.store(true, Ordering::SeqCst);
-        let _ = std::os::unix::net::UnixStream::connect(&socket_b);
-        let _ = server_b.join();
-        let _ = std::fs::remove_file(&socket_b);
         Ok(())
     }
 
     #[test]
     fn guided_call_explore_cells_recovery_respects_existing_review_decision() -> Result<()> {
-        use crate::protocol::{
-            Actor, ActorKind, Cursor, Lifetime, OutputOwner, OutputRange, Projection, SessionState,
-            StreamFrame,
-        };
-        use std::os::unix::fs::OpenOptionsExt as _;
-
-        let root = crate::client::root()?;
-        let make_explore_scope =
-            |dir: &Path, session_id: &str| -> Result<(PathBuf, std::fs::File)> {
-                let scope_file = dir.join("scope");
-                let turn_id = Uuid::new_v4().to_string();
-                let lock_path = scope_file.with_added_extension(format!("{turn_id}.lock"));
-                let owner = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&lock_path)?;
-                owner.try_lock()?;
-                crate::write_atomic(
-                    &scope_file,
-                    &serde_json::to_vec(&json!({
-                        "actor": "agent:explore-recover",
-                        "turn_id": turn_id,
-                        "notebook": dir.join("book.tb"),
-                        "policy": {"mode": "explore", "explore_turbo": false, "live_turbo": false},
-                        "session": session_id
-                    }))?,
-                )?;
-                Ok((scope_file, owner))
-            };
-
         let run_case = |decision: Option<Decision>,
                         runs: Vec<String>,
                         cells: Vec<(String, u64)>|
          -> Result<Result<Value>> {
-            let session_id = Uuid::new_v4().simple().to_string();
-            let socket = crate::client::session_socket(&root, &session_id);
-            let listener = UnixListener::bind(&socket)?;
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_flag = stop.clone();
-            let stored = Arc::new(std::sync::Mutex::new(None::<Review>));
+            let stored = Arc::new(Mutex::new(None::<Review>));
             let stored_s = stored.clone();
-            let sid_s = session_id.clone();
-            let server = thread::spawn(move || {
-                for stream in listener.incoming() {
-                    if stop_flag.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let Ok(mut stream) = stream else { break };
-                    let mut reader = BufReader::new(match stream.try_clone() {
-                        Ok(clone) => clone,
-                        Err(_) => continue,
+            let server = MockGuidedServer::start(move |env, sid| match env.request {
+                Request::SubmitReview { item } => {
+                    *stored_s.lock().unwrap() = Some(Review {
+                        id: "rev-explore-cells".into(),
+                        actor: env.actor,
+                        item,
+                        decision,
+                        runs: runs.clone(),
+                        cells: cells.clone(),
                     });
-                    let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
-                        continue;
-                    };
-                    match env.request {
-                        Request::SubmitReview { item } => {
-                            *stored_s.lock().unwrap() = Some(Review {
-                                id: "rev-explore-cells".into(),
-                                actor: env.actor,
-                                item,
-                                decision,
-                                runs: runs.clone(),
-                                cells: cells.clone(),
-                            });
-                            // Drop initial reply so client recovers via Request::FindReview.
-                            drop(stream);
-                        }
-                        Request::FindReview { .. } => {
-                            let rev = stored_s.lock().unwrap().clone().unwrap();
-                            let _ = crate::client::send(&mut stream, &Reply::Review(rev));
-                        }
-                        Request::Subscribe { .. } => {
-                            let frame = StreamFrame::Projection(Box::new(Projection {
-                                cursor: Cursor {
-                                    session: sid_s.clone(),
-                                    sequence: 1,
-                                },
-                                state: SessionState {
-                                    path: None,
-                                    lifetime: Lifetime::Headless,
-                                    python: PathBuf::from("/usr/bin/python3"),
-                                    revision: 1,
-                                    saved_revision: 1,
-                                    active: None,
-                                    pending: vec![],
-                                    pause: None,
-                                    drafts: vec![],
-                                    editor_count: 0,
-                                    recovery_available: false,
-                                    recovered_drafts: vec![],
-                                    unknown_runs: vec![],
-                                    stdin_prompt: None,
-                                    kernel_pid: None,
-                                    kernel_rss_bytes: None,
-                                    python_version: None,
-                                    vars_generation: 0,
-                                    backend: crate::colab::KernelBackend::Local,
-                                    drive: None,
-                                    draft_generation: 0,
-                                    kernel_generation: 0,
-                                    drive_sync_in_flight: false,
-                                    drive_sync_operation_id: None,
-                                    last_drive_pull_outcome: None,
-                                },
-                                cells: vec![],
-                                runs: runs
-                                    .iter()
-                                    .map(|run_id| RunState {
-                                        id: run_id.clone(),
-                                        cell: Some("c-exp-1".into()),
-                                        revision: Some(1),
-                                        source: "x = 1".into(),
-                                        actor: Actor {
-                                            id: env.actor.clone(),
-                                            kind: ActorKind::Cli,
-                                        },
-                                        started: true,
-                                        outcome: Some(Outcome::Succeeded),
-                                        outputs: OutputRange {
-                                            owner: OutputOwner::Run { id: run_id.clone() },
-                                            count: 0,
-                                        },
-                                        duration_ms: Some(1),
-                                        kernel_generation: None,
-                                    })
-                                    .collect(),
-                            }));
-                            let _ = crate::client::send(&mut stream, &frame);
-                        }
-                        Request::RunDetails { id } => {
-                            let _ = crate::client::send(
-                                &mut stream,
-                                &Reply::RunDetails {
-                                    run: RunState {
-                                        id: id.clone(),
-                                        cell: Some("c-exp-1".into()),
-                                        revision: Some(1),
-                                        source: "x = 1".into(),
-                                        actor: Actor {
-                                            id: env.actor,
-                                            kind: ActorKind::Cli,
-                                        },
-                                        started: true,
-                                        outcome: Some(Outcome::Succeeded),
-                                        outputs: OutputRange {
-                                            owner: OutputOwner::Run { id },
-                                            count: 0,
-                                        },
-                                        duration_ms: Some(1),
-                                        kernel_generation: None,
-                                    },
-                                    pause: None,
-                                    outputs: vec![],
-                                    interactive_chart: None,
-                                },
-                            );
-                        }
-                        _ => {
-                            let _ = crate::client::send(&mut stream, &Reply::Ok);
-                        }
-                    }
+                    ServerAction::Drop
                 }
-            });
+                Request::FindReview { .. } => {
+                    ServerAction::reply(Reply::Review(stored_s.lock().unwrap().clone().unwrap()))
+                }
+                Request::Subscribe { .. } => ServerAction::Frame(projection_frame(
+                    sid,
+                    runs.iter()
+                        .map(|run_id| succeeded_run(run_id, "c-exp-1", &env.actor, "x = 1"))
+                        .collect(),
+                )),
+                Request::RunDetails { id } => {
+                    ServerAction::reply(run_details_reply(&id, "c-exp-1", &env.actor, "x = 1"))
+                }
+                _ => ServerAction::reply(Reply::Ok),
+            })?;
 
             let dir = tempfile::tempdir()?;
-            let (scope_file, _owner) = make_explore_scope(dir.path(), &session_id)?;
-            let outcome = call(
+            let (scope_file, _owner) = write_scope(
+                dir.path(),
+                &server.session_id,
+                "agent:explore-recover",
+                explore_policy(),
+                None,
+            )?;
+            Ok(call(
                 &json!({
                     "name": "propose_cells",
                     "arguments": {
@@ -1760,30 +1279,18 @@ mod tests {
                     }
                 }),
                 &scope_file,
-            );
-
-            stop.store(true, Ordering::SeqCst);
-            let _ = std::os::unix::net::UnixStream::connect(&socket);
-            let _ = server.join();
-            let _ = std::fs::remove_file(&socket);
-            Ok(outcome)
+            ))
         };
 
-        // (a) Decision::Reject -> returns UserRejected (NOT awaiting_user!).
         let rejected = run_case(Some(Decision::Reject), vec![], vec![])?.unwrap_err();
-        assert!(
-            rejected.is::<UserRejected>(),
-            "rejected Explore cell proposal must return UserRejected, got: {rejected:#}"
-        );
+        assert!(rejected.is::<UserRejected>(), "got: {rejected:#}");
 
-        // (b1) Decision::Add -> returns committed approval & cells (NOT awaiting_user!).
         let added = run_case(Some(Decision::Add), vec![], vec![("c-exp-1".into(), 2)])??;
         assert_eq!(added["decision"], "add");
         assert_eq!(added["cells"], json!([["c-exp-1", 2]]));
         assert_eq!(added["results"], json!([]));
         assert!(added.get("status").is_none());
 
-        // (b2) Decision::Run -> returns committed approval, cells, and run results (NOT awaiting_user!).
         let ran = run_case(
             Some(Decision::Run),
             vec!["run-exp-1".into()],
@@ -1794,10 +1301,75 @@ mod tests {
         assert_eq!(ran["results"][0]["run"], "run-exp-1");
         assert!(ran.get("status").is_none());
 
-        // (c) decision: None -> returns awaiting_user.
         let pending = run_case(None, vec![], vec![])??;
         assert_eq!(pending["status"], "awaiting_user");
         assert_eq!(pending["proposal"], "rev-explore-cells");
+        Ok(())
+    }
+
+    #[test]
+    fn wait_for_decision_queries_get_review_rather_than_review_status() -> Result<()> {
+        let get_review_calls = Arc::new(AtomicUsize::new(0));
+        let get_review_s = get_review_calls.clone();
+        let review_status_calls = Arc::new(AtomicUsize::new(0));
+        let review_status_s = review_status_calls.clone();
+        let submitted = Mutex::new(None::<Submission>);
+        let server = MockGuidedServer::start(move |env, _| match env.request {
+            Request::SubmitReview { item } => {
+                *submitted.lock().unwrap() = Some(item.clone());
+                ServerAction::reply(Reply::Review(Review {
+                    id: "rev-decided-after-evict".into(),
+                    actor: env.actor,
+                    item,
+                    decision: None,
+                    runs: vec![],
+                    cells: vec![],
+                }))
+            }
+            Request::ReviewStatus { .. } => {
+                review_status_s.fetch_add(1, Ordering::SeqCst);
+                ServerAction::reply(Reply::Error {
+                    code: "not_found".into(),
+                    message: "review cleared from active reviews".into(),
+                    cause: None,
+                })
+            }
+            Request::GetReview { id } => {
+                get_review_s.fetch_add(1, Ordering::SeqCst);
+                let item = submitted.lock().unwrap().clone().unwrap();
+                ServerAction::reply(Reply::Review(Review {
+                    id,
+                    actor: env.actor,
+                    item,
+                    decision: Some(Decision::Allow),
+                    runs: vec![],
+                    cells: vec![],
+                }))
+            }
+            _ => ServerAction::reply(Reply::Ok),
+        })?;
+
+        let dir = tempfile::tempdir()?;
+        let (scope_file, _owner) = write_scope(
+            dir.path(),
+            &server.session_id,
+            "agent:guided-test",
+            json!({"mode": "live", "explore_turbo": false, "live_turbo": false}),
+            None,
+        )?;
+        let result = call(
+            &json!({
+                "name": "create_checkpoint",
+                "arguments": {
+                    "request_id": "req-cp-get-review",
+                    "names": ["x"]
+                }
+            }),
+            &scope_file,
+        )?;
+        assert_eq!(result["decision"], "allow");
+        assert_eq!(review_status_calls.load(Ordering::SeqCst), 0);
+        assert!(get_review_calls.load(Ordering::SeqCst) >= 1);
         Ok(())
     }
 }

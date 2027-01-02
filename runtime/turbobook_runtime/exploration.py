@@ -1,7 +1,6 @@
 """Run exploration code in a separate interpreter with selected inputs."""
 
 import contextlib
-import math
 import os
 import queue
 import select
@@ -15,6 +14,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -394,7 +394,6 @@ def _container_peer(launch: tuple[str, str, str], *, experiment: bool) -> _Peer:
 
 _DISCARD_TIMEOUT = 5.0
 _OOB_COMMANDS = frozenset(("interrupt", "stdin_reply", "widget_update"))
-_INSPECTION_TIMEOUTS = {"inspect_vars": 8.0, "complete": 8.0, "introspect_schema": 10.0}
 _SPECIAL_FRAME_TOKENS = (
     b'"checkpoint_',
     b'"interrupt"',
@@ -405,29 +404,19 @@ _SPECIAL_FRAME_TOKENS = (
     b'"introspect_schema"',
 )
 
-
-def _finite_num(value: Any) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        try:
-            fv = float(value)
-        except OverflowError:
-            return None
-        if math.isfinite(fv):
-            return fv
-    return None
-
-
-def _inspection_deadline(
-    message: dict[str, Any], default_s: float, anchor_t0: float | None = None
-) -> float:
-    now = time.monotonic()
-    tms = _finite_num(message.get("timeout_ms"))
-    dl = now + (min(default_s, max(0.0, tms / 1000.0)) if tms is not None else default_s)
-    offset = _finite_num(message.get("deadline_offset_ms"))
-    if anchor_t0 is not None and offset is not None:
-        incoming_dl = now if offset <= 0 else anchor_t0 + offset / 1000.0
-        dl = min(dl, incoming_dl)
-    return dl
+if "_inspection_deadline" not in globals():
+    if __package__:
+        from .deadlines import (
+            INSPECTION_TIMEOUTS,
+            _expired_inspection_event,
+            _inspection_deadline,
+        )
+    else:
+        from runtime.turbobook_runtime.deadlines import (
+            INSPECTION_TIMEOUTS,
+            _expired_inspection_event,
+            _inspection_deadline,
+        )
 
 
 def _utf8_json_bytes(value: object) -> bytes:
@@ -439,12 +428,23 @@ def _utf8_json_bytes(value: object) -> bytes:
         return _json_bytes(value)
 
 
-def _expired_inspection_event(cmd: str, request_id: str) -> dict[str, Any]:
-    if cmd == "inspect_vars":
-        return {"event": "variables", "request_id": request_id, "variables": []}
-    if cmd == "complete":
-        return {"event": "completions", "request_id": request_id, "items": []}
-    return {"event": "schema", "request_id": request_id, "tables": [], "error": "Kernel inspection timed out."}
+@dataclass(frozen=True, slots=True)
+class _RawFrameItem:
+    frame: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _InspectionItem:
+    message: dict[str, Any]
+    deadline: float
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckpointItem:
+    message: dict[str, Any]
+
+
+_WorkItem = _RawFrameItem | _InspectionItem | _CheckpointItem
 
 
 def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]) -> None:
@@ -456,7 +456,7 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
         return
 
     replies: queue.SimpleQueue[dict[str, Any] | None] = queue.SimpleQueue()
-    work_queue: queue.SimpleQueue[tuple[bytes, dict[str, Any] | None, float | None] | None] = queue.SimpleQueue()
+    work_queue: queue.SimpleQueue[_WorkItem | None] = queue.SimpleQueue()
     send_lock = threading.Lock()
     peer_closed = threading.Event()
     proxy_t0 = 0.0
@@ -502,34 +502,34 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
                 item = work_queue.get()
                 if item is None:
                     return
-                frame, message, deadline = item
-                if message is not None:
+                if isinstance(item, _InspectionItem):
+                    message = item.message
+                    deadline = item.deadline
                     cmd = message.get("command", "")
-                    if cmd in _INSPECTION_TIMEOUTS:
-                        rid = message.get("request_id", "")
-                        assert deadline is not None
+                    rid = message.get("request_id", "")
 
-                        def _build_inspection(
-                            m: dict[str, Any] = message, dl: float = deadline
-                        ) -> bytes:
-                            remaining = dl - time.monotonic()
-                            if remaining <= 0:
-                                raise TimeoutError("The Explore operation timed out.")
-                            forwarded = dict(m)
-                            forwarded["timeout_ms"] = round(remaining * 1000.0, 3)
-                            forwarded["deadline_offset_ms"] = round((dl - proxy_t0) * 1000.0, 3)
-                            out_frame = _utf8_json_bytes(forwarded) + b"\n"
-                            if len(out_frame) > MAX_FRAME_BYTES:
-                                raise ValueError("The Explore request exceeds the 8 MiB frame limit.")
-                            return out_frame
+                    def _build_inspection(
+                        m: dict[str, Any] = message, dl: float = deadline
+                    ) -> bytes:
+                        remaining = dl - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("The Explore operation timed out.")
+                        forwarded = dict(m)
+                        forwarded["timeout_ms"] = round(remaining * 1000.0, 3)
+                        forwarded["deadline_offset_ms"] = round((dl - proxy_t0) * 1000.0, 3)
+                        out_frame = _utf8_json_bytes(forwarded) + b"\n"
+                        if len(out_frame) > MAX_FRAME_BYTES:
+                            raise ValueError("The Explore request exceeds the 8 MiB frame limit.")
+                        return out_frame
 
-                        try:
-                            peer.send_raw(_build_inspection, deadline=deadline)
-                        except (TimeoutError, ValueError):
-                            send(_json_bytes(_expired_inspection_event(cmd, rid)) + b"\n")
-                            if peer._broken:
-                                return
-                        continue
+                    try:
+                        peer.send_raw(_build_inspection, deadline=deadline)
+                    except (TimeoutError, ValueError):
+                        send(_json_bytes(_expired_inspection_event(cmd, rid)) + b"\n")
+                        if peer._broken:
+                            return
+                elif isinstance(item, _CheckpointItem):
+                    message = item.message
                     cp_deadline = time.monotonic() + EXPERIMENT_TIMEOUT
                     event = checkpoint_event(
                         message,
@@ -539,7 +539,7 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
                     )
                     send(_json_bytes(event) + b"\n")
                 else:
-                    peer.send_raw(frame)
+                    peer.send_raw(item.frame)
         except OSError:
             pass
         finally:
@@ -558,17 +558,17 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
                         if cmd in _OOB_COMMANDS:
                             peer.send_raw(frame, deadline=time.monotonic() + _DISCARD_TIMEOUT)
                             continue
-                        if cmd in _INSPECTION_TIMEOUTS:
-                            dl = _inspection_deadline(message, _INSPECTION_TIMEOUTS[cmd], proxy_t0)
+                        if cmd in INSPECTION_TIMEOUTS:
+                            dl = _inspection_deadline(message, INSPECTION_TIMEOUTS[cmd], proxy_t0)
                             if time.monotonic() >= dl:
                                 send(_json_bytes(_expired_inspection_event(cmd, message.get("request_id", ""))) + b"\n")
                                 continue
-                            work_queue.put((frame, message, dl))
+                            work_queue.put(_InspectionItem(message, dl))
                             continue
                         if cmd.startswith("checkpoint_"):
-                            work_queue.put((frame, message, None))
+                            work_queue.put(_CheckpointItem(message))
                             continue
-                    work_queue.put((frame, None, None))
+                    work_queue.put(_RawFrameItem(frame))
         except (OSError, ValueError):
             pass
         finally:

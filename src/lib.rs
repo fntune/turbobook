@@ -1,7 +1,13 @@
 pub mod agent_runtime;
 pub mod analytics;
 pub mod branches;
-pub mod client;
+#[path = "client.rs"]
+mod client_impl;
+pub mod client {
+    pub use crate::client_impl::*;
+    pub(crate) use crate::client_impl::{encode, receive, root, send, session_socket};
+    pub use crate::session::serve_if_requested;
+}
 pub mod colab;
 pub mod colab_forms;
 pub mod connections;
@@ -12,11 +18,14 @@ pub mod feedback;
 pub mod guided;
 mod history;
 pub mod hosting;
+pub mod ipc;
 pub mod ipynb;
 mod journal;
 pub mod lsp;
 pub mod mcp;
+mod process;
 pub mod protocol;
+pub mod python;
 mod session;
 pub mod storage;
 mod worker;

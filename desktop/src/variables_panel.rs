@@ -19,6 +19,7 @@ use crate::{
     appearance::{Colors, PaneTab},
     connection::{explain, request},
     notebook::Notebook,
+    ui_primitives::{format_size_bytes, format_type_badge},
 };
 
 #[derive(Default)]
@@ -66,29 +67,6 @@ pub(crate) fn filter_variables<'a>(vars: &'a [VarInfo], query: &str) -> Vec<&'a 
                 })
         })
         .collect()
-}
-
-pub(crate) fn format_type_badge(var: &VarInfo) -> String {
-    match var.shape.as_deref().filter(|s| !s.is_empty()) {
-        Some(shape) => format!("{} {shape}", var.type_name),
-        None => var.type_name.clone(),
-    }
-}
-
-pub(crate) fn format_size_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = 1024.0 * 1024.0;
-    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if b < MB {
-        format!("{:.1} KB", b / KB)
-    } else if b < GB {
-        format!("{:.1} MB", b / MB)
-    } else {
-        format!("{:.2} GB", b / GB)
-    }
 }
 
 pub(crate) fn delete_variable_code(name: &str) -> Option<String> {
@@ -157,7 +135,7 @@ impl Notebook {
 
     pub(crate) fn can_delete_variable(&self) -> bool {
         self.connected()
-            && self.pending_destructive_pull.is_none()
+            && !self.has_pending_destructive_pull()
             && self
                 .positions_index_after_active()
                 .is_none_or(|index| index >= self.inherited_count())
@@ -269,7 +247,7 @@ impl Notebook {
         let can_delete = self.can_delete_variable();
         let delete_disabled_tip = if !self.connected() {
             "Reconnect to Python to insert a deletion cell"
-        } else if self.pending_destructive_pull.is_some() {
+        } else if self.has_pending_destructive_pull() {
             "Wait for the Google Drive pull to finish before inserting a deletion cell"
         } else {
             "Select the last inherited cell or a branch cell to insert a deletion cell"
@@ -739,8 +717,10 @@ mod tests {
 
         let window = cx.open_window(gpui_kit::size(px(900.), px(600.)), |w, cx| {
             let mut book = Notebook::unconnected(Some(path.clone()), cx);
-            book.test_connected_override = true;
-            book.test_hold_submitted_cells = true;
+            book.test_transport = Some(crate::test_fixtures::TestNotebookTransport {
+                hold_submitted_cells: true,
+                ..Default::default()
+            });
             let mut snap = crate::notebook::tests::many_cells(2);
             snap.id = "sess-vars".into();
             snap.path = Some(path.clone());
@@ -758,9 +738,10 @@ mod tests {
                 // 1. Clicking "Insert deletion cell" registers a tracked cell submission BEFORE
                 //    dispatch so `has_in_flight_cell_or_draft_work()` blocks destructive Drive pulls.
                 book.delete_variable("x", w, cx);
-                assert_eq!(book.test_submitted_cells.len(), 1);
+                let submitted = &book.test_transport.as_ref().unwrap().submitted_cells;
+                assert_eq!(submitted.len(), 1);
                 assert!(matches!(
-                    &book.test_submitted_cells[0],
+                    &submitted[0],
                     CellSubmission::Add {
                         kind: CellKind::Code,
                         source,
@@ -777,7 +758,6 @@ mod tests {
                 // both before confirmation prompt AND on direct dispatch!
                 let confirm = book.capture_drive_pull_confirm().unwrap();
                 book.sync_notebook_with_drive(false, true, w, cx);
-                assert!(book.pending_drive_pull_confirm.is_none());
                 assert!(
                     book.message
                         .as_deref()
@@ -787,7 +767,11 @@ mod tests {
                 );
                 book.execute_drive_sync(false, true, true, Some(confirm.clone()), w, cx);
                 assert!(
-                    book.test_drive_sync_requests.is_empty(),
+                    book.test_transport
+                        .as_ref()
+                        .unwrap()
+                        .drive_sync_requests
+                        .is_empty(),
                     "destructive Drive pull must not dispatch while deletion cell insertion is in flight"
                 );
 
@@ -816,7 +800,7 @@ mod tests {
                 // Still tracked in `after_publish` until the session stream catches up to seq 2!
                 assert!(book.has_in_flight_cell_or_draft_work());
                 book.receive(next_snap, w, cx);
-                book.finish_published_for_test(w, cx);
+                book.finish_published(w, cx);
                 assert!(
                     !book.has_in_flight_cell_or_draft_work(),
                     "tracked submission must clear once ack and stream event arrive"
@@ -826,8 +810,15 @@ mod tests {
                 //    disabled AND rejected even if invoked directly!
                 let confirm2 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
-                assert_eq!(book.test_drive_sync_requests.len(), 1);
-                assert!(book.pending_destructive_pull.is_some());
+                assert_eq!(
+                    book.test_transport
+                        .as_ref()
+                        .unwrap()
+                        .drive_sync_requests
+                        .len(),
+                    1
+                );
+                assert!(book.has_pending_destructive_pull());
                 assert!(
                     !book.can_delete_variable(),
                     "Insert deletion cell action must be disabled while destructive Drive pull is active"
@@ -835,7 +826,7 @@ mod tests {
 
                 book.delete_variable("y", w, cx);
                 assert_eq!(
-                    book.test_submitted_cells.len(),
+                    book.test_transport.as_ref().unwrap().submitted_cells.len(),
                     1,
                     "delete_variable must reject insertion while destructive Drive pull is active"
                 );

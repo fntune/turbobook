@@ -38,23 +38,22 @@ pub(super) struct Diff {
     scroll: [ScrollHandle; 3],
 }
 
+fn actor_display_name(actor: &turbobook::protocol::Actor) -> &'static str {
+    match actor.kind {
+        ActorKind::Mac => "Mac app",
+        ActorKind::Terminal => "Terminal",
+        ActorKind::Editor => "Another editor",
+        ActorKind::Cli => crate::agent_ui::actor_name(&actor.id),
+    }
+}
+
 fn title(edit: &EditRef) -> String {
     let verb = match edit.kind {
         EditKind::Add => "Added",
         EditKind::Edit => "Edited",
         EditKind::Delete => "Deleted",
     };
-    let actor = match edit.actor.kind {
-        ActorKind::Mac => "Mac app",
-        ActorKind::Terminal => "Terminal",
-        ActorKind::Editor => "Another editor",
-        ActorKind::Cli => match edit.actor.id.as_str() {
-            "vscode" => "VS Code",
-            "zed" => "Zed",
-            id => crate::agent_ui::actor_name(id),
-        },
-    };
-    format!("{verb} by {actor}")
+    format!("{verb} by {}", actor_display_name(&edit.actor))
 }
 
 impl Notebook {

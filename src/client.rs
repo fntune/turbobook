@@ -1,17 +1,18 @@
 use crate::{
     hosting::{HostSession, SshConnection, SshTransport},
+    ipc::{
+        self, Config, cleanup_session_files, compact_sockets, config_path, receive_with_limit,
+        registry_lock, validate_id, write_binding,
+    },
     protocol::*,
     storage,
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
-    fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Write},
-    os::unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
+    fs,
+    io::{self, BufReader, Read},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -19,7 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_FRAME: u64 = 64 * 1024 * 1024;
+pub(crate) use crate::ipc::{encode, receive, root, send, session_socket};
+pub use crate::python::{
+    DiscoveredPython, discover_pythons, find_python_candidate, resolve_python,
+};
 
 #[derive(Clone)]
 pub struct Client {
@@ -152,6 +156,53 @@ pub fn record_recent(path: &Path) -> Result<()> {
     storage::add_recent(&storage::absolute(path)?)
 }
 
+/// Atomically rewrite matching paths in `native-recent.json` under the bounded
+/// `native-recent.lock`, deduplicating while preserving recency order.
+pub fn rewrite_recent_atomic(replacements: &[(PathBuf, PathBuf)]) -> Result<bool> {
+    storage::rewrite_recent_atomic(replacements)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DriveSyncMode {
+    Push {
+        force: bool,
+    },
+    Pull {
+        discard_local: bool,
+        expected_revision: Option<u64>,
+        expected_draft_generation: Option<u64>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DriveSyncRequest {
+    pub mode: DriveSyncMode,
+    pub expected_file_id: Option<String>,
+    pub operation_id: Option<String>,
+}
+
+impl DriveSyncRequest {
+    pub fn push(force: bool) -> Self {
+        Self {
+            mode: DriveSyncMode::Push { force },
+            expected_file_id: None,
+            operation_id: None,
+        }
+    }
+
+    pub fn pull(discard_local: bool) -> Self {
+        Self {
+            mode: DriveSyncMode::Pull {
+                discard_local,
+                expected_revision: None,
+                expected_draft_generation: None,
+            },
+            expected_file_id: None,
+            operation_id: None,
+        }
+    }
+}
+
 impl Client {
     pub fn id(&self) -> &str {
         &self.id
@@ -249,7 +300,13 @@ impl Client {
             remote: None,
             host_directory: None,
         };
-        let config = Config::new(&client, absolute, lifetime, python)?;
+        let config = Config::new(
+            client.id.clone(),
+            client.root.clone(),
+            absolute,
+            lifetime,
+            python,
+        )?;
         let listener = std::os::unix::net::UnixListener::bind(client.socket())?;
         if let Err(error) = storage::write_json(&client.config_path(), &config) {
             let _ = client.cleanup_files();
@@ -786,68 +843,22 @@ impl Client {
         Ok(report)
     }
 
-    pub fn drive_sync(&self, force: bool, pull: bool) -> Result<crate::drive::DriveSyncOutcome> {
-        self.drive_sync_with_options(force, pull, false)
-    }
-
-    pub fn drive_sync_with_options(
-        &self,
-        force: bool,
-        pull: bool,
-        discard_local: bool,
-    ) -> Result<crate::drive::DriveSyncOutcome> {
-        self.drive_sync_with_expectations(force, pull, discard_local, None, None)
-    }
-
-    pub fn drive_sync_with_expectations(
-        &self,
-        force: bool,
-        pull: bool,
-        discard_local: bool,
-        expected_revision: Option<u64>,
-        expected_draft_generation: Option<u64>,
-    ) -> Result<crate::drive::DriveSyncOutcome> {
-        self.drive_sync_with_expected_file_id(
-            force,
-            pull,
-            discard_local,
-            expected_revision,
-            expected_draft_generation,
-            None,
-        )
-    }
-
-    pub fn drive_sync_with_expected_file_id(
-        &self,
-        force: bool,
-        pull: bool,
-        discard_local: bool,
-        expected_revision: Option<u64>,
-        expected_draft_generation: Option<u64>,
-        expected_file_id: Option<String>,
-    ) -> Result<crate::drive::DriveSyncOutcome> {
-        self.drive_sync_with_operation_id(
-            force,
-            pull,
-            discard_local,
-            expected_revision,
-            expected_draft_generation,
-            expected_file_id,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn drive_sync_with_operation_id(
-        &self,
-        force: bool,
-        pull: bool,
-        discard_local: bool,
-        expected_revision: Option<u64>,
-        expected_draft_generation: Option<u64>,
-        expected_file_id: Option<String>,
-        operation_id: Option<String>,
-    ) -> Result<crate::drive::DriveSyncOutcome> {
+    pub fn drive_sync(&self, request: DriveSyncRequest) -> Result<crate::drive::DriveSyncOutcome> {
+        let (force, pull, discard_local, expected_revision, expected_draft_generation) =
+            match request.mode {
+                DriveSyncMode::Push { force } => (force, false, false, None, None),
+                DriveSyncMode::Pull {
+                    discard_local,
+                    expected_revision,
+                    expected_draft_generation,
+                } => (
+                    false,
+                    true,
+                    discard_local,
+                    expected_revision,
+                    expected_draft_generation,
+                ),
+            };
         let Reply::DriveSynced(outcome) = self
             .call(Request::DriveSync {
                 force,
@@ -855,8 +866,8 @@ impl Client {
                 discard_local,
                 expected_revision,
                 expected_draft_generation,
-                expected_file_id,
-                operation_id,
+                expected_file_id: request.expected_file_id,
+                operation_id: request.operation_id,
             })?
             .checked()?
         else {
@@ -877,551 +888,12 @@ impl Client {
         session_socket(&self.root, &self.id)
     }
     fn config_path(&self) -> PathBuf {
-        self.root.join(format!("{}.server", self.id))
+        config_path(&self.root, &self.id)
     }
 
     fn cleanup_files(&self) -> Result<()> {
-        storage::remove(&self.socket())?;
-        storage::remove(&self.config_path())
+        cleanup_session_files(&self.root, &self.id)
     }
-}
-
-#[derive(Deserialize, Serialize)]
-pub(crate) struct Config {
-    pub id: String,
-    pub root: PathBuf,
-    pub path: Option<PathBuf>,
-    pub lifetime: Lifetime,
-    #[serde(default)]
-    pub explicit_python: Option<PathBuf>,
-    pub python: PathBuf,
-    pub cwd: PathBuf,
-}
-
-impl Config {
-    fn new(
-        client: &Client,
-        path: Option<PathBuf>,
-        lifetime: Lifetime,
-        python: Option<&Path>,
-    ) -> Result<Self> {
-        let cwd = if let Some(parent) = path.as_deref().and_then(Path::parent) {
-            parent.to_owned()
-        } else {
-            default_cwd()?
-        };
-        let explicit_python = python.map(std::path::absolute).transpose()?;
-        let python = find_python_candidate(explicit_python.as_deref(), &cwd).unwrap_or_default();
-        Ok(Self {
-            id: client.id.clone(),
-            root: client.root.clone(),
-            path,
-            lifetime,
-            explicit_python,
-            python,
-            cwd,
-        })
-    }
-}
-
-fn default_cwd() -> Result<PathBuf> {
-    let cwd = std::env::current_dir()?;
-    if cwd == Path::new("/")
-        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-        && home.is_dir()
-    {
-        return Ok(home);
-    }
-    Ok(cwd)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiscoveredPython {
-    pub path: PathBuf,
-    pub version: String,
-    pub label: String,
-}
-
-fn resolve_relative(path: &Path, base: &Path) -> Result<PathBuf> {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
-    Ok(std::path::absolute(joined)?)
-}
-
-fn parse_version_tuple(raw: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = raw.split('.');
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts.next()?.parse().ok()?;
-    let patch: u32 = match parts.next() {
-        Some(part) => part.parse().ok()?,
-        None => 0,
-    };
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch))
-}
-
-fn parse_embedded_python_version(name: &str) -> Option<(u32, u32, u32)> {
-    if let Some(version) = parse_version_tuple(name) {
-        return Some(version);
-    }
-    for segment in name.split(['-', '_']) {
-        if let Some(version) = parse_version_tuple(segment) {
-            return Some(version);
-        }
-    }
-    None
-}
-
-fn is_system_bin(dir: &Path) -> bool {
-    dir == Path::new("/usr/bin") || dir == Path::new("/bin")
-}
-
-fn push_candidate(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, candidate: PathBuf) {
-    if candidate.is_file() && seen.insert(candidate.clone()) {
-        out.push(candidate);
-    }
-}
-
-fn push_versioned_bins(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: &Path) {
-    push_candidate(out, seen, dir.join("python3"));
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut versioned: Vec<(u32, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(rest) = name.strip_prefix("python3.") else {
-            continue;
-        };
-        if !rest.is_empty()
-            && rest.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(minor) = rest.parse::<u32>()
-            && minor >= 12
-        {
-            versioned.push((minor, entry.path()));
-        }
-    }
-    versioned.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, path) in versioned {
-        push_candidate(out, seen, path);
-    }
-}
-
-type VersionedEntry = (Option<(u32, u32, u32)>, String, PathBuf);
-
-fn push_versioned_subdirs(
-    out: &mut Vec<PathBuf>,
-    seen: &mut HashSet<PathBuf>,
-    root: &Path,
-    rel_python: &str,
-) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    let mut found: Vec<VersionedEntry> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "Current" || name.starts_with('.') {
-            continue;
-        }
-        let version = parse_embedded_python_version(&name);
-        if let Some((major, minor, _)) = version
-            && (major < 3 || (major == 3 && minor < 12))
-        {
-            continue;
-        }
-        let candidate = entry.path().join(rel_python);
-        if candidate.is_file() {
-            found.push((version, name, candidate));
-        }
-    }
-    found.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    for (_, _, candidate) in found {
-        push_candidate(out, seen, candidate);
-    }
-}
-
-fn python_candidates_with_env(
-    cwd: &Path,
-    virtual_env: Option<&Path>,
-    path_var: Option<&std::ffi::OsStr>,
-    home: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-
-    if let Some(venv) = virtual_env {
-        push_candidate(&mut out, &mut seen, venv.join("bin/python"));
-        push_candidate(&mut out, &mut seen, venv.join("bin/python3"));
-    }
-
-    // Check project virtualenvs at cwd first, then walk up parent project folders.
-    for (depth, dir) in cwd.ancestors().enumerate() {
-        if depth > 0
-            && (dir == Path::new("/")
-                || dir == Path::new("/tmp")
-                || dir == Path::new("/private/tmp")
-                || home.is_some_and(|h| dir == h))
-        {
-            break;
-        }
-        for venv_dir in [".venv", "venv"] {
-            push_candidate(&mut out, &mut seen, dir.join(venv_dir).join("bin/python"));
-            push_candidate(&mut out, &mut seen, dir.join(venv_dir).join("bin/python3"));
-        }
-    }
-
-    let mut deferred_system = Vec::new();
-    if let Some(path) = path_var {
-        for directory in std::env::split_paths(path) {
-            if is_system_bin(&directory) {
-                deferred_system.push(directory);
-                continue;
-            }
-            for name in ["python3", "python"] {
-                push_candidate(&mut out, &mut seen, directory.join(name));
-            }
-        }
-    }
-
-    // Well-known macOS & Unix Python locations (essential when launched from Finder/Spotlight
-    // with minimal PATH=/usr/bin:/bin:/usr/sbin:/sbin).
-    if let Some(home) = home {
-        for rel in [
-            ".pyenv/shims/python3",
-            ".local/share/mise/shims/python3",
-            ".mise/shims/python3",
-            ".asdf/shims/python3",
-        ] {
-            push_candidate(&mut out, &mut seen, home.join(rel));
-        }
-    }
-
-    for dir in [Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")] {
-        push_versioned_bins(&mut out, &mut seen, dir);
-    }
-    if let Some(home) = home {
-        push_versioned_bins(&mut out, &mut seen, &home.join(".local/bin"));
-        push_versioned_subdirs(
-            &mut out,
-            &mut seen,
-            &home.join(".pyenv/versions"),
-            "bin/python3",
-        );
-        push_versioned_subdirs(
-            &mut out,
-            &mut seen,
-            &home.join(".local/share/uv/python"),
-            "bin/python3",
-        );
-        push_versioned_subdirs(
-            &mut out,
-            &mut seen,
-            &home.join("Library/Application Support/uv/python"),
-            "bin/python3",
-        );
-    }
-
-    push_versioned_subdirs(
-        &mut out,
-        &mut seen,
-        Path::new("/Library/Frameworks/Python.framework/Versions"),
-        "bin/python3",
-    );
-
-    if let Some(home) = home {
-        for rel in [
-            "miniforge3/bin/python3",
-            "mambaforge/bin/python3",
-            "miniconda3/bin/python3",
-            "anaconda3/bin/python3",
-            "micromamba/bin/python3",
-        ] {
-            push_candidate(&mut out, &mut seen, home.join(rel));
-        }
-    }
-    for path in [
-        "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
-        "/opt/homebrew/Caskroom/miniconda/base/bin/python3",
-        "/opt/miniconda3/bin/python3",
-        "/opt/anaconda3/bin/python3",
-    ] {
-        push_candidate(&mut out, &mut seen, PathBuf::from(path));
-    }
-
-    // System bins come last: avoids Apple's /usr/bin/python3 (3.9) shadowing Homebrew/pyenv/uv
-    // on macOS while keeping Linux /usr/bin/python3 (3.12+) working seamlessly.
-    if deferred_system.is_empty() {
-        deferred_system.push(PathBuf::from("/usr/bin"));
-    }
-    for directory in deferred_system {
-        for name in ["python3", "python"] {
-            push_candidate(&mut out, &mut seen, directory.join(name));
-        }
-    }
-
-    out
-}
-
-#[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
-fn bundled_python(executable: &Path) -> Option<PathBuf> {
-    let parent = executable.parent()?;
-    let contents = parent.parent()?;
-    if !contents.ends_with("Contents")
-        || !(parent.ends_with("MacOS") || parent.ends_with("Helpers"))
-    {
-        return None;
-    }
-    Some(contents.join("Helpers/python3.13"))
-}
-
-fn python_candidates(cwd: &Path) -> Vec<PathBuf> {
-    // A Store app must start with a working runtime even on a Mac without Python.
-    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
-    if let Ok(executable) = std::env::current_exe()
-        && let Some(python) = bundled_python(&executable)
-    {
-        return vec![python];
-    }
-    let virtual_env = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
-    let path_var = std::env::var_os("PATH");
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    python_candidates_with_env(
-        cwd,
-        virtual_env.as_deref(),
-        path_var.as_deref(),
-        home.as_deref(),
-    )
-}
-
-pub fn find_python_candidate(python: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
-    if let Some(python) = python {
-        return resolve_relative(python, cwd).ok();
-    }
-    python_candidates(cwd).into_iter().next()
-}
-
-pub fn resolve_python(python: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
-    let (_, path) = resolve_python_with_version(python, cwd)?;
-    Ok(path)
-}
-
-pub(crate) fn resolve_python_with_deadline(
-    python: Option<&Path>,
-    cwd: &Path,
-    deadline: Instant,
-) -> Result<PathBuf> {
-    let (_, path) = resolve_python_with_version_deadline(python, cwd, deadline)?;
-    Ok(path)
-}
-
-pub(crate) fn resolve_python_with_version(
-    python: Option<&Path>,
-    cwd: &Path,
-) -> Result<(String, PathBuf)> {
-    resolve_python_with_version_deadline(python, cwd, Instant::now() + Duration::from_secs(15))
-}
-
-pub(crate) fn resolve_python_with_version_deadline(
-    python: Option<&Path>,
-    cwd: &Path,
-    deadline: Instant,
-) -> Result<(String, PathBuf)> {
-    if Instant::now() >= deadline {
-        bail!("Python interpreter discovery timed out");
-    }
-    if let Some(python) = python {
-        return probe_python_with_deadline(&resolve_relative(python, cwd)?, cwd, deadline);
-    }
-    for candidate in python_candidates(cwd) {
-        if Instant::now() >= deadline {
-            bail!("Python interpreter discovery timed out");
-        }
-        let per_probe = (Instant::now() + Duration::from_secs(5)).min(deadline);
-        if let Ok(found) = probe_python_with_deadline(&candidate, cwd, per_probe) {
-            return Ok(found);
-        }
-    }
-    if Instant::now() >= deadline {
-        bail!("Python interpreter discovery timed out");
-    }
-    bail!(
-        "Python 3.12 or later is required. Select an interpreter or activate a virtual environment."
-    )
-}
-
-fn is_virtualenv_python(path: &Path) -> bool {
-    path.parent()
-        .and_then(Path::parent)
-        .is_some_and(|env_root| env_root.join("pyvenv.cfg").is_file())
-}
-
-fn python_source_label(candidate: &Path, executable: &Path) -> String {
-    if is_virtualenv_python(executable) {
-        if let Some(name) = executable
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .and_then(|value| value.to_str())
-        {
-            return name.to_owned();
-        }
-        return "venv".to_owned();
-    }
-    for path in [candidate, executable] {
-        let s = path.to_string_lossy();
-        if s.contains("/.pyenv/") {
-            return "pyenv".to_owned();
-        }
-        if s.contains("/uv/python/") {
-            return "uv".to_owned();
-        }
-        if s.contains("/opt/homebrew/") || s.contains("/usr/local/Cellar/") {
-            return "Homebrew".to_owned();
-        }
-        if s.contains("miniforge")
-            || s.contains("mambaforge")
-            || s.contains("miniconda")
-            || s.contains("anaconda")
-            || s.contains("micromamba")
-        {
-            return "conda".to_owned();
-        }
-        if s.contains("/Library/Frameworks/Python.framework/") {
-            return "Python.org".to_owned();
-        }
-        if s.contains("/mise/") || s.contains("/.mise/") {
-            return "mise".to_owned();
-        }
-        if s.contains("/.asdf/") {
-            return "asdf".to_owned();
-        }
-    }
-    "system".to_owned()
-}
-
-fn probe_python(candidate: &Path, cwd: &Path) -> Result<(String, PathBuf)> {
-    probe_python_with_deadline(candidate, cwd, Instant::now() + Duration::from_secs(5))
-}
-
-fn probe_python_with_deadline(
-    candidate: &Path,
-    cwd: &Path,
-    deadline: Instant,
-) -> Result<(String, PathBuf)> {
-    if Instant::now() >= deadline {
-        bail!("probing Python at {} timed out", candidate.display());
-    }
-    let mut child = Command::new(candidate)
-        .args([
-            "-c",
-            "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\\n{sys.executable}') if sys.version_info >= (3, 12) else sys.exit(1)",
-        ])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("launch Python at {}", candidate.display()))?;
-    let pgid = libc::pid_t::try_from(child.id()).ok();
-    let output = match crate::colab::run_child_with_deadline(&mut child, pgid, None, deadline) {
-        Ok(output) => output,
-        Err(crate::colab::ChildWaitError::TimedOut) => {
-            bail!("probing Python at {} timed out", candidate.display());
-        }
-        Err(crate::colab::ChildWaitError::Io(err)) => return Err(err),
-    };
-    ensure!(
-        output.status.success(),
-        "{} must be Python 3.12 or later",
-        candidate.display()
-    );
-    let stdout = std::str::from_utf8(&output.stdout)?;
-    let mut lines = stdout.lines();
-    let version = lines.next().unwrap_or("").trim().to_owned();
-    let path = PathBuf::from(lines.next().unwrap_or("").trim());
-    ensure!(
-        !version.is_empty() && path.is_absolute() && path.is_file(),
-        "{} did not report a usable interpreter",
-        candidate.display()
-    );
-    Ok((version, path))
-}
-
-pub fn discover_pythons(cwd: &Path) -> Vec<DiscoveredPython> {
-    const MAX_DISCOVERED: usize = 8;
-    const MAX_PROBES: usize = 24;
-
-    let mut discovered = Vec::new();
-    let mut seen_keys = HashSet::new();
-    for candidate in python_candidates(cwd).into_iter().take(MAX_PROBES) {
-        if discovered.len() >= MAX_DISCOVERED {
-            break;
-        }
-        let Ok((version, executable)) = probe_python(&candidate, cwd) else {
-            continue;
-        };
-        let dedup_key = if is_virtualenv_python(&executable) {
-            executable.clone()
-        } else {
-            fs::canonicalize(&executable).unwrap_or_else(|_| executable.clone())
-        };
-        if !seen_keys.insert(dedup_key) {
-            continue;
-        }
-        let label = python_source_label(&candidate, &executable);
-        discovered.push(DiscoveredPython {
-            path: executable,
-            version,
-            label,
-        });
-    }
-    discovered
-}
-
-pub fn serve_if_requested() -> Result<bool> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.first().is_none_or(|value| value != "__serve") {
-        return Ok(false);
-    }
-    let id = args
-        .get(1)
-        .and_then(|id| id.to_str())
-        .context("missing session ID")?;
-    validate_id(id)?;
-    let client = Client {
-        root: root()?,
-        id: id.into(),
-        actor: "cli".into(),
-        remote: None,
-        host_directory: None,
-    };
-    let config: Config =
-        storage::read_optional(&client.config_path())?.context("missing session configuration")?;
-    use std::os::fd::FromRawFd;
-    ensure!(
-        unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) } >= 0,
-        "missing inherited session socket"
-    );
-    let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) };
-    drop(registry_lock(&client.root)?);
-    let result = crate::session::serve(config, listener);
-    client.cleanup_files()?;
-    result?;
-    Ok(true)
 }
 
 fn claim_untitled(client: &Client) -> Result<()> {
@@ -1449,74 +921,14 @@ fn claim_untitled(client: &Client) -> Result<()> {
     Ok(())
 }
 
-fn validate_id(id: &str) -> Result<()> {
-    ensure!(
-        id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "invalid session ID"
-    );
-    Ok(())
-}
-
-pub(crate) fn root() -> Result<PathBuf> {
-    let root = match std::env::var_os("TURBOBOOK_RUNTIME_DIR") {
-        Some(path) => std::path::absolute(path)?,
-        // The sandbox gives the GUI its own home directory. Keep this path short
-        // for sockaddr_un. The helper receives the same directory at spawn.
-        #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
-        None => std::env::home_dir()
-            .context("missing app container")?
-            .join(".tb"),
-        #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
-        None => PathBuf::from(format!("/tmp/turbobook-{}", unsafe { libc::getuid() })),
-    };
-    storage::private_dir(&root)?;
-    Ok(root)
-}
-
-pub(crate) fn registry_lock(root: &Path) -> Result<File> {
-    storage::lock(&root.join("registry.lock"))
-}
-
-pub(crate) fn binding(root: &Path, path: &Path) -> PathBuf {
-    root.join(format!(
-        "{}.notebook",
-        storage::digest(path.as_os_str().as_bytes())
-    ))
-}
-
-pub(crate) fn write_binding(root: &Path, path: &Path, id: &str) -> Result<()> {
-    storage::write_json(&binding(root, path), &id)
-}
-
-pub(crate) fn lookup(root: &Path, path: &Path) -> Result<Option<Client>> {
-    let Some(id) = storage::read_optional::<String>(&binding(root, path))? else {
-        return Ok(None);
-    };
-    validate_id(&id)?;
-    let client = Client {
+fn lookup(root: &Path, path: &Path) -> Result<Option<Client>> {
+    Ok(ipc::lookup_live_session_id(root, path)?.map(|id| Client {
         root: root.into(),
         id,
         actor: "cli".into(),
         remote: None,
         host_directory: None,
-    };
-    Ok(client.stream().is_ok().then_some(client))
-}
-
-// macOS reserves 104 bytes for the address including the terminating NUL.
-// Sandbox container paths include the account name and the bundle identifier.
-fn compact_sockets(root: &Path) -> bool {
-    cfg!(target_os = "macos") && root.as_os_str().len() + "/".len() + 32 + ".sock".len() >= 104
-}
-
-pub(crate) fn session_socket(root: &Path, id: &str) -> PathBuf {
-    if compact_sockets(root) {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use sha2::{Digest as _, Sha256};
-        // Retain 80 bits in 14 filename bytes. bind() rejects an occupied name.
-        return root.join(URL_SAFE_NO_PAD.encode(&Sha256::digest(id)[..10]));
-    }
-    root.join(format!("{id}.sock"))
+    }))
 }
 
 fn discover(root: &Path) -> Result<Vec<Client>> {
@@ -1546,75 +958,6 @@ fn discover(root: &Path) -> Result<Vec<Client>> {
         }
     }
     Ok(clients)
-}
-
-pub(crate) fn send(stream: &mut impl Write, value: &impl Serialize) -> Result<()> {
-    stream.write_all(&encode(value)?)?;
-    Ok(())
-}
-
-pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
-    encode_with_limit(value, MAX_FRAME as usize)
-}
-
-pub(crate) fn encode_with_limit(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    write_frame(&mut bytes, value, limit)?;
-    Ok(bytes)
-}
-
-pub(crate) fn encoded_size(value: &impl Serialize, limit: usize) -> Result<usize> {
-    write_frame(io::sink(), value, limit)
-}
-
-fn write_frame(writer: impl Write, value: &impl Serialize, limit: usize) -> Result<usize> {
-    let mut frame = LimitedWriter {
-        writer,
-        remaining: limit,
-    };
-    serde_json::to_writer(&mut frame, value)?;
-    frame.write_all(b"\n")?;
-    Ok(limit - frame.remaining)
-}
-
-struct LimitedWriter<W> {
-    writer: W,
-    remaining: usize,
-}
-
-impl<W: Write> Write for LimitedWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.remaining {
-            return Err(io::Error::other("session message is too large"));
-        }
-        let count = self.writer.write(bytes)?;
-        self.remaining -= count;
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
-}
-
-pub(crate) fn receive<T: DeserializeOwned>(stream: &mut impl BufRead) -> Result<Option<T>> {
-    receive_with_limit(stream, MAX_FRAME)
-}
-
-fn receive_with_limit<T: DeserializeOwned>(
-    stream: &mut impl BufRead,
-    limit: u64,
-) -> Result<Option<T>> {
-    let mut bytes = vec![];
-    let count = stream.take(limit).read_until(b'\n', &mut bytes)?;
-    if count == 0 {
-        return Ok(None);
-    }
-    ensure!(
-        bytes.last() == Some(&b'\n'),
-        "incomplete or oversized session message"
-    );
-    Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
 fn pause_for_run(run: &RunState, pause: Option<&Pause>) -> Option<Pause> {
@@ -1884,18 +1227,6 @@ pub fn wait_for_event(client: &Client, after: u64, timeout: Duration) -> Result<
 mod tests {
     use super::*;
 
-    #[test]
-    fn store_processes_share_the_bundled_interpreter() {
-        let contents = Path::new("/Applications/Turbobook.app/Contents");
-        for binary in ["MacOS/Turbobook", "Helpers/turbobook"] {
-            assert_eq!(
-                bundled_python(&contents.join(binary)),
-                Some(contents.join("Helpers/python3.13"))
-            );
-        }
-        assert_eq!(bundled_python(Path::new("/usr/bin/turbobook")), None);
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn long_container_paths_support_session_discovery_and_cleanup() -> Result<()> {
@@ -1914,103 +1245,6 @@ mod tests {
         clients[0].cleanup_files()?;
         assert!(!socket.exists());
         assert!(discover(&root)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn find_python_candidate_prefers_explicit_and_local_venv_without_spawning() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let explicit = dir.path().join("custom-py");
-        assert_eq!(
-            find_python_candidate(Some(&explicit), dir.path()),
-            Some(std::path::absolute(&explicit)?)
-        );
-        assert_eq!(
-            find_python_candidate(Some(Path::new("rel/python")), dir.path()),
-            Some(std::path::absolute(dir.path().join("rel/python"))?)
-        );
-        let venv_python = dir.path().join(".venv/bin/python");
-        fs::create_dir_all(venv_python.parent().unwrap())?;
-        fs::write(&venv_python, b"not even executable")?;
-        // Only check .venv preference when VIRTUAL_ENV is not overriding it in the test env.
-        if std::env::var_os("VIRTUAL_ENV").is_none() {
-            assert_eq!(find_python_candidate(None, dir.path()), Some(venv_python));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn python_candidates_discovers_ancestor_venv_and_gui_locations_ahead_of_system_bin()
-    -> Result<()> {
-        let fake_home = tempfile::tempdir()?;
-        let project = fake_home.path().join("work/project");
-        let nested = project.join("notebooks");
-        fs::create_dir_all(&nested)?;
-
-        // Ancestor .venv wins for nested notebooks.
-        let ancestor_venv = project.join(".venv/bin/python");
-        fs::create_dir_all(ancestor_venv.parent().unwrap())?;
-        fs::write(&ancestor_venv, b"")?;
-
-        let candidates = python_candidates_with_env(
-            &nested,
-            None,
-            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
-            Some(fake_home.path()),
-        );
-        assert_eq!(candidates.first(), Some(&ancestor_venv));
-
-        // Without a project venv and with minimal macOS LaunchServices PATH,
-        // pyenv/uv/local-bin candidates are discovered ahead of /usr/bin/python3
-        // while <3.12 versions and *-config helpers are ignored.
-        let outside = tempfile::tempdir()?;
-        let pyenv_shim = fake_home.path().join(".pyenv/shims/python3");
-        let pyenv_old = fake_home.path().join(".pyenv/versions/3.11.9/bin/python3");
-        let pyenv_new = fake_home.path().join(".pyenv/versions/3.13.7/bin/python3");
-        let uv_old = fake_home
-            .path()
-            .join(".local/share/uv/python/cpython-3.11.15-macos-aarch64-none/bin/python3");
-        let uv_new = fake_home
-            .path()
-            .join(".local/share/uv/python/cpython-3.12.12-macos-aarch64-none/bin/python3");
-        let local_py314 = fake_home.path().join(".local/bin/python3.14");
-        let local_config = fake_home.path().join(".local/bin/python3.14-config");
-        for path in [
-            &pyenv_shim,
-            &pyenv_old,
-            &pyenv_new,
-            &uv_old,
-            &uv_new,
-            &local_py314,
-            &local_config,
-        ] {
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, b"")?;
-        }
-
-        let gui_candidates = python_candidates_with_env(
-            outside.path(),
-            None,
-            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
-            Some(fake_home.path()),
-        );
-        assert_eq!(gui_candidates.first(), Some(&pyenv_shim));
-        assert!(gui_candidates.contains(&local_py314));
-        assert!(gui_candidates.contains(&pyenv_new));
-        assert!(gui_candidates.contains(&uv_new));
-        assert!(!gui_candidates.contains(&pyenv_old));
-        assert!(!gui_candidates.contains(&uv_old));
-        assert!(!gui_candidates.contains(&local_config));
-        if let Some(sys_pos) = gui_candidates
-            .iter()
-            .position(|p| p == Path::new("/usr/bin/python3"))
-        {
-            let pyenv_pos = gui_candidates
-                .iter()
-                .position(|p| p == &pyenv_shim)
-                .unwrap();
-            assert!(pyenv_pos < sys_pos);
-        }
         Ok(())
     }
 
@@ -2104,54 +1338,6 @@ mod tests {
             assert_eq!(refusal.code, "not_found");
             assert_eq!(refusal.cause, Some(ErrorCause::NotFound));
         }
-        Ok(())
-    }
-
-    #[test]
-    fn probe_python_timeout_returns_promptly_when_setsid_descendant_holds_stdout_open() -> Result<()>
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir()?;
-        let pid_file = dir.path().join("probe_detached.pid");
-        let real_py = resolve_python(None, dir.path())?;
-        let wrapper = dir.path().join("setsid-python-probe");
-        let script = format!(
-            "#!/bin/sh\nexec \"{}\" -c \"\nimport subprocess, sys, time\n\
-             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], \
-             start_new_session=True, stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.DEVNULL)\n\
-             open(r'{}', 'w').write(str(p.pid))\n\
-             time.sleep(30)\n\"\n",
-            real_py.display(),
-            pid_file.display()
-        );
-        fs::write(&wrapper, script)?;
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
-
-        let start = Instant::now();
-        let err = probe_python_with_deadline(
-            &wrapper,
-            dir.path(),
-            Instant::now() + Duration::from_millis(180),
-        )
-        .unwrap_err()
-        .to_string();
-        let elapsed = start.elapsed();
-
-        if let Ok(pid_text) = fs::read_to_string(&pid_file)
-            && let Ok(pid) = pid_text.trim().parse::<libc::pid_t>()
-            && pid > 0
-        {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-        }
-
-        assert!(err.contains("timed out"), "{err}");
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "detached setsid() descendant blocked probe_python_with_deadline for {elapsed:?}"
-        );
         Ok(())
     }
 }

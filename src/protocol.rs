@@ -1101,6 +1101,96 @@ pub enum Request {
     },
 }
 
+impl Request {
+    /// Single source of truth for requests permitted inside `Request::AtNotebook`.
+    /// Rejects nested `Request::AtNotebook` and session-control commands (`Stop`, `Attach`, etc.).
+    pub(crate) fn at_notebook_allowed(&self) -> bool {
+        matches!(
+            self,
+            Self::ApplyEdit { .. }
+                | Self::Branch { .. }
+                | Self::Explore { .. }
+                | Self::NotebookCells { .. }
+                | Self::RunInline { .. }
+                | Self::RunMetadata { .. }
+                | Self::EvalMetadata { .. }
+                | Self::RunDetails { .. }
+                | Self::GetRunState { .. }
+                | Self::FindReview { .. }
+                | Self::GetReview { .. }
+                | Self::GetEdit { .. }
+                | Self::RestartKernel { .. }
+                | Self::SwitchBackend { .. }
+                | Self::ColabUpload { .. }
+                | Self::ColabDownload { .. }
+                | Self::DriveSync { .. }
+                | Self::Status
+                | Self::Snapshot
+                | Self::ClearOutputs { .. }
+                | Self::RunRange { .. }
+                | Self::MoveCell { .. }
+                | Self::DuplicateCell { .. }
+                | Self::SetCellKind { .. }
+                | Self::SplitCell { .. }
+                | Self::MergeCells { .. }
+                | Self::SetCellCollapsed { .. }
+                | Self::SetSqlMeta { .. }
+                | Self::UndoStructure
+                | Self::RedoStructure
+                | Self::RestartAndRunAll
+                | Self::Variables
+                | Self::Connections
+                | Self::IntrospectSchema { .. }
+                | Self::Complete { .. }
+        )
+    }
+
+    /// True for requests that mutate notebook document, execution, kernel, or sync state
+    /// and therefore must be rejected while pending recovery is unresolved.
+    pub(crate) fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            Self::ApplyEdit { .. }
+                | Self::Add { .. }
+                | Self::Edit { .. }
+                | Self::Delete { .. }
+                | Self::Run { .. }
+                | Self::Eval { .. }
+                | Self::EvalWithImports { .. }
+                | Self::SubmitReview { .. }
+                | Self::ResolveReview { .. }
+                | Self::RestartKernel { .. }
+                | Self::SwitchBackend { .. }
+                | Self::DriveSync { .. }
+                | Self::ClearOutputs { .. }
+                | Self::RunRange { .. }
+                | Self::MoveCell { .. }
+                | Self::DuplicateCell { .. }
+                | Self::SetCellKind { .. }
+                | Self::SplitCell { .. }
+                | Self::MergeCells { .. }
+                | Self::SetCellCollapsed { .. }
+                | Self::SetSqlMeta { .. }
+                | Self::CellBlock { .. }
+                | Self::UndoStructure
+                | Self::RedoStructure
+                | Self::RestartAndRunAll
+                | Self::Keep { .. }
+                | Self::Save { .. }
+                | Self::Draft { .. }
+        )
+    }
+
+    /// True for requests blocked while the session is locked in `reopen_required` state.
+    pub(crate) fn blocked_while_reopen_required(&self) -> bool {
+        self.is_mutating()
+            || matches!(
+                self,
+                Self::WidgetUpdate { .. } | Self::Resume { .. } | Self::Resolve { .. }
+            )
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Event {
     pub sequence: u64,
@@ -1395,7 +1485,7 @@ mod tests {
     #[test]
     fn drive_sync_committed_with_error_round_trips_and_checked_maps_to_refusal() {
         let outcome = crate::drive::DriveSyncOutcome {
-            action: "pulled".into(),
+            action: crate::drive::DriveSyncAction::Pulled,
             conflict: false,
             local_path: PathBuf::from("/tmp/demo.ipynb"),
             drive: crate::drive::DriveSyncMeta {
@@ -1479,7 +1569,7 @@ mod tests {
         let decoded_comp: DrivePullCompletion = serde_json::from_value(encoded_comp).unwrap();
         assert_eq!(decoded_comp, completion);
 
-        // Legacy payload without `discard_drafts` MUST default safely to `false`.
+        // Legacy payload without `discard_drafts` defaults safely to `false`.
         let legacy_comp: DrivePullCompletion = serde_json::from_value(json!({
             "operation_id": "op-legacy",
             "committed": true
@@ -1529,8 +1619,7 @@ mod tests {
         assert_eq!(minimal_status.drive_sync_operation_id, None);
         assert_eq!(minimal_status.last_drive_pull_outcome, None);
 
-        // Worst-case `SessionStatus` with all fields at maximum permitted sizes and a 4,096-byte
-        // notebook path MUST serialize strictly within <= 1,024 bytes!
+        // Worst-case `SessionStatus` with max-size fields and a 4,096-byte path stays <= 1,024 bytes.
         let long_path = format!("/{}", "a".repeat(4095));
         assert_eq!(long_path.len(), 4096);
         let max_op_id = "o".repeat(MAX_DRIVE_SYNC_OPERATION_ID_BYTES);

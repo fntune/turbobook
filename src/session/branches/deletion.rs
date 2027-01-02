@@ -17,7 +17,9 @@ impl Session {
     pub(in crate::session) fn branch_deletion_version(&self) -> Result<BranchDeletionVersion> {
         ensure!(self.branch.child(), "Select a notebook branch.");
         ensure!(
-            self.recovery.is_none() && self.recovery_clean() && self.pending.is_empty(),
+            self.recovery.pending.is_none()
+                && self.recovery_clean()
+                && self.queue.pending.is_empty(),
             "Finish pending runs, resolve recovery and save unsaved branch work before deletion."
         );
         Ok(BranchDeletionVersion {
@@ -84,13 +86,13 @@ impl Session {
             DeletionTarget::Closed(hash) => hash,
         };
         // A new session must not open between the recovery check and file removal.
-        let _registry = client::registry_lock(&self.config.root)?;
+        let _registry = ipc::registry_lock(&self.config.root)?;
         let _lock = self.branch.transaction()?;
         let mut family = self.branch.read()?;
         let path = family.child_path(&self.branch.id, id)?;
         family.removable(id)?;
         ensure!(
-            client::lookup(&self.config.root, path)?.is_none(),
+            ipc::lookup_live_session_id(&self.config.root, path)?.is_none(),
             "The branch was reopened. Review deletion again."
         );
         self.require_no_recovery(path)?;

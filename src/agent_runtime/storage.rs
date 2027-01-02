@@ -1,10 +1,10 @@
 use super::{
-    AdapterConfig,
-    host::{self, AgentCall},
-};
-use super::{
-    AgentThread, TurnRecord, TurnStatus, UserError,
-    recovery::{self, ReplyRecovery},
+    AdapterConfig, AgentCall, AgentThread, RecoveredReply, TurnRecord, TurnStatus, UserError,
+    event_log::{
+        done_marker_path_in, events_path_in, log_finished_for_at_least, recover_turn_from_log,
+        remove_if_present, turn_socket_alive, validate_private_dir, write_private_durable,
+    },
+    recovery::{self, ReplyRecovery, ThreadLease},
 };
 use crate::hosting::{AgentTransport, SshConnection, SshTransport};
 use anyhow::{Context, Result, ensure};
@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write as _},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt as _},
+    io::ErrorKind,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -90,32 +90,49 @@ enum MergedThread {
     Deleted,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ListMode {
+    Recovering,
+    ReadOnly,
+}
+
+/// Zero-cost lifecycle seam for concurrency-race tests; production uses ZST `NoopHooks`.
+trait StorageHooks {
+    fn after_recovery_load(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn on_event_log_error(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn before_repair(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn after_display_primary_check(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct NoopHooks;
+
+impl StorageHooks for NoopHooks {}
+
 #[derive(Clone)]
 pub struct ThreadStore {
     pub(super) project: PathBuf,
+    backend: StoreBackend,
+}
+
+#[derive(Clone)]
+enum StoreBackend {
+    Local(LocalThreadStore),
+    Hosted(Arc<AgentTransport>),
+}
+
+#[derive(Clone)]
+pub(super) struct LocalThreadStore {
     pub(super) dir: PathBuf,
     pub(super) events_dir: PathBuf,
     recovery: ReplyRecovery,
-    pub(super) transport: Option<Arc<AgentTransport>>,
-}
-
-pub(super) struct ThreadLease(Option<File>);
-
-impl ThreadLease {
-    pub(super) fn unlock(mut self) -> std::io::Result<()> {
-        self.0.take().expect("active thread lock").unlock()
-    }
-}
-
-impl Drop for ThreadLease {
-    fn drop(&mut self) {
-        // A concurrent child can inherit the descriptor until exec.
-        if let Some(file) = self.0.take()
-            && let Err(error) = file.unlock()
-        {
-            eprintln!("Turbobook thread history lock: {error}");
-        }
-    }
 }
 
 pub(super) fn now() -> u128 {
@@ -153,15 +170,30 @@ impl ThreadStore {
         );
         Ok(Self {
             project: project.to_owned(),
-            dir: PathBuf::new(),
-            events_dir: PathBuf::new(),
-            recovery: ReplyRecovery::new(PathBuf::new()),
-            transport: Some(Arc::new(transport)),
+            backend: StoreBackend::Hosted(Arc::new(transport)),
         })
     }
 
     pub fn is_hosted(&self) -> bool {
-        self.transport.is_some()
+        matches!(self.backend, StoreBackend::Hosted(_))
+    }
+
+    pub(super) fn transport(&self) -> Option<&Arc<AgentTransport>> {
+        match &self.backend {
+            StoreBackend::Hosted(transport) => Some(transport),
+            StoreBackend::Local(_) => None,
+        }
+    }
+
+    fn local(&self) -> &LocalThreadStore {
+        match &self.backend {
+            StoreBackend::Local(local) => local,
+            StoreBackend::Hosted(_) => panic!("local ThreadStore operation called on hosted store"),
+        }
+    }
+
+    pub(super) fn local_dir(&self) -> &Path {
+        &self.local().dir
     }
 
     pub fn at(project: &Path, data: &Path) -> Result<Self> {
@@ -179,97 +211,35 @@ impl ThreadStore {
             .recursive(true)
             .mode(0o700)
             .create(&dir)?;
-        let metadata = fs::symlink_metadata(&dir)?;
-        ensure!(
-            metadata.is_dir()
-                && metadata.mode() & 0o077 == 0
-                && metadata.uid() == unsafe { libc::geteuid() },
-            "The thread folder must be private."
-        );
+        validate_private_dir(&dir, "The thread folder must be private.")?;
         Ok(Self {
             project,
-            dir,
-            events_dir,
-            recovery: ReplyRecovery::new(data.join("reply-recovery").join(format!("{key:x}"))),
-            transport: None,
+            backend: StoreBackend::Local(LocalThreadStore {
+                dir,
+                events_dir,
+                recovery: ReplyRecovery::new(data.join("reply-recovery").join(format!("{key:x}"))),
+            }),
         })
     }
 
     pub fn create(&self, title: &str, agent: AdapterConfig) -> Result<AgentThread> {
-        if let Some(transport) = &self.transport {
-            return transport.call(
+        match &self.backend {
+            StoreBackend::Hosted(transport) => transport.call(
                 &self.project,
                 AgentCall::Create {
                     title: title.into(),
                     agent,
                 },
-            );
+            ),
+            StoreBackend::Local(local) => local.create(title, agent),
         }
-        ensure!(!title.trim().is_empty(), UserError("Enter a thread name."));
-        let record = AgentThread::empty(Uuid::new_v4().to_string(), title.trim(), agent);
-        self.save(&record)?;
-        Ok(record)
     }
 
     pub fn list(&self) -> Result<Vec<AgentThread>> {
-        if let Some(transport) = &self.transport {
-            return transport.call(&self.project, AgentCall::List);
+        match &self.backend {
+            StoreBackend::Hosted(transport) => transport.call(&self.project, AgentCall::List),
+            StoreBackend::Local(local) => local.list_with_mode(ListMode::Recovering),
         }
-        let recovered: BTreeSet<_> = self
-            .recovery
-            .thread_ids()
-            .unwrap_or_else(|error| {
-                eprintln!("Turbobook cannot list reply recovery: {error:#}");
-                self.recovery.unprotected_ids()
-            })
-            .into_iter()
-            .collect();
-        let mut ids = recovered.clone();
-        let mut tombstoned = BTreeSet::new();
-        let mut pending_cancels = Vec::new();
-        match fs::read_dir(&self.dir) {
-            Ok(entries) => {
-                for entry in entries {
-                    let path = entry?.path();
-                    match path.extension().and_then(|ext| ext.to_str()) {
-                        Some("json") => {
-                            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
-                                ids.insert(id.to_owned());
-                            }
-                        }
-                        Some("deleted") => {
-                            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
-                                tombstoned.insert(id.to_owned());
-                            }
-                        }
-                        Some("cancel") => {
-                            pending_cancels.push(path);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Err(error) if !recovered.is_empty() => {
-                eprintln!("Turbobook cannot list ordinary thread history: {error}");
-            }
-            Err(error) => return Err(error.into()),
-        }
-        for id in &tombstoned {
-            ids.remove(id);
-            self.resume_tombstoned_delete(id);
-        }
-        for cancel_path in pending_cancels {
-            self.retry_cancel_sidecar(&cancel_path);
-        }
-        let mut rows = Vec::with_capacity(ids.len());
-        for id in ids {
-            match self.open_thread(&id, recovered.contains(&id)) {
-                Ok(row) => rows.push(row),
-                Err(error) => eprintln!("Turbobook thread history {id}: {error:#}"),
-            }
-        }
-        rows.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
-        Ok(rows)
     }
 
     /// Read all non-deleted threads WITHOUT running crash-recovery cancellation
@@ -277,43 +247,201 @@ impl ThreadStore {
     /// completed unsaved replies (including Explore proposals) are never
     /// prematurely classified as abandoned and cancelled.
     pub fn list_readonly(&self) -> Result<Vec<AgentThread>> {
-        if let Some(transport) = &self.transport {
-            return transport.call(&self.project, AgentCall::ListReadOnly);
+        match &self.backend {
+            StoreBackend::Hosted(transport) => {
+                transport.call(&self.project, AgentCall::ListReadOnly)
+            }
+            StoreBackend::Local(local) => local.list_with_mode(ListMode::ReadOnly),
         }
-        let recovered: BTreeSet<_> = self
-            .recovery
-            .thread_ids()
-            .context("list reply recovery")?
-            .into_iter()
-            .collect();
+    }
+
+    pub fn rename(&self, id: &str, title: &str) -> Result<AgentThread> {
+        match &self.backend {
+            StoreBackend::Hosted(transport) => transport.call(
+                &self.project,
+                AgentCall::Rename {
+                    thread: id.into(),
+                    title: title.into(),
+                },
+            ),
+            StoreBackend::Local(local) => local.rename(id, title),
+        }
+    }
+
+    pub fn delete(&self, id: &str) -> Result<AgentThread> {
+        match &self.backend {
+            StoreBackend::Hosted(transport) => {
+                transport.call(&self.project, AgentCall::Delete { thread: id.into() })
+            }
+            StoreBackend::Local(local) => local.delete(id),
+        }
+    }
+
+    pub fn read_saved(&self, id: &str) -> Result<AgentThread> {
+        match &self.backend {
+            StoreBackend::Hosted(transport) => {
+                transport.call(&self.project, AgentCall::Read { thread: id.into() })
+            }
+            StoreBackend::Local(local) => local.read_saved(id),
+        }
+    }
+
+    pub fn has_unprotected_replies(&self) -> bool {
+        match &self.backend {
+            StoreBackend::Hosted(_) => false,
+            StoreBackend::Local(local) => local.recovery.has_unprotected(),
+        }
+    }
+
+    pub fn unprotected_replies(&self) -> Vec<String> {
+        match &self.backend {
+            StoreBackend::Hosted(_) => Vec::new(),
+            StoreBackend::Local(local) => local.recovery.unprotected_replies(),
+        }
+    }
+
+    pub fn protect_replies(&self) -> Result<()> {
+        match &self.backend {
+            StoreBackend::Hosted(_) => Ok(()),
+            StoreBackend::Local(local) => local.protect_replies(),
+        }
+    }
+
+    pub fn persist_recovered_reply(&self, reply: RecoveredReply) -> Result<AgentThread> {
+        match &self.backend {
+            StoreBackend::Hosted(transport) => {
+                transport.call(&self.project, AgentCall::RecoverReply { reply })
+            }
+            StoreBackend::Local(local) => local.persist_recovered_reply(reply),
+        }
+    }
+
+    pub fn is_turn_live(&self, thread_id: &str, turn: Uuid) -> Result<bool> {
+        match &self.backend {
+            StoreBackend::Hosted(transport) => transport.call(
+                &self.project,
+                AgentCall::TurnLive {
+                    thread: thread_id.into(),
+                    turn,
+                },
+            ),
+            StoreBackend::Local(local) => local.is_turn_live(thread_id, turn),
+        }
+    }
+
+    pub fn read_latest(&self, id: &str) -> Result<AgentThread> {
+        match &self.backend {
+            StoreBackend::Hosted(transport) => {
+                transport.call(&self.project, AgentCall::Read { thread: id.into() })
+            }
+            StoreBackend::Local(local) => local.read_latest_with_hooks(id, true, &mut NoopHooks),
+        }
+    }
+
+    pub(super) fn lock(&self, id: &str) -> Result<ThreadLease> {
+        self.local().lock(id)
+    }
+
+    pub(super) fn read_locked(&self, id: &str) -> Result<AgentThread> {
+        self.local().read_locked(id)
+    }
+
+    pub(super) fn preserve_reply(
+        &self,
+        row: AgentThread,
+        lease: &mut Option<ThreadLease>,
+    ) -> super::HistoryWarning {
+        self.local().preserve_reply(row, lease)
+    }
+
+    pub(super) fn save(&self, row: &AgentThread) -> Result<()> {
+        self.local().save(row)
+    }
+}
+
+impl LocalThreadStore {
+    fn create(&self, title: &str, agent: AdapterConfig) -> Result<AgentThread> {
+        ensure!(!title.trim().is_empty(), UserError("Enter a thread name."));
+        let record = AgentThread::empty(Uuid::new_v4().to_string(), title.trim(), agent);
+        self.save(&record)?;
+        Ok(record)
+    }
+
+    fn list_with_mode(&self, mode: ListMode) -> Result<Vec<AgentThread>> {
+        let recovered: BTreeSet<_> = match mode {
+            ListMode::Recovering => self
+                .recovery
+                .thread_ids()
+                .unwrap_or_else(|error| {
+                    eprintln!("Turbobook cannot list reply recovery: {error:#}");
+                    self.recovery.unprotected_ids()
+                })
+                .into_iter()
+                .collect(),
+            ListMode::ReadOnly => self
+                .recovery
+                .thread_ids()
+                .context("list reply recovery")?
+                .into_iter()
+                .collect(),
+        };
         let mut ids = recovered.clone();
         let mut tombstoned = BTreeSet::new();
-        for entry in fs::read_dir(&self.dir)? {
-            let path = entry?.path();
-            match path.extension().and_then(|ext| ext.to_str()) {
-                Some("json") => {
-                    if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
-                        ids.insert(id.to_owned());
+        let mut pending_cancels = Vec::new();
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => Some(entries),
+            Err(error) if mode == ListMode::Recovering && !recovered.is_empty() => {
+                eprintln!("Turbobook cannot list ordinary thread history: {error}");
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(entries) = entries {
+            for entry in entries {
+                let path = entry?.path();
+                match path.extension().and_then(|ext| ext.to_str()) {
+                    Some("json") => {
+                        if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                            ids.insert(id.to_owned());
+                        }
                     }
-                }
-                Some("deleted") => {
-                    if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
-                        tombstoned.insert(id.to_owned());
+                    Some("deleted") => {
+                        if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                            tombstoned.insert(id.to_owned());
+                        }
                     }
+                    Some("cancel") if mode == ListMode::Recovering => {
+                        pending_cancels.push(path);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         for id in &tombstoned {
             ids.remove(id);
+            if mode == ListMode::Recovering {
+                self.resume_tombstoned_delete(id);
+            }
+        }
+        for cancel_path in pending_cancels {
+            self.retry_cancel_sidecar(&cancel_path);
         }
         let mut rows = Vec::with_capacity(ids.len());
         for id in ids {
-            match self.read_latest_with_recovery(&id, recovered.contains(&id)) {
-                Ok(row) => rows.push(row),
-                Err(error) if is_missing(&error) => {}
-                Err(error) => {
-                    return Err(error).with_context(|| format!("read thread history {id}"));
+            let has_recovery = recovered.contains(&id);
+            match mode {
+                ListMode::Recovering => match self.open_thread(&id, has_recovery, &mut NoopHooks) {
+                    Ok(row) => rows.push(row),
+                    Err(error) => eprintln!("Turbobook thread history {id}: {error:#}"),
+                },
+                ListMode::ReadOnly => {
+                    match self.read_latest_with_hooks(&id, has_recovery, &mut NoopHooks) {
+                        Ok(row) => rows.push(row),
+                        Err(error) if is_missing(&error) => {}
+                        Err(error) => {
+                            return Err(error).with_context(|| format!("read thread history {id}"));
+                        }
+                    }
                 }
             }
         }
@@ -321,16 +449,7 @@ impl ThreadStore {
         Ok(rows)
     }
 
-    pub fn rename(&self, id: &str, title: &str) -> Result<AgentThread> {
-        if let Some(transport) = &self.transport {
-            return transport.call(
-                &self.project,
-                AgentCall::Rename {
-                    thread: id.into(),
-                    title: title.into(),
-                },
-            );
-        }
+    fn rename(&self, id: &str, title: &str) -> Result<AgentThread> {
         let title = title.trim();
         ensure!(!title.is_empty(), UserError("Enter a thread name."));
         ensure!(
@@ -345,42 +464,19 @@ impl ThreadStore {
         Ok(row)
     }
 
-    pub fn delete(&self, id: &str) -> Result<AgentThread> {
-        if let Some(transport) = &self.transport {
-            return transport.call(&self.project, AgentCall::Delete { thread: id.into() });
-        }
-        self.delete_with_tombstone_sync(id, |dir| dir.sync_all())
-    }
-
-    #[cfg(test)]
-    pub(super) fn delete_with_tombstone_dir_sync(
-        &self,
-        id: &str,
-        sync_dir: impl FnOnce(&File) -> std::io::Result<()>,
-    ) -> Result<AgentThread> {
-        self.delete_with_tombstone_sync(id, sync_dir)
-    }
-
-    fn delete_with_tombstone_sync(
-        &self,
-        id: &str,
-        sync_dir: impl FnOnce(&File) -> std::io::Result<()>,
-    ) -> Result<AgentThread> {
+    fn delete(&self, id: &str) -> Result<AgentThread> {
         let _lease = self.lock(id)?;
         let tombstone = self.tombstone_path(id)?;
         let row = if tombstone.try_exists()? {
             serde_json::from_slice::<AgentThread>(&fs::read(&tombstone)?)
                 .context("read thread deletion tombstone")?
         } else {
-            // Inspect event logs strictly BEFORE committing deletion or cancelling
-            // any session turn: unreadable event logs must abort cleanly rather than
-            // falling back to a stale Running record and cancelling completed work.
+            // Inspect event logs strictly BEFORE committing deletion so unreadable
+            // event logs abort cleanly without cancelling completed work.
             let row = self.read_for_delete(id)?;
-            // Commit a durable, fsynced deletion tombstone (+ parent dir sync) BEFORE
-            // deleting recovery backups, primary history, or event logs. If writing
-            // or syncing the tombstone fails, roll back `.deleted` so original files
-            // and recovery copies stay intact.
-            write_private_durable_with_sync(&tombstone, &serde_json::to_vec(&row)?, sync_dir)?;
+            // Commit an fsynced deletion tombstone (+ parent dir sync) BEFORE removing
+            // recovery backups, primary history, or event logs.
+            write_private_durable(&tombstone, &serde_json::to_vec(&row)?)?;
             row
         };
         self.finish_tombstoned_delete_locked(id, &row, &tombstone)?;
@@ -448,10 +544,10 @@ impl ThreadStore {
         }
         if !self.events_dir.as_os_str().is_empty() {
             for turn in &row.turns {
-                if let Ok(path) = host::events_path_in(&self.events_dir, &turn.id) {
+                if let Ok(path) = events_path_in(&self.events_dir, &turn.id) {
                     remove_if_present(&path)?;
                 }
-                if let Ok(done) = host::done_marker_path_in(&self.events_dir, &turn.id) {
+                if let Ok(done) = done_marker_path_in(&self.events_dir, &turn.id) {
                     remove_if_present(&done)?;
                 }
             }
@@ -471,7 +567,7 @@ impl ThreadStore {
         if lease.try_lock().is_err() {
             return;
         }
-        let _lease = ThreadLease(Some(lease));
+        let _lease = ThreadLease::new(lease);
         if let Err(error) = self.resume_tombstoned_delete_locked(id, &tombstone) {
             eprintln!("Turbobook resuming deleted thread cleanup {id}: {error:#}");
         }
@@ -527,11 +623,11 @@ impl ThreadStore {
         }
     }
 
-    pub(super) fn lock(&self, id: &str) -> Result<ThreadLease> {
+    fn lock(&self, id: &str) -> Result<ThreadLease> {
         self.retry_unprotected(id)?;
         let lease = self.lease(id)?;
         match lease.try_lock() {
-            Ok(()) => Ok(ThreadLease(Some(lease))),
+            Ok(()) => Ok(ThreadLease::new(lease)),
             Err(fs::TryLockError::WouldBlock) => {
                 Err(UserError("Wait for the reply to finish in the other window.").into())
             }
@@ -539,7 +635,7 @@ impl ThreadStore {
         }
     }
 
-    pub(super) fn lease(&self, id: &str) -> Result<File> {
+    fn lease(&self, id: &str) -> Result<File> {
         Uuid::parse_str(id).context("invalid local thread ID")?;
         let file = OpenOptions::new()
             .read(true)
@@ -570,10 +666,7 @@ impl ThreadStore {
         Ok(PrimaryRead::Present(row))
     }
 
-    pub fn read_saved(&self, id: &str) -> Result<AgentThread> {
-        if let Some(transport) = &self.transport {
-            return transport.call(&self.project, AgentCall::Read { thread: id.into() });
-        }
+    fn read_saved(&self, id: &str) -> Result<AgentThread> {
         match self.read_primary(id)? {
             PrimaryRead::Present(row) => Ok(row),
             PrimaryRead::Deleted => Err(thread_deleted_error()),
@@ -583,30 +676,11 @@ impl ThreadStore {
         }
     }
 
-    #[cfg(test)]
-    pub fn read(&self, id: &str) -> Result<AgentThread> {
-        self.open_thread(id, true)
-    }
-
-    fn open_thread(&self, id: &str, check_recovery: bool) -> Result<AgentThread> {
-        self.open_thread_with_hooks(
-            id,
-            check_recovery,
-            || Ok(()),
-            || Ok(()),
-            || Ok(()),
-            || Ok(()),
-        )
-    }
-
-    fn open_thread_with_hooks(
+    fn open_thread(
         &self,
         id: &str,
         check_recovery: bool,
-        after_recovery_load: impl FnOnce() -> Result<()>,
-        on_event_log_error: impl FnOnce() -> Result<()>,
-        before_repair: impl FnOnce() -> Result<()>,
-        after_display_primary_check: impl FnOnce() -> Result<()>,
+        hooks: &mut impl StorageHooks,
     ) -> Result<AgentThread> {
         if self.is_tombstoned(id)? {
             self.resume_tombstoned_delete(id);
@@ -617,7 +691,7 @@ impl ThreadStore {
         } else {
             None
         };
-        after_recovery_load()?;
+        hooks.after_recovery_load()?;
         let mut row = self.display_thread(id, copy.as_deref())?;
         let recovered_events = match self.recover_from_events(&mut row) {
             Ok(recovered) => recovered,
@@ -625,16 +699,12 @@ impl ThreadStore {
                 // Transient I/O read errors must retain the Running record so
                 // recovery retries later without cancelling or failing the turn.
                 eprintln!("Turbobook agent event recovery: {error}");
-                on_event_log_error()?;
-                self.ensure_not_deleted_for_display(
-                    id,
-                    copy.is_some(),
-                    after_display_primary_check,
-                )?;
+                hooks.on_event_log_error()?;
+                self.ensure_not_deleted_for_display(id, copy.is_some(), hooks)?;
                 return Ok(row);
             }
         };
-        before_repair()?;
+        hooks.before_repair()?;
         let has_pending_cancel = row.turns.iter().any(|turn| turn.pending_cancel);
         if copy.is_some()
             || recovered_events
@@ -645,7 +715,7 @@ impl ThreadStore {
                 let lease = self.lease(id)?;
                 match lease.try_lock() {
                     Ok(()) => {
-                        let _lease = ThreadLease(Some(lease));
+                        let _lease = ThreadLease::new(lease);
                         Ok(Some(self.read_locked(id)?))
                     }
                     Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -668,7 +738,7 @@ impl ThreadStore {
         } else {
             self.prune_finished_events(&row, EVENT_LOG_GRACE);
         }
-        self.ensure_not_deleted_for_display(id, copy.is_some(), after_display_primary_check)?;
+        self.ensure_not_deleted_for_display(id, copy.is_some(), hooks)?;
         Ok(row)
     }
 
@@ -684,13 +754,13 @@ impl ThreadStore {
         &self,
         id: &str,
         had_copy: bool,
-        after_first_primary_check: impl FnOnce() -> Result<()>,
+        hooks: &mut impl StorageHooks,
     ) -> Result<()> {
         if self.is_tombstoned(id)? {
             return Err(thread_deleted_error());
         }
         if self.primary_missing(id) {
-            after_first_primary_check()?;
+            hooks.after_display_primary_check()?;
             if !had_copy {
                 return Err(thread_deleted_error());
             }
@@ -707,11 +777,11 @@ impl ThreadStore {
         Ok(())
     }
 
-    fn available_copy(&self, id: &str) -> Result<Option<std::sync::Arc<AgentThread>>> {
+    fn available_copy(&self, id: &str) -> Result<Option<Arc<AgentThread>>> {
         self.available_copy_inner(id, true)
     }
 
-    fn available_copy_for_mutation(&self, id: &str) -> Result<Option<std::sync::Arc<AgentThread>>> {
+    fn available_copy_for_mutation(&self, id: &str) -> Result<Option<Arc<AgentThread>>> {
         self.available_copy_inner(id, false)
     }
 
@@ -719,7 +789,7 @@ impl ThreadStore {
         &self,
         id: &str,
         allow_permission_denied: bool,
-    ) -> Result<Option<std::sync::Arc<AgentThread>>> {
+    ) -> Result<Option<Arc<AgentThread>>> {
         match self.recovery.get(id) {
             Err(error)
                 if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
@@ -754,9 +824,8 @@ impl ThreadStore {
             }
             PrimaryRead::Deleted => Ok(MergedThread::Deleted),
             PrimaryRead::Missing => match copy {
-                // A missing ordinary file can be rebuilt from the complete snapshot ONLY
-                // when no deletion tombstone was committed and the recovery copy was not
-                // cleared by a concurrent deletion.
+                // Rebuild from recovery snapshot ONLY when no deletion tombstone was
+                // committed and the recovery copy was not cleared by a concurrent delete.
                 Some(copy) => {
                     if self.is_tombstoned(id)? {
                         return Ok(MergedThread::Deleted);
@@ -815,7 +884,7 @@ impl ThreadStore {
         }
     }
 
-    pub(super) fn read_locked(&self, id: &str) -> Result<AgentThread> {
+    fn read_locked(&self, id: &str) -> Result<AgentThread> {
         self.read_locked_inner(id, true)
     }
 
@@ -940,7 +1009,7 @@ impl ThreadStore {
         turn: &mut TurnRecord,
         close_scope: bool,
     ) -> std::io::Result<bool> {
-        let Some(recovered) = host::recover_turn_from_log(&self.events_dir, &turn.id)? else {
+        let Some(recovered) = recover_turn_from_log(&self.events_dir, &turn.id)? else {
             return Ok(false);
         };
         turn.response = recovered.response;
@@ -957,7 +1026,7 @@ impl ThreadStore {
         Ok(true)
     }
 
-    pub(super) fn prune_finished_events(&self, row: &AgentThread, grace: Duration) {
+    fn prune_finished_events(&self, row: &AgentThread, grace: Duration) {
         if self.events_dir.as_os_str().is_empty() {
             return;
         }
@@ -965,19 +1034,19 @@ impl ThreadStore {
             if turn.running() {
                 continue;
             }
-            let Ok(path) = host::events_path_in(&self.events_dir, &turn.id) else {
+            let Ok(path) = events_path_in(&self.events_dir, &turn.id) else {
                 continue;
             };
-            if host::log_finished_for_at_least(&self.events_dir, &turn.id, grace) {
+            if log_finished_for_at_least(&self.events_dir, &turn.id, grace) {
                 let _ = remove_if_present(&path);
-                if let Ok(done) = host::done_marker_path_in(&self.events_dir, &turn.id) {
+                if let Ok(done) = done_marker_path_in(&self.events_dir, &turn.id) {
                     let _ = remove_if_present(&done);
                 }
             }
         }
     }
 
-    pub(super) fn preserve_reply(
+    fn preserve_reply(
         &self,
         row: AgentThread,
         lease: &mut Option<ThreadLease>,
@@ -992,28 +1061,11 @@ impl ThreadStore {
         }
     }
 
-    pub fn has_unprotected_replies(&self) -> bool {
-        if self.transport.is_some() {
-            return false;
-        }
-        self.recovery.has_unprotected()
-    }
-
-    pub fn unprotected_replies(&self) -> Vec<String> {
-        if self.transport.is_some() {
-            return Vec::new();
-        }
-        self.recovery.unprotected_replies()
-    }
-
     fn retry_unprotected(&self, id: &str) -> Result<()> {
         self.recovery.retry(id, |row| self.save(row))
     }
 
-    pub fn protect_replies(&self) -> Result<()> {
-        if self.transport.is_some() {
-            return Ok(());
-        }
+    fn protect_replies(&self) -> Result<()> {
         let mut result = Ok(());
         for id in self.recovery.unprotected_ids() {
             result = result.and(self.retry_unprotected(&id));
@@ -1021,10 +1073,7 @@ impl ThreadStore {
         result
     }
 
-    pub fn persist_recovered_reply(&self, reply: super::RecoveredReply) -> Result<AgentThread> {
-        if let Some(transport) = &self.transport {
-            return transport.call(&self.project, AgentCall::RecoverReply { reply });
-        }
+    fn persist_recovered_reply(&self, reply: RecoveredReply) -> Result<AgentThread> {
         Uuid::parse_str(&reply.thread_id).context("invalid local thread ID")?;
         Uuid::parse_str(&reply.turn_id).context("invalid agent turn ID")?;
         ensure!(
@@ -1119,18 +1168,9 @@ impl ThreadStore {
         }
     }
 
-    pub fn is_turn_live(&self, thread_id: &str, turn: Uuid) -> Result<bool> {
-        if let Some(transport) = &self.transport {
-            return transport.call(
-                &self.project,
-                AgentCall::TurnLive {
-                    thread: thread_id.into(),
-                    turn,
-                },
-            );
-        }
+    fn is_turn_live(&self, thread_id: &str, turn: Uuid) -> Result<bool> {
         Uuid::parse_str(thread_id).context("invalid local thread ID")?;
-        if host::turn_socket_alive(turn) {
+        if turn_socket_alive(turn) {
             return Ok(true);
         }
         let lease = self.lease(thread_id)?;
@@ -1142,7 +1182,7 @@ impl ThreadStore {
             Err(fs::TryLockError::WouldBlock) => {
                 let turn_str = turn.to_string();
                 Ok(self
-                    .read_latest(thread_id)
+                    .read_latest_with_hooks(thread_id, true, &mut NoopHooks)
                     .ok()
                     .and_then(|row| row.turns.last().cloned())
                     .is_some_and(|last| last.id == turn_str && last.running()))
@@ -1151,99 +1191,11 @@ impl ThreadStore {
         }
     }
 
-    pub fn read_latest(&self, id: &str) -> Result<AgentThread> {
-        if let Some(transport) = &self.transport {
-            return transport.call(&self.project, AgentCall::Read { thread: id.into() });
-        }
-        self.read_latest_with_recovery(id, true)
-    }
-
-    fn read_latest_with_recovery(&self, id: &str, check_recovery: bool) -> Result<AgentThread> {
-        self.read_latest_with_recovery_hook(id, check_recovery, || Ok(()))
-    }
-
-    #[cfg(test)]
-    pub(super) fn read_latest_with_hook(
-        &self,
-        id: &str,
-        after_recovery_load: impl FnOnce() -> Result<()>,
-    ) -> Result<AgentThread> {
-        self.read_latest_with_recovery_hook(id, true, after_recovery_load)
-    }
-
-    #[cfg(test)]
-    pub(super) fn read_with_hook(
-        &self,
-        id: &str,
-        after_recovery_load: impl FnOnce() -> Result<()>,
-    ) -> Result<AgentThread> {
-        if self.is_tombstoned(id)? {
-            self.resume_tombstoned_delete(id);
-            return Err(thread_deleted_error());
-        }
-        let copy = self.available_copy(id)?;
-        after_recovery_load()?;
-        self.display_thread(id, copy.as_deref())
-    }
-
-    #[cfg(test)]
-    pub(super) fn open_thread_with_test_hooks(
-        &self,
-        id: &str,
-        after_recovery_load: impl FnOnce() -> Result<()>,
-        before_repair: impl FnOnce() -> Result<()>,
-    ) -> Result<AgentThread> {
-        self.open_thread_with_hooks(
-            id,
-            true,
-            after_recovery_load,
-            || Ok(()),
-            before_repair,
-            || Ok(()),
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn open_thread_with_all_test_hooks(
+    fn read_latest_with_hooks(
         &self,
         id: &str,
         check_recovery: bool,
-        after_recovery_load: impl FnOnce() -> Result<()>,
-        on_event_log_error: impl FnOnce() -> Result<()>,
-        before_repair: impl FnOnce() -> Result<()>,
-    ) -> Result<AgentThread> {
-        self.open_thread_with_hooks(
-            id,
-            check_recovery,
-            after_recovery_load,
-            on_event_log_error,
-            before_repair,
-            || Ok(()),
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn open_thread_with_display_check_hook(
-        &self,
-        id: &str,
-        before_repair: impl FnOnce() -> Result<()>,
-        after_display_primary_check: impl FnOnce() -> Result<()>,
-    ) -> Result<AgentThread> {
-        self.open_thread_with_hooks(
-            id,
-            true,
-            || Ok(()),
-            || Ok(()),
-            before_repair,
-            after_display_primary_check,
-        )
-    }
-
-    fn read_latest_with_recovery_hook(
-        &self,
-        id: &str,
-        check_recovery: bool,
-        after_recovery_load: impl FnOnce() -> Result<()>,
+        hooks: &mut impl StorageHooks,
     ) -> Result<AgentThread> {
         if self.is_tombstoned(id)? {
             return Err(thread_deleted_error());
@@ -1253,7 +1205,7 @@ impl ThreadStore {
         } else {
             None
         };
-        after_recovery_load()?;
+        hooks.after_recovery_load()?;
         let mut row = self.with_copy(id, copy.as_deref())?;
         if let Err(error) = self.recover_from_events_inner(&mut row, false) {
             eprintln!("Turbobook agent event recovery: {error}");
@@ -1261,7 +1213,7 @@ impl ThreadStore {
         Ok(row)
     }
 
-    pub(super) fn save(&self, row: &AgentThread) -> Result<()> {
+    fn save(&self, row: &AgentThread) -> Result<()> {
         crate::write_atomic(
             &self.dir.join(format!("{}.json", row.id)),
             &serde_json::to_vec(row)?,
@@ -1275,52 +1227,6 @@ fn is_missing(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == ErrorKind::NotFound)
-}
-
-pub(super) fn remove_if_present(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn write_private_durable(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_private_durable_with_sync(path, bytes, |dir| dir.sync_all())
-}
-
-fn write_private_durable_with_sync(
-    path: &Path,
-    bytes: &[u8],
-    sync_parent: impl FnOnce(&File) -> std::io::Result<()>,
-) -> Result<()> {
-    let parent = path.parent().context("path needs a parent")?;
-    // Open the parent directory handle BEFORE publishing the target path so
-    // directory-open errors fail before any marker exists on disk.
-    let parent_dir = File::open(parent)?;
-    let existed = path.try_exists()?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)
-        .with_context(|| format!("commit {}", path.display()))?;
-    if let Err(sync_error) = sync_parent(&parent_dir) {
-        if !existed {
-            if let Err(rollback_error) = remove_if_present(path) {
-                eprintln!(
-                    "Turbobook could not roll back un-synced {}: {rollback_error:#}",
-                    path.display()
-                );
-            } else {
-                let _ = parent_dir.sync_all();
-            }
-        }
-        return Err(sync_error)
-            .with_context(|| format!("sync parent directory after committing {}", path.display()));
-    }
-    Ok(())
 }
 
 enum CancelOutcome {
@@ -1380,5 +1286,378 @@ fn cancel_session_turn(session: &str, turn_id: &str, actor: &str) -> CancelOutco
     {
         Ok(_) => CancelOutcome::Done,
         Err(error) => CancelOutcome::Retry(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_runtime::{TurnContext, TurnEvent, event_log};
+    use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    type HookFn<'a> = Box<dyn FnMut() -> Result<()> + 'a>;
+
+    #[derive(Default)]
+    struct TestHooks<'a> {
+        after_recovery_load: Option<HookFn<'a>>,
+        on_event_log_error: Option<HookFn<'a>>,
+        before_repair: Option<HookFn<'a>>,
+        after_display_primary_check: Option<HookFn<'a>>,
+    }
+
+    impl StorageHooks for TestHooks<'_> {
+        fn after_recovery_load(&mut self) -> Result<()> {
+            self.after_recovery_load.as_mut().map_or(Ok(()), |f| f())
+        }
+        fn on_event_log_error(&mut self) -> Result<()> {
+            self.on_event_log_error.as_mut().map_or(Ok(()), |f| f())
+        }
+        fn before_repair(&mut self) -> Result<()> {
+            self.before_repair.as_mut().map_or(Ok(()), |f| f())
+        }
+        fn after_display_primary_check(&mut self) -> Result<()> {
+            self.after_display_primary_check
+                .as_mut()
+                .map_or(Ok(()), |f| f())
+        }
+    }
+
+    fn test_adapter() -> AdapterConfig {
+        AdapterConfig {
+            cli: None,
+            executable: "/usr/bin/false".into(),
+            arguments: vec![],
+        }
+    }
+
+    fn sample_turn(id: &str, response: &str, status: TurnStatus) -> TurnRecord {
+        TurnRecord {
+            id: id.into(),
+            actor: "agent:test".into(),
+            prompt: "prompt".into(),
+            response: response.into(),
+            inline: false,
+            activity: vec![],
+            links: vec![],
+            context: TurnContext::default(),
+            status,
+            scope: None,
+            pending_cancel: false,
+            session: None,
+            inherited: false,
+            notebook_branch: None,
+        }
+    }
+
+    fn seed_primary_and_recovery(
+        temp: &tempfile::TempDir,
+    ) -> Result<(ThreadStore, AgentThread, PathBuf, PathBuf, PathBuf)> {
+        let project = temp.path().join("project");
+        fs::create_dir(&project)?;
+        let store = ThreadStore::at(&project, &temp.path().join("state"))?;
+        let mut row_a = store.create("Thread", test_adapter())?;
+        row_a.turns.push(sample_turn(
+            &Uuid::new_v4().to_string(),
+            "turn A recovery",
+            TurnStatus::Complete,
+        ));
+        store.local().recovery.write(&row_a)?;
+        let mut row_b = row_a.clone();
+        row_b.turns.push(sample_turn(
+            &Uuid::new_v4().to_string(),
+            "turn B primary",
+            TurnStatus::Complete,
+        ));
+        row_b.updated += 1;
+        store.save(&row_b)?;
+        let sidecar_dir = temp
+            .path()
+            .join("state/reply-recovery")
+            .join(store.local_dir().file_name().unwrap());
+        let recovery_file = sidecar_dir.join(format!("{}.json", row_b.id));
+        let primary_file = store.local_dir().join(format!("{}.json", row_b.id));
+        let tombstone_file = store.local_dir().join(format!("{}.deleted", row_b.id));
+        Ok((store, row_b, primary_file, recovery_file, tombstone_file))
+    }
+
+    fn restore_files(
+        primary: &Path,
+        primary_bytes: &[u8],
+        recovery: &Path,
+        recovery_bytes: &[u8],
+    ) -> Result<()> {
+        fs::write(primary, primary_bytes)?;
+        fs::write(recovery, recovery_bytes)?;
+        fs::set_permissions(recovery, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_deletion_never_resurrects_thread_across_display_strict_and_startup() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let (store, row, primary_file, recovery_file, tombstone_file) =
+            seed_primary_and_recovery(&temp)?;
+        let primary_bytes = fs::read(&primary_file)?;
+        let recovery_bytes = fs::read(&recovery_file)?;
+        let local = store.local();
+
+        // 1. Tombstone committed (with or without primary removed) between recovery load and
+        // primary read blocks recovery fallback in both strict and display readers.
+        for remove_primary in [false, true] {
+            let err = local
+                .read_latest_with_hooks(
+                    &row.id,
+                    true,
+                    &mut TestHooks {
+                        after_recovery_load: Some(Box::new(|| {
+                            fs::write(&tombstone_file, &primary_bytes)?;
+                            if remove_primary {
+                                fs::remove_file(&primary_file)?;
+                            }
+                            Ok(())
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .expect_err("committed tombstone must block recovery fallback");
+            assert!(is_deleted(&err));
+            fs::remove_file(&tombstone_file)?;
+            if remove_primary {
+                fs::write(&primary_file, &primary_bytes)?;
+            }
+        }
+
+        // 2. Full deletion completing between recovery load and primary read fails as deleted
+        // across display, strict read_latest, and startup open_thread.
+        for mode in ["display", "strict", "open"] {
+            restore_files(
+                &primary_file,
+                &primary_bytes,
+                &recovery_file,
+                &recovery_bytes,
+            )?;
+            let err = match mode {
+                "display" => {
+                    let copy = local.available_copy(&row.id)?;
+                    store.delete(&row.id)?;
+                    local
+                        .display_thread(&row.id, copy.as_deref())
+                        .expect_err("display_thread must not fall back after complete deletion")
+                }
+                "strict" => local
+                    .read_latest_with_hooks(
+                        &row.id,
+                        true,
+                        &mut TestHooks {
+                            after_recovery_load: Some(Box::new(|| {
+                                store.delete(&row.id)?;
+                                Ok(())
+                            })),
+                            ..Default::default()
+                        },
+                    )
+                    .expect_err("read_latest must not resurrect after complete deletion"),
+                _ => local
+                    .open_thread(
+                        &row.id,
+                        true,
+                        &mut TestHooks {
+                            after_recovery_load: Some(Box::new(|| {
+                                store.delete(&row.id)?;
+                                Ok(())
+                            })),
+                            ..Default::default()
+                        },
+                    )
+                    .expect_err("open_thread must not resurrect after complete deletion"),
+            };
+            assert!(
+                is_deleted(&err),
+                "mode {mode} returned non-deleted: {err:#}"
+            );
+            assert!(is_deleted(&err.context("outer")));
+        }
+
+        // 3. Startup open_thread when deletion lock + tombstone are held before repair().
+        restore_files(
+            &primary_file,
+            &primary_bytes,
+            &recovery_file,
+            &recovery_bytes,
+        )?;
+        let held_lock = RefCell::new(None);
+        let held_err = local
+            .open_thread(
+                &row.id,
+                true,
+                &mut TestHooks {
+                    before_repair: Some(Box::new(|| {
+                        *held_lock.borrow_mut() = Some(store.lock(&row.id)?);
+                        fs::write(&tombstone_file, &primary_bytes)?;
+                        Ok(())
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect_err("open_thread must not return thread while deletion lock + tombstone held");
+        assert!(is_deleted(&held_err));
+        held_lock.borrow_mut().take();
+        fs::remove_file(&tombstone_file)?;
+
+        // 4. Primary-only thread (no recovery copy) deleted before repair or on event-log error.
+        let mut primary_only = store.create("Primary Only", test_adapter())?;
+        let turn_id = Uuid::new_v4().to_string();
+        primary_only
+            .turns
+            .push(sample_turn(&turn_id, "done", TurnStatus::Complete));
+        store.save(&primary_only)?;
+        let primary_only_file = store.local_dir().join(format!("{}.json", primary_only.id));
+        let primary_only_bytes = fs::read(&primary_only_file)?;
+
+        for check_recovery in [false, true] {
+            fs::write(&primary_only_file, &primary_only_bytes)?;
+            let err = local
+                .open_thread(
+                    &primary_only.id,
+                    check_recovery,
+                    &mut TestHooks {
+                        before_repair: Some(Box::new(|| {
+                            store.delete(&primary_only.id)?;
+                            Ok(())
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .expect_err("deleted primary-only thread must not reappear on startup");
+            assert!(is_deleted(&err));
+        }
+
+        if unsafe { libc::geteuid() } != 0 {
+            let mut running: AgentThread = serde_json::from_slice(&primary_only_bytes)?;
+            running.turns[0].status = TurnStatus::Running;
+            store.save(&running)?;
+            let events_dir = temp.path().join("state/agent-events");
+            crate::storage::private_dir(&events_dir)?;
+            let log_path = event_log::events_path_in(&events_dir, &turn_id)?;
+            write_private_durable(
+                &log_path,
+                &crate::client::encode(&TurnEvent::Finished(TurnStatus::Complete))?,
+            )?;
+            fs::set_permissions(&log_path, fs::Permissions::from_mode(0o000))?;
+            let err = local
+                .open_thread(
+                    &primary_only.id,
+                    false,
+                    &mut TestHooks {
+                        on_event_log_error: Some(Box::new(|| {
+                            let _ =
+                                fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+                            store.delete(&primary_only.id)?;
+                            Ok(())
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .expect_err("early event-log error path must check deletion");
+            let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+            assert!(is_deleted(&err));
+        }
+
+        // 5. Genuine absence of primary (no tombstone, recovery copy intact) allows fallback.
+        fs::remove_file(&primary_file)?;
+        fs::write(&recovery_file, &recovery_bytes)?;
+        fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+        let fallback = store.read_latest(&row.id)?;
+        assert_eq!(fallback.turns.len(), 1);
+        assert_eq!(fallback.turns[0].response, "turn A recovery");
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_recovery_promotion_during_startup_does_not_hide_valid_thread() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (store, row, primary_file, recovery_file, tombstone_file) =
+            seed_primary_and_recovery(&temp)?;
+        let recovery_bytes = fs::read(&recovery_file)?;
+        let local = store.local();
+        let held_lock = RefCell::new(None);
+
+        // 1. Recovery copy promoted to primary right between first primary-missing check and
+        // recovery.is_present(): startup rechecks primary and returns the valid thread.
+        fs::remove_file(&primary_file)?;
+        let opened = local.open_thread(
+            &row.id,
+            true,
+            &mut TestHooks {
+                before_repair: Some(Box::new(|| {
+                    *held_lock.borrow_mut() = Some(store.lock(&row.id)?);
+                    Ok(())
+                })),
+                after_display_primary_check: Some(Box::new(|| {
+                    let promoted = store.read_locked(&row.id)?;
+                    assert_eq!(promoted.id, row.id);
+                    assert!(primary_file.exists());
+                    assert!(!recovery_file.exists());
+                    held_lock.borrow_mut().take();
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(opened.id, row.id);
+        assert_eq!(opened.turns[0].status, TurnStatus::Complete);
+
+        // 2. Deletion tombstone written after promotion still reports deletion.
+        fs::remove_file(&primary_file)?;
+        fs::write(&recovery_file, &recovery_bytes)?;
+        fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+        let tomb_err = local
+            .open_thread(
+                &row.id,
+                true,
+                &mut TestHooks {
+                    before_repair: Some(Box::new(|| {
+                        *held_lock.borrow_mut() = Some(store.lock(&row.id)?);
+                        Ok(())
+                    })),
+                    after_display_primary_check: Some(Box::new(|| {
+                        let promoted = store.read_locked(&row.id)?;
+                        fs::write(&tombstone_file, serde_json::to_vec(&promoted)?)?;
+                        held_lock.borrow_mut().take();
+                        Ok(())
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect_err("tombstone written after promotion must still report deletion");
+        assert!(is_deleted(&tomb_err));
+        fs::remove_file(&tombstone_file)?;
+
+        // 3. Concurrent deletion removing recovery while primary stays missing reports deletion.
+        fs::remove_file(&primary_file)?;
+        fs::write(&recovery_file, &recovery_bytes)?;
+        fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+        let del_err = local
+            .open_thread(
+                &row.id,
+                true,
+                &mut TestHooks {
+                    before_repair: Some(Box::new(|| {
+                        *held_lock.borrow_mut() = Some(store.lock(&row.id)?);
+                        Ok(())
+                    })),
+                    after_display_primary_check: Some(Box::new(|| {
+                        held_lock.borrow_mut().take();
+                        store.delete(&row.id)?;
+                        Ok(())
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect_err("concurrent deletion clearing recovery must report deletion");
+        assert!(is_deleted(&del_err));
+        Ok(())
     }
 }

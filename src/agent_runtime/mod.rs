@@ -1,6 +1,7 @@
 //! Host-managed agent sessions and private project conversation history.
 mod acp;
 mod cli;
+mod event_log;
 mod fork;
 pub use cli::CliAgent;
 pub use fork::ConversationFork;
@@ -9,9 +10,8 @@ pub(crate) mod host;
 mod real;
 mod recovery;
 mod storage;
-#[cfg(any(test, feature = "agent-test-support"))]
-#[cfg_attr(not(test), allow(dead_code, unused_imports))]
-pub mod tests;
+#[cfg(test)]
+mod tests;
 mod transport;
 
 use anyhow::{Context, Result, ensure};
@@ -336,9 +336,46 @@ impl Drop for DoneSignal {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) enum AgentCall {
+    List,
+    ListReadOnly,
+    Fork(ConversationFork),
+    Create { title: String, agent: AdapterConfig },
+    Rename { thread: String, title: String },
+    Delete { thread: String },
+    Read { thread: String },
+    RecoverReply { reply: RecoveredReply },
+    TurnLive { thread: String, turn: Uuid },
+    Start(Box<Start>),
+    Observe { turn: Uuid, offset: u64 },
+    Control { turn: Uuid, command: Control },
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Start {
+    pub(crate) turn: Uuid,
+    pub(crate) agent: AdapterConfig,
+    pub(crate) thread: Option<String>,
+    pub(crate) prompt: String,
+    pub(crate) context: TurnContext,
+    pub(crate) fresh: bool,
+    #[serde(default)]
+    pub(crate) hold_session: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) enum Control {
+    Cancel,
+    Answer {
+        request: String,
+        option: Option<String>,
+    },
+}
+
 enum ControlChannel {
     Local(mpsc::Sender<Input>),
-    Hosted(mpsc::Sender<(host::Control, Option<async_channel::Sender<Result<()>>>)>),
+    Hosted(mpsc::Sender<(Control, Option<async_channel::Sender<Result<()>>>)>),
 }
 
 pub struct RunningTurn {
@@ -354,7 +391,7 @@ impl RunningTurn {
     pub fn cancel(&self) -> Result<()> {
         match &self.control {
             ControlChannel::Local(tx) => Ok(tx.send(Input::Cancel(self.id.clone()))?),
-            ControlChannel::Hosted(tx) => Ok(tx.send((host::Control::Cancel, None))?),
+            ControlChannel::Hosted(tx) => Ok(tx.send((Control::Cancel, None))?),
         }
     }
 
@@ -366,7 +403,7 @@ impl RunningTurn {
                 let _ = reply_tx.try_send(Ok(()));
             }
             ControlChannel::Hosted(tx) => {
-                tx.send((host::Control::Cancel, Some(reply_tx)))?;
+                tx.send((Control::Cancel, Some(reply_tx)))?;
             }
         }
         Ok(reply_rx)
@@ -380,7 +417,7 @@ impl RunningTurn {
                 option: option_id.map(str::to_owned),
             })?),
             ControlChannel::Hosted(tx) => Ok(tx.send((
-                host::Control::Answer {
+                Control::Answer {
                     request: request_id.into(),
                     option: option_id.map(str::to_owned),
                 },
@@ -510,8 +547,7 @@ impl AgentRuntime {
     pub fn rejoin(&self, turn: Uuid) -> Result<RunningTurn> {
         let transport = self
             .store
-            .transport
-            .as_ref()
+            .transport()
             .context("only host turns can be rejoined")?;
         host::attach(transport.clone(), self.store.project.clone(), turn, None)
     }
@@ -519,14 +555,13 @@ impl AgentRuntime {
     pub fn cancel_turn(&self, turn: Uuid) -> Result<()> {
         let transport = self
             .store
-            .transport
-            .as_ref()
+            .transport()
             .context("only host turns can be cancelled directly")?;
         transport.call::<()>(
             &self.store.project,
-            host::AgentCall::Control {
+            AgentCall::Control {
                 turn,
-                command: host::Control::Cancel,
+                command: Control::Cancel,
             },
         )
     }
@@ -540,7 +575,7 @@ impl AgentRuntime {
         context: TurnContext,
         new_session: bool,
     ) -> Result<RunningTurn> {
-        let request = host::Start {
+        let request = Start {
             turn: turn_id,
             agent,
             thread: thread_id,
@@ -549,20 +584,19 @@ impl AgentRuntime {
             fresh: new_session,
             hold_session: self
                 .store
-                .transport
-                .as_ref()
+                .transport()
                 .is_some_and(|transport| transport.is_local()),
         };
-        if let Some(transport) = &self.store.transport {
+        if let Some(transport) = self.store.transport() {
             let root = &self.store.project;
-            let created_thread = transport.call(root, host::AgentCall::Start(Box::new(request)))?;
+            let created_thread = transport.call(root, AgentCall::Start(Box::new(request)))?;
             return host::attach(transport.clone(), root.clone(), turn_id, created_thread);
         }
         self.start_local(request)
     }
 
-    fn start_local(&self, request: host::Start) -> Result<RunningTurn> {
-        let host::Start {
+    fn start_local(&self, request: Start) -> Result<RunningTurn> {
+        let Start {
             turn: turn_id,
             agent,
             thread: thread_id,
@@ -588,7 +622,7 @@ impl AgentRuntime {
             ensure!(
                 !self
                     .store
-                    .dir
+                    .local_dir()
                     .join(format!("{thread_id}.json"))
                     .try_exists()?,
                 UserError("This message was already sent.")
@@ -633,7 +667,7 @@ impl AgentRuntime {
         });
         let mut transport = match current {
             Some(transport) => transport,
-            None => Transport::new(&self.store.dir)?,
+            None => Transport::new(self.store.local_dir())?,
         };
         let turn = TurnRecord {
             notebook_branch,
@@ -863,7 +897,7 @@ impl TurnOwner {
 
 impl Drop for TurnOwner {
     fn drop(&mut self) {
-        let _ = storage::remove_if_present(&self.path);
+        let _ = event_log::remove_if_present(&self.path);
     }
 }
 
@@ -1111,7 +1145,7 @@ pub fn activity_label(label: &str) -> String {
 }
 
 fn disable_scope(scope: &Path) -> Result<()> {
-    storage::remove_if_present(scope)
+    event_log::remove_if_present(scope)
 }
 
 #[derive(PartialEq, Eq)]

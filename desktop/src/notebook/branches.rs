@@ -2,7 +2,7 @@
 use super::*;
 mod compare;
 mod variables;
-use crate::{appearance::Colors, variables_panel::format_size_bytes};
+use crate::{appearance::Colors, ui_primitives::format_size_bytes};
 use compare::Review;
 use gpui_kit::{
     AnyElement, Div, InteractiveElement as _, IntoElement as _, MouseButton, ParentElement as _,
@@ -50,8 +50,8 @@ impl BranchCommand {
 }
 
 #[derive(Default)]
-pub(super) struct Branches {
-    pub(super) attached: Option<BranchInfo>,
+pub(crate) struct Branches {
+    pub(crate) attached: Option<BranchInfo>,
     catalog: BranchState,
     forkable: HashSet<String>,
     downloaded_inputs: HashSet<String>,
@@ -655,7 +655,7 @@ impl Notebook {
 }
 
 fn row() -> Div {
-    div().flex().items_center().gap_2().min_w_0()
+    crate::ui_primitives::row().min_w_0()
 }
 
 fn button(id: &'static str, text: impl Into<gpui_kit::SharedString>) -> Button {

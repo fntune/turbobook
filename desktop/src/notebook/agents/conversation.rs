@@ -1,14 +1,21 @@
 use super::*;
-use crate::{agent_runtime::TurnRecord, agent_ui::LiveTurn};
+use crate::{
+    agent_runtime::TurnRecord,
+    agent_ui::LiveTurn,
+    notebook::outline::{is_fence_close, parse_fence_open},
+};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::text::{TextView, TextViewMotion, TextViewState, TextViewStyle};
 use gpui_kit::{
-    FollowMode, ListSizingBehavior, Pixels, Role, ScrollHandle, StyleRefinement,
-    TestSupportExt as _, base::Scrollbar, list, point,
+    FollowMode, ListSizingBehavior, Pixels, Role, StyleRefinement, TestSupportExt as _,
+    base::Scrollbar, list,
 };
+#[cfg(feature = "agent-benchmark")]
+use gpui_kit::{ScrollHandle, point};
 use std::{cell::Cell, rc::Rc, time::Instant};
 
 // A build-only reference for measuring eager and virtualized rows in the same panel.
+#[cfg(feature = "agent-benchmark")]
 const EAGER_REFERENCE: bool = option_env!("TURBOBOOK_BENCH_EAGER").is_some();
 const MARKDOWN_CACHE_ROWS: usize = 64;
 const INLINE_PARSE_BYTES: usize = 2048;
@@ -37,44 +44,6 @@ pub(super) fn cell_kind_for_language(language: Option<&str>) -> CellKind {
         ) => CellKind::Sql,
         _ => CellKind::Code,
     }
-}
-
-fn parse_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
-    let stripped = line.strip_suffix('\r').unwrap_or(line);
-    let leading = stripped.bytes().take_while(|&b| b == b' ').count();
-    if leading > 3 {
-        return None;
-    }
-    let rest = &stripped[leading..];
-    let fence_char = rest.chars().next()?;
-    if fence_char != '`' && fence_char != '~' {
-        return None;
-    }
-    let fence_len = rest.bytes().take_while(|&b| b == fence_char as u8).count();
-    if fence_len < 3 {
-        return None;
-    }
-    let info = rest[fence_len..].trim();
-    if fence_char == '`' && info.contains('`') {
-        return None;
-    }
-    let language = info
-        .split_whitespace()
-        .next()
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned);
-    Some((fence_char, fence_len, language))
-}
-
-fn is_fence_close(line: &str, fence_char: char, fence_len: usize) -> bool {
-    let stripped = line.strip_suffix('\r').unwrap_or(line);
-    let leading = stripped.bytes().take_while(|&b| b == b' ').count();
-    if leading > 3 {
-        return false;
-    }
-    let rest = &stripped[leading..];
-    let count = rest.bytes().take_while(|&b| b == fence_char as u8).count();
-    count >= fence_len && rest[count..].bytes().all(|b| b == b' ' || b == b'\t')
 }
 
 pub(super) fn split_reply_segments(markdown: &str) -> Vec<ReplySegment> {
@@ -125,17 +94,6 @@ pub(super) fn split_reply_segments(markdown: &str) -> Vec<ReplySegment> {
     segments
 }
 
-#[cfg(test)]
-pub(super) fn extract_code_blocks(markdown: &str) -> Vec<CodeBlock> {
-    split_reply_segments(markdown)
-        .into_iter()
-        .filter_map(|segment| match segment {
-            ReplySegment::Code { block, .. } => Some(block),
-            ReplySegment::Markdown(_) => None,
-        })
-        .collect()
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum Turn<'a> {
     Saved(&'a TurnRecord),
@@ -153,10 +111,7 @@ impl<'a> Turn<'a> {
     pub(super) fn id(self) -> &'a str {
         match self {
             Self::Saved(turn) => &turn.id,
-            Self::Live(turn) => turn
-                .id
-                .as_deref()
-                .expect("live turns have an ID at submission"),
+            Self::Live(turn) => &turn.id,
         }
     }
 
@@ -174,13 +129,17 @@ pub(super) struct Turns<'a> {
 }
 
 impl<'a> Turns<'a> {
-    pub(super) fn new(mut saved: &'a [TurnRecord], mut live: Option<&'a LiveTurn>) -> Self {
+    pub(super) fn new(
+        mut saved: &'a [TurnRecord],
+        mut live: Option<&'a LiveTurn>,
+        live_unsaved: bool,
+    ) -> Self {
         if let Some(last) = saved.last()
-            && let Some(current) = live.filter(|turn| turn.id.as_deref() == Some(last.id.as_str()))
+            && let Some(current) = live.filter(|turn| turn.id == last.id)
         {
             if last.status == TurnStatus::Running
-                || (current.unsaved && current.status != last.status)
-                || (current.status == TurnStatus::Complete && current.status != last.status)
+                || (live_unsaved && *current.status() != last.status)
+                || (*current.status() == TurnStatus::Complete && *current.status() != last.status)
             {
                 saved = &saved[..saved.len() - 1];
             } else {
@@ -403,6 +362,7 @@ pub(super) struct Conversation {
     markdown: HashMap<String, Markdown>,
     markdown_use: u64,
     markdown_gen: u64,
+    #[cfg(feature = "agent-benchmark")]
     eager: ScrollHandle,
     expanded_activity: HashSet<String>,
     pub(super) experiments: HashSet<String>,
@@ -416,13 +376,14 @@ pub(super) struct ReadingPosition {
 
 impl Conversation {
     pub(super) fn scroll_to_reveal(&self, distance: Pixels) {
+        #[cfg(feature = "agent-benchmark")]
         if EAGER_REFERENCE {
             let offset = self.eager.offset();
             let y = (offset.y - distance).clamp(-self.eager.max_offset().y, px(0.));
             self.eager.set_offset(point(offset.x, y));
-        } else {
-            self.scroll.scroll_by(distance);
+            return;
         }
+        self.scroll.scroll_by(distance);
     }
 
     pub(super) fn position(&self) -> ReadingPosition {
@@ -451,6 +412,7 @@ impl Conversation {
             markdown: HashMap::new(),
             markdown_use: 0,
             markdown_gen: 0,
+            #[cfg(feature = "agent-benchmark")]
             eager: ScrollHandle::new(),
             expanded_activity: HashSet::new(),
             experiments: HashSet::new(),
@@ -458,10 +420,11 @@ impl Conversation {
     }
 
     pub(super) fn latest_button(&self, cx: &Context<Notebook>) -> Option<Button> {
-        if EAGER_REFERENCE
-            || self.scroll.is_following_tail()
-            || self.scroll.is_scrolled_to_end() == Some(true)
-        {
+        #[cfg(feature = "agent-benchmark")]
+        if EAGER_REFERENCE {
+            return None;
+        }
+        if self.scroll.is_following_tail() || self.scroll.is_scrolled_to_end() == Some(true) {
             return None;
         }
         let scroll = self.scroll.clone();
@@ -582,9 +545,11 @@ impl Conversation {
         let Some(turn) = project.read(cx).live.get(target) else {
             return false;
         };
-        let Some(reply) = self.streaming.as_mut().filter(|reply| {
-            turn.status == TurnStatus::Running && turn.id.as_deref() == Some(reply.turn.as_str())
-        }) else {
+        let Some(reply) = self
+            .streaming
+            .as_mut()
+            .filter(|reply| turn.is_running() && turn.id == reply.turn)
+        else {
             return false;
         };
         let revision = Some(turn.live_revision());
@@ -663,7 +628,11 @@ impl Conversation {
             .filter(|r| r.source == source.as_ref())
             .map(|r| r.view);
         {
-            if !EAGER_REFERENCE
+            #[cfg(feature = "agent-benchmark")]
+            let evict_cache = !EAGER_REFERENCE;
+            #[cfg(not(feature = "agent-benchmark"))]
+            let evict_cache = true;
+            if evict_cache
                 && self.markdown.len() >= MARKDOWN_CACHE_ROWS
                 && let Some((id, _)) = self
                     .markdown
@@ -833,11 +802,14 @@ impl Conversation {
 
     fn key(&self, key: &str) -> bool {
         let scroll = &self.scroll;
+        #[cfg(feature = "agent-benchmark")]
         let viewport = if EAGER_REFERENCE {
             self.eager.bounds()
         } else {
             scroll.viewport_bounds()
         };
+        #[cfg(not(feature = "agent-benchmark"))]
+        let viewport = scroll.viewport_bounds();
         let page = (viewport.size.height - px(28.)).max(px(28.));
         let delta = match key {
             "home" => -Pixels::MAX,
@@ -848,19 +820,20 @@ impl Conversation {
             "pagedown" => page,
             _ => return false,
         };
+        #[cfg(feature = "agent-benchmark")]
         if EAGER_REFERENCE {
             let y = (-self.eager.offset().y + delta).clamp(px(0.), self.eager.max_offset().y);
             self.eager.set_offset(point(px(0.), -y));
-        } else {
-            let y = -scroll.scroll_px_offset_for_scrollbar().y;
-            match key {
-                "home" => scroll.scroll_to(ListOffset::default()),
-                "end" => scroll.set_follow_mode(FollowMode::Tail),
-                _ if delta > px(0.) && y + delta >= scroll.max_offset_for_scrollbar().y => {
-                    scroll.set_follow_mode(FollowMode::Tail)
-                }
-                _ => scroll.scroll_by(delta),
+            return true;
+        }
+        let y = -scroll.scroll_px_offset_for_scrollbar().y;
+        match key {
+            "home" => scroll.scroll_to(ListOffset::default()),
+            "end" => scroll.set_follow_mode(FollowMode::Tail),
+            _ if delta > px(0.) && y + delta >= scroll.max_offset_for_scrollbar().y => {
+                scroll.set_follow_mode(FollowMode::Tail)
             }
+            _ => scroll.scroll_by(delta),
         }
         true
     }
@@ -971,7 +944,7 @@ impl Notebook {
         &mut self,
         target: &ThreadId,
         project: &Entity<Project>,
-        window: &mut Window,
+        #[cfg_attr(not(feature = "agent-benchmark"), allow(unused_variables))] window: &mut Window,
         cx: &mut Context<Self>,
         min_height: Pixels,
     ) -> AnyElement {
@@ -982,28 +955,39 @@ impl Notebook {
             .or_insert_with(|| Conversation::new(cx));
         let turns = Self::conversation_turns(project.read(cx), target);
         conversation.sync(&turns);
+        #[cfg(feature = "agent-benchmark")]
         let count = turns.len();
         let scroll = conversation.scroll.clone();
         let focus = conversation.focus.clone();
+        #[cfg(feature = "agent-benchmark")]
         let eager = conversation.eager.clone();
         let conversation_target = target.clone();
         let view = cx.weak_entity();
-        let (rows, scrollbar) = if EAGER_REFERENCE {
-            if -eager.offset().y >= eager.max_offset().y {
-                eager.scroll_to_bottom();
+        #[cfg(feature = "agent-benchmark")]
+        let use_eager = EAGER_REFERENCE;
+        #[cfg(not(feature = "agent-benchmark"))]
+        let use_eager = false;
+        let (rows, scrollbar) = if use_eager {
+            #[cfg(feature = "agent-benchmark")]
+            {
+                if -eager.offset().y >= eager.max_offset().y {
+                    eager.scroll_to_bottom();
+                }
+                let mut body = div()
+                    .id("eager-conversation")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&eager);
+                for index in 0..count {
+                    body = body
+                        .child(self.render_conversation_turn(project, target, index, window, cx));
+                }
+                (body.into_any_element(), Scrollbar::vertical(&eager))
             }
-            let mut body = div()
-                .id("eager-conversation")
-                .size_full()
-                .flex()
-                .flex_col()
-                .overflow_y_scroll()
-                .track_scroll(&eager);
-            for index in 0..count {
-                body =
-                    body.child(self.render_conversation_turn(project, target, index, window, cx));
-            }
-            (body.into_any_element(), Scrollbar::vertical(&eager))
+            #[cfg(not(feature = "agent-benchmark"))]
+            unreachable!()
         } else {
             let project = project.clone();
             let target = target.clone();
@@ -1096,9 +1080,27 @@ impl Notebook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{agent_runtime::AgentThread, preferences::AdapterConfig};
-    use gpui_kit::{TestAppContext, WindowHandle, size};
+    use crate::{
+        agent_runtime::AgentThread, agent_ui::ProviderProgress, preferences::AdapterConfig,
+    };
+    use gpui_kit::{TestAppContext, WindowHandle, point, size};
     use serde_json::json;
+
+    fn live_turn(id: &str, prompt: &str) -> LiveTurn {
+        LiveTurn::new(
+            id.into(),
+            prompt.into(),
+            crate::agent_runtime::TurnContext::default(),
+        )
+    }
+
+    fn finish_live(live: &mut LiveTurn, status: TurnStatus) {
+        live.state = crate::agent_ui::HostedTurnState::Finished {
+            status,
+            reload_in_flight: false,
+            reload_error: None,
+        };
+    }
 
     #[test]
     fn stream_requests_one_frame_until_text_settles_and_honors_reduced_motion() {
@@ -1310,7 +1312,7 @@ mod tests {
                 project
                     .live
                     .entry(target.clone())
-                    .or_insert_with(|| LiveTurn::fixture("live", "Which epoch?"))
+                    .or_insert_with(|| live_turn("live", "Which epoch?"))
                     .text
                     .push_str(text);
                 cx.emit(ProjectEvent::ReplyAppended(target.clone()));
@@ -1424,10 +1426,12 @@ mod tests {
             ..Policy::default()
         };
         project.update(cx, |p, cx| {
-            let mut live = LiveTurn::fixture("turn-progress", "Plot loss");
+            let mut live = live_turn("turn-progress", "Plot loss");
             live.context.policy = Some(policy);
-            live.provider_started = Some(SystemTime::now() - Duration::from_secs(137));
-            live.provider_phase = Some(ProviderPhase::Preparing { step: 1 });
+            live.provider = Some(ProviderProgress {
+                started: SystemTime::now() - Duration::from_secs(137),
+                phase: Some(ProviderPhase::Preparing { step: 1 }),
+            });
             p.live.insert(target.clone(), live);
             p.turn_changed(&target, true, cx);
         });
@@ -1478,7 +1482,10 @@ mod tests {
         project.update(cx, |p, cx| p.cancel(&target, cx));
         assert!(labels(cx).iter().any(|s| s == "Stopping agent…"));
         project.update(cx, |p, cx| {
-            p.live.get_mut(&target).unwrap().status = TurnStatus::Failed("Lost connection".into());
+            finish_live(
+                p.live.get_mut(&target).unwrap(),
+                TurnStatus::Failed("Lost connection".into()),
+            );
             p.turn_changed(&target, true, cx);
         });
         let failed = labels(cx);
@@ -1508,7 +1515,7 @@ mod tests {
                 let live = p
                     .live
                     .entry(target.clone())
-                    .or_insert_with(|| LiveTurn::fixture("new", "Which epoch?"));
+                    .or_insert_with(|| live_turn("new", "Which epoch?"));
                 live.text = text.into();
                 p.turn_changed(&target, true, cx);
             });
@@ -1533,7 +1540,7 @@ mod tests {
                 .unwrap();
         }
         project.update(cx, |p, cx| {
-            p.live.get_mut(&target).unwrap().status = TurnStatus::Complete;
+            finish_live(p.live.get_mut(&target).unwrap(), TurnStatus::Complete);
             p.turn_changed(&target, true, cx);
         });
         cx.run_until_parked();
@@ -1552,6 +1559,25 @@ mod tests {
     #[gpui_kit::test]
     fn live_growth_and_saved_replacement_keep_the_reader_position(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = crate::agent_runtime::ThreadStore::at(&root, &root.join("state")).unwrap();
+        let created = store
+            .create(
+                "Long conversation",
+                AdapterConfig {
+                    cli: None,
+                    executable: "/usr/bin/false".into(),
+                    arguments: vec![],
+                },
+            )
+            .unwrap();
+        let thread_dir = std::fs::read_dir(root.join("state/threads"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         let mut turns: Vec<_> = (0..100).map(saved_turn).collect();
         turns[89].links.push(NotebookLink {
             notebook: None,
@@ -1562,7 +1588,26 @@ mod tests {
             run: Some("experiment".into()),
             interactive_chart: None,
         });
-        let (window, target) = window_with_turns(px(850.), turns, cx);
+        let mut row = created.clone();
+        row.turns = turns;
+        std::fs::write(
+            thread_dir.join(format!("{}.json", row.id)),
+            serde_json::to_vec(&row).unwrap(),
+        )
+        .unwrap();
+        let target = ThreadId(row.id.clone());
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root.clone(), vec![row.clone()]);
+            p.set_test_store(store);
+            p
+        });
+        let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
+            let mut notebook = Notebook::unconnected(None, cx);
+            notebook.agents.binding_attempted = true;
+            notebook.set_agent_project(Some(project.clone()), window, cx);
+            notebook.select_agent(target.clone(), window, cx);
+            notebook
+        });
         window
             .update(cx, |book, window, cx| {
                 book.receive(crate::notebook::tests::state(1, ""), window, cx);
@@ -1602,7 +1647,7 @@ mod tests {
                     .scroll_to(anchor);
                 let project = notebook.agents.project.clone().unwrap();
                 project.update(cx, |project, cx| {
-                    let mut live = LiveTurn::fixture("turn-100", "Last prompt");
+                    let mut live = live_turn("turn-100", "Last prompt");
                     live.text = "First line".into();
                     project.live.insert(target.clone(), live);
                     project.turn_changed(&target, true, cx);
@@ -1633,23 +1678,36 @@ mod tests {
                 project.update(cx, |project, cx| {
                     let live = project.live.get_mut(&target).unwrap();
                     live.text.push_str(&"\nMore text".repeat(100));
-                    live.status = TurnStatus::Complete;
+                    finish_live(live, TurnStatus::Complete);
                     project.turn_changed(&target, false, cx);
                 });
             })
             .unwrap();
         cx.run_until_parked();
         assert_anchor(cx);
-        window
-            .update(cx, |notebook, _, cx| {
-                let project = notebook.agents.project.clone().unwrap();
-                project.update(cx, |project, cx| {
-                    project.threads[0].turns.push(saved_turn(100));
-                    project.live.remove(&target);
-                    project.turn_changed(&target, true, cx);
-                });
-            })
-            .unwrap();
+        let saved_100 = saved_turn(100);
+        row.turns.push(saved_100.clone());
+        row.updated += 1;
+        std::fs::write(
+            thread_dir.join(format!("{}.json", row.id)),
+            serde_json::to_vec(&row).unwrap(),
+        )
+        .unwrap();
+        let verify = project.update(cx, |project, cx| {
+            project.insert_test_unsaved_hosted_reply(
+                &row.id,
+                &saved_100.id,
+                &saved_100.prompt,
+                &saved_100.response,
+                TurnStatus::Complete,
+            );
+            project.persist_and_verify_unsaved_replies(cx)
+        });
+        cx.spawn(|_| async move {
+            let _ = verify.await;
+        })
+        .detach();
+        cx.run_until_parked();
         cx.simulate_window_resize(window.into(), size(px(1000.), px(560.)));
         cx.run_until_parked();
         assert_anchor(cx);
@@ -1687,9 +1745,19 @@ mod tests {
     fn receipt_and_back_keep_reading_position_and_use_the_exact_run(cx: &mut TestAppContext) {
         use gpui_kit::base::test_support::snapshots;
         cx.update(gpui_kit::init);
-        let (window, target) = thread_window(100, cx);
-        cx.run_until_parked();
         let path = PathBuf::from("/test-project/book.tb");
+        let mut turns: Vec<_> = (0..100).map(saved_turn).collect();
+        turns[89].links.push(NotebookLink {
+            notebook: Some(path.clone()),
+            session: "test".into(),
+            cell: Some("cell".into()),
+            revision: Some(3),
+            edit: None,
+            run: Some("exact-run".into()),
+            interactive_chart: None,
+        });
+        let (window, target) = window_with_turns(px(850.), turns, cx);
+        cx.run_until_parked();
         let anchor = ListOffset {
             item_ix: 88,
             offset_in_item: px(5.),
@@ -1699,19 +1767,7 @@ mod tests {
                 let mut state = crate::notebook::tests::state(1, "x = 1");
                 state.path = Some(path.clone());
                 n.receive(state, w, cx);
-                n.agents.bound_path = Some(path.clone());
-                n.agents.project.clone().unwrap().update(cx, |p, cx| {
-                    p.threads[0].turns[89].links.push(NotebookLink {
-                        notebook: Some(path),
-                        session: "test".into(),
-                        cell: Some("cell".into()),
-                        revision: Some(3),
-                        edit: None,
-                        run: Some("exact-run".into()),
-                        interactive_chart: None,
-                    });
-                    p.turn_changed(&target, true, cx);
-                });
+                n.agents.bound_path = Some(path);
                 let conversation = &n.agents.conversations[&target];
                 conversation.scroll.scroll_to(anchor);
                 conversation.focus.focus(w, cx);
@@ -1884,6 +1940,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "agent-benchmark")]
     #[gpui_kit::test]
     fn eager_reference_builds_every_row_and_can_reach_the_tail(cx: &mut TestAppContext) {
         if !EAGER_REFERENCE {
@@ -1917,13 +1974,13 @@ mod tests {
     fn durable_running_turn_uses_the_live_row_until_finalized() {
         let mut turn = saved_turn(0);
         turn.status = TurnStatus::Running;
-        let live = LiveTurn::fixture(&turn.id, "Live prompt");
+        let live = live_turn(&turn.id, "Live prompt");
         let saved = std::slice::from_ref(&turn);
-        let rows = Turns::new(saved, Some(&live));
+        let rows = Turns::new(saved, Some(&live), false);
         assert_eq!(rows.len(), 1);
         assert!(matches!(rows.get(0), Some(Turn::Live(_))));
         turn.status = TurnStatus::Complete;
-        let rows = Turns::new(std::slice::from_ref(&turn), Some(&live));
+        let rows = Turns::new(std::slice::from_ref(&turn), Some(&live), false);
         assert_eq!(rows.len(), 1);
         assert!(matches!(rows.get(0), Some(Turn::Saved(_))));
     }
@@ -1936,8 +1993,8 @@ mod tests {
         let window = cx.add_window(|_, cx| Notebook::unconnected(None, cx));
         window
             .update(cx, |_, _, cx| {
-                let first = LiveTurn::fixture("turn-1", "Prompt");
-                let rejoined = LiveTurn::fixture("turn-1", "Prompt");
+                let first = live_turn("turn-1", "Prompt");
+                let rejoined = live_turn("turn-1", "Prompt");
                 assert_ne!(first.live_revision(), rejoined.live_revision());
 
                 let view = cx.new(|cx| TextViewState::markdown("", cx));
@@ -1982,7 +2039,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_code_blocks_handles_python_sql_tilde_nested_and_unclosed_fences() {
+    fn split_reply_segments_handles_python_sql_tilde_nested_and_unclosed_fences() {
         let reply = concat!(
             "Here is a fix using ```inline``` ticks:\n\n",
             "```python\n",
@@ -2001,7 +2058,13 @@ mod tests {
             "```sql\n",
             "SELECT 42"
         );
-        let blocks = extract_code_blocks(reply);
+        let blocks: Vec<CodeBlock> = split_reply_segments(reply)
+            .into_iter()
+            .filter_map(|segment| match segment {
+                ReplySegment::Code { block, .. } => Some(block),
+                ReplySegment::Markdown(_) => None,
+            })
+            .collect();
         assert_eq!(blocks.len(), 4);
         assert_eq!(blocks[0].language.as_deref(), Some("python"));
         assert_eq!(blocks[0].code, "x = 1\nprint(x)");

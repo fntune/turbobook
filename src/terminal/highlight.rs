@@ -219,7 +219,6 @@ pub(super) fn highlight_python_spans(source: &str, colored: bool) -> Vec<(Range<
             continue;
         }
 
-        // Comment
         if b == b'#' {
             let start = i;
             while i < len && bytes[i] != b'\n' {
@@ -230,7 +229,6 @@ pub(super) fn highlight_python_spans(source: &str, colored: bool) -> Vec<(Range<
             continue;
         }
 
-        // Decorator at beginning of line
         if b == b'@' && line_start {
             let start = i;
             i += 1;
@@ -245,7 +243,6 @@ pub(super) fn highlight_python_spans(source: &str, colored: bool) -> Vec<(Range<
             continue;
         }
 
-        // String literal (optionally prefixed with r/f/b/u/fr/rf/br/rb)
         if let Some((prefix_len, quote)) = string_start(bytes, i) {
             let start = i;
             let raw = bytes[i..i + prefix_len]
@@ -287,7 +284,6 @@ pub(super) fn highlight_python_spans(source: &str, colored: bool) -> Vec<(Range<
             continue;
         }
 
-        // Number literal
         if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
             let start = i;
             i = scan_number(bytes, i);
@@ -297,7 +293,6 @@ pub(super) fn highlight_python_spans(source: &str, colored: bool) -> Vec<(Range<
             continue;
         }
 
-        // Identifier / keyword / builtin
         if is_ident_start(source, i) {
             let start = i;
             while i < len {
@@ -329,7 +324,6 @@ pub(super) fn highlight_python_spans(source: &str, colored: bool) -> Vec<(Range<
             continue;
         }
 
-        // Punctuation / operators
         let ch = source[i..].chars().next().expect("valid utf8");
         let next = i + ch.len_utf8();
         let style = if matches!(
@@ -520,7 +514,6 @@ pub(super) fn render_markdown_lines(source: &str, colored: bool) -> Vec<Line<'st
             continue;
         }
 
-        // Headings (# .. ######)
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
         if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
             let content = trimmed[hashes + 1..].trim();
@@ -533,7 +526,6 @@ pub(super) fn render_markdown_lines(source: &str, colored: bool) -> Vec<Line<'st
             continue;
         }
 
-        // Blockquotes
         if let Some(rest) = trimmed.strip_prefix('>') {
             let content = rest.strip_prefix(' ').unwrap_or(rest);
             let mut spans = vec![Span::styled("│ ", palette.md_marker)];
@@ -542,7 +534,6 @@ pub(super) fn render_markdown_lines(source: &str, colored: bool) -> Vec<Line<'st
             continue;
         }
 
-        // Unordered bullet list
         let indent = raw_line.len() - trimmed.len();
         if is_unordered_bullet(trimmed) {
             let prefix = " ".repeat((indent / 2) * 2 + 2);
@@ -553,7 +544,6 @@ pub(super) fn render_markdown_lines(source: &str, colored: bool) -> Vec<Line<'st
             continue;
         }
 
-        // Ordered list (e.g. "1. item")
         if let Some((num, rest)) = ordered_list_item(trimmed) {
             let prefix = " ".repeat((indent / 2) * 2 + 2);
             let mut spans = vec![Span::styled(format!("{prefix}{num}. "), palette.builtin)];
@@ -609,7 +599,6 @@ fn render_inline_markdown(text: &str, base: Style, palette: Palette) -> Line<'st
     };
 
     while i < len {
-        // Inline code: `...`
         if bytes[i] == b'`'
             && let Some(rel) = text[i + 1..].find('`')
         {
@@ -619,7 +608,6 @@ fn render_inline_markdown(text: &str, base: Style, palette: Palette) -> Line<'st
             i = i + 1 + rel + 1;
             continue;
         }
-        // Bold: **...**
         if i + 1 < len
             && bytes[i] == b'*'
             && bytes[i + 1] == b'*'
@@ -635,7 +623,6 @@ fn render_inline_markdown(text: &str, base: Style, palette: Palette) -> Line<'st
             i = i + 2 + rel + 2;
             continue;
         }
-        // Italic: *...*
         if bytes[i] == b'*'
             && (i + 1 >= len || bytes[i + 1] != b'*')
             && let Some(rel) = text[i + 1..].find('*')
@@ -650,7 +637,6 @@ fn render_inline_markdown(text: &str, base: Style, palette: Palette) -> Line<'st
             i = i + 1 + rel + 1;
             continue;
         }
-        // Link: [label](url)
         if bytes[i] == b'['
             && let Some(close_bracket) = text[i + 1..].find("](")
         {

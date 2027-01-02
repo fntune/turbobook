@@ -57,13 +57,9 @@ cargo build --locked --release --bin turbobook
 Run the Python suite at the repository root. Set `TURBOBOOK_TEST_BINARY` to select the executable under test. CI uses the release build for the integration tests so the 12-second limit on commands with 65 MiB of saved output applies to the same build profile that users download. Rust tests still use the debug build.
 
 ```bash
-# Full Python worker + CLI/session/stream/MCP/terminal suite via uv
+# Full Python worker + CLI/session/stream/MCP/terminal suite via uv (pins live in requirements-test.txt)
 export TURBOBOOK_TEST_BINARY="$PWD/target/release/turbobook"
-uv run --no-project \
-  --with pytest==9.2.0 --with pandas==3.1.2 --with polars==2.2.0 --with matplotlib==3.11.2 \
-  --with duckdb==2.0.1 --with pyarrow==27.0.0 --with ipython==9.19.1 \
-  --with requests==2.32.5 --with google-auth==2.41.1 \
-  python -m pytest
+uv run --no-project --with-requirements requirements-test.txt python -m pytest
 
 # Fast worker-only unit tests
 uv run --no-project --with pytest --with matplotlib --with ipython python -m pytest runtime/tests/test_worker.py
@@ -103,7 +99,7 @@ done
 | `src/main.rs`, `src/cli.rs`, `src/cli/branches.rs` | CLI entrypoint and subcommands (`session`, `cell`, `checkpoint`, `branch`, `eval`, `run`, `queue`, `review`, `watch`, `save`, `import`, `export`, `vars`, `connections`, `schema`, `complete`, `verify`, `recover`, `colab`, `drive`, `example`, `analytics`, `mcp`) |
 | `src/session.rs`, `src/session/` | Shared live Python session daemon, delta event stream (`stream.rs`), branch/checkpoint state (`branches/`), execution history (`executions.rs`), explorations (`experiments.rs`), and agent reviews (`reviews.rs`) |
 | `src/agent_runtime/` | Managed ACP and CLI coding-agent adapters (`codex`, `claude`, `agy`, `grok`, `fx`), thread storage, recovery, conversation forking, and hosted turn processes |
-| `src/terminal.rs`, `src/terminal/` | Inline terminal notebook UI (REPL and `Ctrl+G` Overview), syntax highlighter (`highlight.rs`), output renderer (`output.rs`), and `/` command palette (`palette.rs`) |
+| `src/terminal/mod.rs`, `src/terminal/` | Inline terminal notebook UI (REPL and `Ctrl+G` Overview), syntax highlighter (`highlight.rs`), output renderer (`output.rs`), and `/` command palette (`palette.rs`) |
 | `src/editor.rs` | Modal Vim editing state backed by `modalkit` |
 | `src/mcp.rs`, `src/mcp/guided.rs` | External 40-tool MCP server (`turbobook mcp`) and 16-tool managed agent dispatcher (`--managed`) |
 | `src/colab.rs`, `src/colab_forms.rs`, `src/drive.rs` | Google Colab runtime bridge, `#@param` form parser/rewriter, and Google Drive sync |
@@ -112,7 +108,7 @@ done
 | `src/worker.rs` | Rust transport for the embedded Python worker |
 | `src/storage.rs`, `src/ipynb.rs`, `src/journal.rs`, `src/protocol.rs` | `.tb` file format, `.ipynb` import/export, crash recovery journal, and wire protocol |
 | `desktop/` | Native macOS GPUI app (`turbobook-mac`), `Info.plist`, Mac App Store assets (`store/`), and vendored GPUI patches (`vendor/`) |
-| `runtime/turbobook_runtime/`, `runtime/Dockerfile` | Embedded Python execution worker (`worker.py`, stdlib-only core), Colab bridge (`colab_worker.py`), charts (`charts.py`), tables (`tables.py`), isolated explorations (`exploration.py`, `exploration_state.py`), checkpoints (`checkpoints.py`), and the Docker runtime recipe (`runtime/Dockerfile`) |
+| `runtime/turbobook_runtime/`, `runtime/Dockerfile` | Embedded Python execution worker (`worker.py`, stdlib-only core), shared SQL and deadline helpers (`sql_core.py`, `deadlines.py`), Colab HTTP/API/bridge/SQL modules and facade (`colab_http.py`, `colab_api.py`, `colab_bridge.py`, `colab_sql.py`, `colab_worker.py`), charts (`charts.py`), tables (`tables.py`), isolated explorations (`exploration.py`, `exploration_state.py`), checkpoints (`checkpoints.py`), and the Docker runtime recipe (`runtime/Dockerfile`) |
 | `runtime/tests/` | Python worker, Colab, chart, exploration, and checkpoint unit tests |
 | `tests/` | End-to-end integration tests for sessions, branches, Colab/Drive, guided agents, delta streaming, MCP, release scripts, desktop frame recording, SSH, and terminal PTY |
 | `integrations/vscode/`, `integrations/zed/` | Editor adapters that attach to live shared sessions |

@@ -1,69 +1,41 @@
 use super::*;
 use super::{
+    attachments::{AttachmentPosition, captured_cell_label},
     conversation::{Turn, Turns},
     navigator::thread_title,
 };
 use crate::{
     agent_runtime::{ConversationFork, activity_label},
-    agent_ui::{Permission, ThreadChange, configured_agent_name},
+    agent_ui::{HostedTurnState, Permission, ThreadChange, configured_agent_name},
 };
 use gpui_kit::{
     Role, TestSupportExt as _,
     assets::IconName,
-    base::SelectableText,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, WindowExt as _,
-        clipboard::Clipboard,
-        dialog::{DialogClose, DialogFooter},
+        ActiveTheme as _, Disableable as _, Icon,
         input::Input,
         menu::{DropdownMenu as _, PopupMenuItem},
     },
 };
-
-fn attachment_title(title: &str) -> &str {
-    // History from older versions already has the revision in the title.
-    title
-        .rsplit_once(" · r")
-        .filter(|(_, suffix)| suffix.parse::<u64>().is_ok())
-        .map_or(title, |(title, _)| title)
-}
-
-enum AttachmentPosition {
-    Draft(Option<ThreadId>),
-    Message {
-        target: ThreadId,
-        row: usize,
-        turn: String,
-    },
-}
-
-struct AttachmentLabel<'a> {
-    title: &'a str,
-    details: Option<String>,
-}
 
 struct PermissionFocus {
     handle: FocusHandle,
     focused: std::cell::Cell<bool>,
 }
 
-impl AttachmentLabel<'_> {
-    fn text(&self) -> String {
-        self.details.as_ref().map_or_else(
-            || self.title.into(),
-            |details| format!("{} · {details}", self.title),
-        )
-    }
+enum ThreadSendBlock {
+    Silent,
+    Message(String),
+    OpenSettings,
 }
 
-pub(super) fn captured_cell_label(context: &TurnContext) -> Option<&str> {
-    let attachment = context.attachments.first()?;
-    let (_, title) = attachment_title(&attachment.title).rsplit_once(" · ")?;
-    title
-        .strip_prefix("Cell ")?
-        .parse::<usize>()
-        .ok()
-        .map(|_| title)
+struct PreparedThreadSend {
+    target: Option<ThreadId>,
+    config: crate::preferences::AdapterConfig,
+    text: String,
+    context: TurnContext,
+    submitted_draft_sources: Vec<(String, Option<String>)>,
+    origin_submission: Option<PendingSubmission>,
 }
 
 impl Notebook {
@@ -134,150 +106,6 @@ impl Notebook {
         format!("{label} · {name}")
     }
 
-    fn attachment_label<'a>(
-        &self,
-        attachment: &'a Attachment,
-        context: Option<&TurnContext>,
-        cx: &App,
-    ) -> AttachmentLabel<'a> {
-        let Some((path, cell, revision)) = attachment.source() else {
-            return AttachmentLabel {
-                title: &attachment.title,
-                details: None,
-            };
-        };
-        let session = attachment.session.as_deref().or_else(|| {
-            context
-                .filter(|context| context.notebook.as_ref() == Some(&path))?
-                .session
-                .as_deref()
-        });
-        let status = if let Some(session) = session {
-            self.open_notebook_for(&path, cx)
-                .and_then(|book| {
-                    let state = book.state.as_ref()?;
-                    if session != state.id {
-                        return Some(" · From a different Python session");
-                    }
-                    let current = match &cell {
-                        Some(id) => book.cell(id).map(|cell| cell.revision),
-                        None => Some(state.revision),
-                    };
-                    match current {
-                        None => Some(" · Cell deleted"),
-                        Some(current) if current > revision => Some(" · Newer source available"),
-                        _ => None,
-                    }
-                })
-                .unwrap_or_default()
-        } else {
-            " · Original Python session unknown"
-        };
-        AttachmentLabel {
-            title: attachment_title(&attachment.title),
-            details: Some(format!("Revision {revision}{status}")),
-        }
-    }
-
-    fn attachment_control(
-        &self,
-        position: AttachmentPosition,
-        index: usize,
-        attachment: &Attachment,
-        cx: &Context<Self>,
-    ) -> Div {
-        let uri = attachment.uri.clone();
-        let session = attachment.session.clone();
-        let label = if matches!(position, AttachmentPosition::Draft(_)) {
-            self.attachment_label(attachment, None, cx)
-        } else {
-            AttachmentLabel {
-                title: attachment_title(&attachment.title),
-                details: None,
-            }
-        };
-        let name = label.text();
-        let colors = Colors::from(cx);
-        let button = action(
-            ("view-attachment", index),
-            label.title.to_owned(),
-            move |book, window, cx| {
-                let Some(project) = book.agents.project.as_ref().map(|p| p.read(cx)) else {
-                    return;
-                };
-                let source = match &position {
-                    AttachmentPosition::Draft(target) => book
-                        .sources_for(project, target.as_ref())
-                        .get(index)
-                        .map(|source| (&source.capture, None)),
-                    AttachmentPosition::Message { target, row, turn } => {
-                        Self::conversation_turns(project, target)
-                            .get(*row)
-                            .filter(|message| message.id() == turn)
-                            .and_then(|message| {
-                                let context = message.context();
-                                context
-                                    .attachments
-                                    .get(index)
-                                    .map(|source| (source, Some(context)))
-                            })
-                    }
-                };
-                let Some((source, context)) =
-                    source.filter(|(source, _)| source.is_capture(&uri, session.as_deref()))
-                else {
-                    return;
-                };
-                let caption = book.attachment_label(source, context, cx).text();
-                let text: SharedString = source.text.clone().into();
-                window.open_dialog(cx, move |dialog, _, cx| {
-                    dialog
-                        .title("Shared context")
-                        .w(px(520.))
-                        .child(div().text_xs().child(caption.clone()))
-                        .child(
-                            div()
-                                .id("attached-source")
-                                .max_h(px(240.))
-                                .overflow_y_scroll()
-                                .p_2()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_sm()
-                                .child(SelectableText::new("source-text", text.clone())),
-                        )
-                        .footer(
-                            DialogFooter::new()
-                                .child(
-                                    Clipboard::new("copy-attached-source")
-                                        .small()
-                                        .value(text.clone())
-                                        .accessibility_label("Copy attached source"),
-                                )
-                                .child(DialogClose::new().trigger(|button| button.label("Done"))),
-                        )
-                });
-            },
-            cx,
-        )
-        .justify_start()
-        .max_w_full()
-        .accessibility_label(name);
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .items_start()
-            .child(button)
-            .children(label.details.map(|details| {
-                div()
-                    .px_2()
-                    .text_xs()
-                    .text_color(colors.muted)
-                    .child(details)
-            }))
-    }
-
     pub(super) fn send_thread(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !fresh {
             if self.agents.runtime_context.pending_thread_send == Some(self.generation) {
@@ -313,28 +141,24 @@ impl Notebook {
         self.dispatch_thread_send(fresh, window, cx);
     }
 
-    fn dispatch_thread_send(&mut self, fresh: bool, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.agents.project.clone() else {
-            return;
-        };
-        let target = self.agents.selected.clone();
-        let p = project.read(cx);
+    fn prepare_thread_send(
+        &self,
+        fresh: bool,
+        project: &Project,
+        target: Option<ThreadId>,
+        cx: &App,
+    ) -> std::result::Result<PreparedThreadSend, ThreadSendBlock> {
         let thread = match &target {
-            Some(target) if p.busy(target) => return,
-            Some(target) => {
-                let Some(thread) = p.thread(&target.0) else {
-                    return;
-                };
-                Some(thread)
-            }
+            Some(target) if project.busy(target) => return Err(ThreadSendBlock::Silent),
+            Some(target) => Some(project.thread(&target.0).ok_or(ThreadSendBlock::Silent)?),
             None => None,
         };
         if let Some(thread) = thread {
             if let Some(branch) = thread.notebook_branch() {
                 if self.branch_id() != Some(branch) {
-                    self.message = Some("Open this conversation in its notebook branch.".into());
-                    cx.notify();
-                    return;
+                    return Err(ThreadSendBlock::Message(
+                        "Open this conversation in its notebook branch.".into(),
+                    ));
                 }
             } else if self.branch_id().is_some()
                 && thread
@@ -342,34 +166,34 @@ impl Notebook {
                     .first()
                     .is_some_and(|turn| turn.context.notebook != self.path)
             {
-                self.message = Some("Choose Fork conversation at a completed reply first.".into());
-                cx.notify();
-                return;
+                return Err(ThreadSendBlock::Message(
+                    "Choose Fork conversation at a completed reply first.".into(),
+                ));
             }
         }
         let policy = self.agent_policy(cx);
         if !self.connected() && (policy.mode != turbobook::guided::Mode::Ask || target.is_none()) {
-            self.message = Some("Reconnect to the notebook before you ask the agent.".into());
-            cx.notify();
-            return;
+            return Err(ThreadSendBlock::Message(
+                "Reconnect to the notebook before you ask the agent.".into(),
+            ));
         }
         let Some(config) = thread
             .map(|t| t.agent.clone())
             .or_else(|| self.agent_config(cx))
         else {
-            if self.has_remote_agent_choices(cx) {
-                self.message = Some("Choose a detected agent from the agent menu first.".into());
-                cx.notify();
+            return Err(if self.has_remote_agent_choices(cx) {
+                ThreadSendBlock::Message(
+                    "Choose a detected agent from the agent menu first.".into(),
+                )
             } else {
-                crate::appearance::open_agent_settings(cx);
-            }
-            return;
+                ThreadSendBlock::OpenSettings
+            });
         };
         let retry = thread
             .and_then(|t| t.turns.last())
             .filter(|t| matches!(t.status, TurnStatus::NeedsNewSession(_)));
         let (text, mut context) = if fresh {
-            let Some(previous) = retry else { return };
+            let previous = retry.ok_or(ThreadSendBlock::Silent)?;
             let mut context = previous.context.clone();
             // A result preview is approved for one send, not a fresh agent session.
             context
@@ -377,22 +201,18 @@ impl Notebook {
                 .retain(|item| item.uri != sharing::OUTPUT_URI);
             (previous.prompt.clone(), context)
         } else {
-            let Some(input) = self.current_composer() else {
-                return;
-            };
+            let input = self.current_composer().ok_or(ThreadSendBlock::Silent)?;
             let text = input.read(cx).value().to_string();
             if text.trim().is_empty() {
-                return;
+                return Err(ThreadSendBlock::Silent);
             }
             let mut attachments: Vec<_> = self
-                .sources_for(p, target.as_ref())
+                .sources_for(project, target.as_ref())
                 .iter()
                 .map(|source| source.capture.clone())
                 .collect();
             if let Err(reason) = self.append_output_preview(input, &mut attachments, cx) {
-                self.message = Some(reason.into());
-                cx.notify();
-                return;
+                return Err(ThreadSendBlock::Message(reason.into()));
             }
             if self.agents.runtime_context.enabled
                 && let Some(runtime_ctx) = self.runtime_and_schema_context(cx)
@@ -413,9 +233,9 @@ impl Notebook {
             )
         };
         if context.notebook != self.path {
-            self.message = Some("Open the original notebook before continuing this thread.".into());
-            cx.notify();
-            return;
+            return Err(ThreadSendBlock::Message(
+                "Open the original notebook before continuing this thread.".into(),
+            ));
         }
         let submitted_draft_sources: Vec<(String, Option<String>)> = if target.is_none() && !fresh {
             context
@@ -452,109 +272,64 @@ impl Notebook {
             context.cell = Some(cell.id.clone());
             context.revision = Some(cell.revision);
         }
+        Ok(PreparedThreadSend {
+            target,
+            config,
+            text,
+            context,
+            submitted_draft_sources,
+            origin_submission,
+        })
+    }
+
+    fn dispatch_thread_send(&mut self, fresh: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.agents.project.clone() else {
+            return;
+        };
+        let prepared = match self.prepare_thread_send(
+            fresh,
+            project.read(cx),
+            self.agents.selected.clone(),
+            cx,
+        ) {
+            Ok(prepared) => prepared,
+            Err(ThreadSendBlock::Silent) => return,
+            Err(ThreadSendBlock::Message(message)) => {
+                self.message = Some(message);
+                cx.notify();
+                return;
+            }
+            Err(ThreadSendBlock::OpenSettings) => {
+                crate::appearance::open_agent_settings(cx);
+                return;
+            }
+        };
         let result = project.update(cx, |p, cx| {
             p.start(
-                target.as_ref().map(|t| t.0.clone()),
-                config,
-                text,
-                context,
+                prepared.target.as_ref().map(|t| t.0.clone()),
+                prepared.config,
+                prepared.text,
+                prepared.context,
                 fresh,
                 cx,
             )
         });
         match result {
-            Ok(id) if target.is_none() => {
+            Ok(id) if prepared.target.is_none() => {
                 self.message = None;
                 self.agents.pending_draft = Some(id);
-                self.agents.pending_draft_submission = origin_submission;
-                self.agents.pending_draft_sources = submitted_draft_sources;
+                self.agents.pending_draft_submission = prepared.origin_submission;
+                self.agents.pending_draft_sources = prepared.submitted_draft_sources;
             }
             Ok(submission) => {
                 self.message = None;
-                if let Some(pending) = origin_submission {
+                if let Some(pending) = prepared.origin_submission {
                     self.agents.pending_replies.insert(submission, pending);
                 }
             }
             Err(e) => self.message = Some(e.to_string()),
         }
         cx.notify();
-    }
-
-    fn sources_for<'a>(
-        &'a self,
-        project: &'a Project,
-        target: Option<&ThreadId>,
-    ) -> &'a [DraftSource] {
-        match target {
-            Some(target) => project
-                .attachments
-                .get(&target.0)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-            None => &self.agents.draft_sources,
-        }
-    }
-
-    fn source_controls(
-        &self,
-        project: &Entity<Project>,
-        target: Option<&ThreadId>,
-        cx: &Context<Self>,
-    ) -> Option<Div> {
-        let items = self.sources_for(project.read(cx), target);
-        if items.is_empty() {
-            return None;
-        }
-        let mut controls = stack()
-            .id("agent-sources")
-            .max_h(px(116.))
-            .overflow_y_scroll();
-        for (index, source) in items.iter().enumerate() {
-            let attachment = &source.capture;
-            let uri = attachment.uri.clone();
-            let session = attachment.session.clone();
-            let remove_target = target.cloned();
-            let project = project.clone();
-            controls = controls.child(
-                row()
-                    .flex_nowrap()
-                    .items_start()
-                    .child(self.attachment_control(
-                        AttachmentPosition::Draft(target.cloned()),
-                        index,
-                        attachment,
-                        cx,
-                    ))
-                    .child(
-                        action(
-                            ("remove-attachment", index),
-                            "×",
-                            move |book, _, cx| {
-                                let keep = |item: &DraftSource| {
-                                    !item.capture.is_capture(&uri, session.as_deref())
-                                };
-                                if let Some(id) = &remove_target {
-                                    project.update(cx, |p, cx| {
-                                        if let Some(items) = p.attachments.get_mut(&id.0) {
-                                            let count = items.len();
-                                            items.retain(keep);
-                                            if items.len() != count {
-                                                p.turn_changed(id, false, cx);
-                                            }
-                                        }
-                                    });
-                                } else {
-                                    book.agents.draft_sources.retain(keep);
-                                    cx.notify();
-                                }
-                            },
-                            cx,
-                        )
-                        .accessibility_label("Remove attachment"),
-                    ),
-            );
-        }
-        Some(div().child(controls))
     }
 
     pub(super) fn plan_insert_code_below(
@@ -609,9 +384,7 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_delete = false;
-        self.pending_yank = false;
-        self.pending_fold = false;
+        self.clear_pending_chord();
         self.publish(
             false,
             Box::new(move |this, window, cx| {
@@ -1134,7 +907,11 @@ impl Notebook {
         let saved = project
             .thread(&target.0)
             .map_or(&[][..], |thread| thread.turns.as_slice());
-        Turns::new(saved, project.live.get(target))
+        Turns::new(
+            saved,
+            project.live.get(target),
+            project.is_live_unsaved(target),
+        )
     }
 
     pub(super) fn render_conversation_turn(
@@ -1145,7 +922,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(turn) = Self::conversation_turns(project.read(cx), target).get(index) else {
+        let project_state = project.read(cx);
+        let live_unsaved = project_state.is_live_unsaved(target);
+        let Some(turn) = Self::conversation_turns(project_state, target).get(index) else {
             return div().into_any_element();
         };
         let id = turn.id().to_owned();
@@ -1165,12 +944,17 @@ impl Notebook {
                 &turn.prompt,
                 &turn.context,
                 &turn.text,
-                &turn.status,
+                turn.status(),
                 &turn.activity,
                 &turn.links,
                 None,
-                if turn.status == TurnStatus::Running && !turn.cancel_requested {
-                    turn.permissions.clone()
+                if let HostedTurnState::Running {
+                    permissions,
+                    cancel_requested: false,
+                    ..
+                } = &turn.state
+                {
+                    permissions.clone()
                 } else {
                     Vec::new()
                 },
@@ -1211,42 +995,24 @@ impl Notebook {
                     },
                 ))
             }));
-        let show_footer = !matches!(turn, Turn::Live(turn) if turn.status == TurnStatus::Running && turn.provider_started.is_some());
-        let connection_disconnected = matches!(
-            turn,
-            Turn::Live(live)
-                if live.status == TurnStatus::Running
-                    && matches!(live.connection_state, crate::agent_ui::ConnectionState::Disconnected(_))
-        );
-        let needs_manual_reconnect = matches!(
-            turn,
-            Turn::Live(live)
-                if live.status == TurnStatus::Running
-                    && live.manual_reconnect
-                    && !live.unsaved
-        );
+        let show_footer =
+            !matches!(turn, Turn::Live(turn) if turn.is_running() && turn.provider.is_some());
+        let connection_disconnected =
+            matches!(turn, Turn::Live(live) if live.disconnected_reason().is_some());
+        let needs_manual_reconnect =
+            matches!(turn, Turn::Live(live) if live.needs_manual_reconnect() && !live_unsaved);
         let status_label = match turn {
-            Turn::Live(live) if live.cancel_requested && live.status == TurnStatus::Running => {
-                "Cancelling…".into()
-            }
-            Turn::Live(live)
-                if live.status == TurnStatus::Running
-                    && matches!(
-                        live.connection_state,
-                        crate::agent_ui::ConnectionState::Reconnecting
-                    ) =>
-            {
-                "Reconnecting to agent…".into()
-            }
-            Turn::Live(live) if live.status == TurnStatus::Running => {
-                match &live.connection_state {
-                    crate::agent_ui::ConnectionState::Disconnected(reason) => reason.clone(),
-                    _ => activity.last().map_or_else(
+            Turn::Live(live) if live.cancel_requested() => "Cancelling…".into(),
+            Turn::Live(live) if live.is_reconnecting() => "Reconnecting to agent…".into(),
+            Turn::Live(live) if live.is_running() => live
+                .disconnected_reason()
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    activity.last().map_or_else(
                         || status_text(status),
                         |last| controls::activity_caption(last).to_owned(),
-                    ),
-                }
-            }
+                    )
+                }),
             _ if *status == TurnStatus::Running => activity.last().map_or_else(
                 || status_text(status),
                 |last| controls::activity_caption(last).to_owned(),
@@ -1451,10 +1217,10 @@ impl Notebook {
                     .icon(IconName::Clock)
                     .accessibility_label("Recent conversations")
                     .tooltip("Recent conversations")
-                    .disabled(p.threads.is_empty())
+                    .disabled(p.threads().is_empty())
                     .dropdown_menu(move |mut menu, _, cx| {
                         let history = history.read(cx);
-                        for thread in history.threads.iter().take(12) {
+                        for thread in history.threads().iter().take(12) {
                             let target = ThreadId(thread.id.clone());
                             let title = thread_title(thread, history.live.get(&target));
                             let book = weak.clone();
@@ -1491,7 +1257,7 @@ impl Notebook {
             );
             None
         };
-        if let Some(error) = &project.read(cx).error {
+        if let Some(error) = project.read(cx).display_error().map(str::to_owned) {
             let p = project.clone();
             pane = pane.child(
                 row()
@@ -1505,7 +1271,7 @@ impl Notebook {
                             .flex_1()
                             .min_w_0()
                             .text_color(colors.warning)
-                            .child(error.clone()),
+                            .child(error),
                     )
                     .child(
                         action(
@@ -1513,8 +1279,7 @@ impl Notebook {
                             "×",
                             move |_, _, cx| {
                                 p.update(cx, |state, cx| {
-                                    state.error = None;
-                                    cx.emit(ProjectEvent::Catalog);
+                                    state.dismiss_error(cx);
                                 });
                             },
                             cx,
@@ -1606,15 +1371,14 @@ impl Notebook {
                 .into_any_element();
         };
         let busy = p.busy(target);
-        let live = p
-            .live
-            .get(target)
-            .filter(|turn| turn.status == TurnStatus::Running);
-        let running = live.map(|turn| turn.cancel_requested);
+        let live = p.live.get(target).filter(|turn| turn.is_running());
+        let running = live.map(crate::agent_ui::LiveTurn::cancel_requested);
         let progress = live.and_then(|turn| {
-            let pending = self.agents.pending_reviews.iter().any(|review| {
-                turn.id.as_deref() == Some(review.item.turn.as_str()) && review.decision.is_none()
-            });
+            let pending = self
+                .agents
+                .pending_reviews
+                .iter()
+                .any(|review| turn.id == review.item.turn && review.decision.is_none());
             progress::bar(turn, pending)
         });
         let title = thread_title(thread, p.live.get(target));
@@ -1843,7 +1607,11 @@ mod tests {
             arguments: vec![],
         };
         let source = store.create("Original", adapter("codex")).unwrap();
-        let project = cx.new(|_| Project::with_store(root.clone(), store.clone()));
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root.clone(), store.list().unwrap());
+            p.set_test_store(store.clone());
+            p
+        });
         let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
             let mut book = Notebook::unconnected(None, cx);
             book.agents.binding_attempted = true;
@@ -1894,7 +1662,11 @@ mod tests {
                 },
             )
             .unwrap();
-        let project = cx.new(|_| Project::with_store(root, store.clone()));
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root, store.list().unwrap());
+            p.set_test_store(store.clone());
+            p
+        });
         let target = ThreadId(thread.id.clone());
         let windows: Vec<_> = (0..2)
             .map(|_| {
@@ -1948,92 +1720,6 @@ mod tests {
                 })
                 .unwrap();
         }
-    }
-
-    #[gpui_kit::test]
-    fn attachment_keeps_its_revision_when_the_cell_changes(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let path = PathBuf::from("/fixtures/book.tb");
-        let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
-            let mut notebook = Notebook::unconnected(Some(path.clone()), cx);
-            let mut state = crate::notebook::tests::state(2, "x = 2");
-            state.path = Some(path);
-            notebook.receive(state, window, cx);
-            notebook
-        });
-        window
-            .update(cx, |book, window, cx| {
-                let attachment = Attachment {
-                    uri: "file:///fixtures/book.tb#cell=cell&revision=1".into(),
-                    title: "book.tb · Cell 1 · r1".into(),
-                    text: "x = 1".into(),
-                    session: Some(book.state.as_ref().unwrap().id.clone()),
-                };
-                assert_eq!(
-                    book.attachment_label(&attachment, None, cx).text(),
-                    "book.tb · Cell 1 · Revision 1 · Newer source available"
-                );
-                let mut updated = book.state.as_ref().unwrap().clone();
-                updated.cells.clear();
-                updated.revision += 1;
-                book.receive(updated, window, cx);
-                assert_eq!(
-                    book.attachment_label(&attachment, None, cx).text(),
-                    "book.tb · Cell 1 · Revision 1 · Cell deleted"
-                );
-                assert_eq!(attachment.text, "x = 1");
-            })
-            .unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn captured_sources_report_a_reopened_notebook_and_unknown_legacy_sessions(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(gpui_kit::init);
-        let path = PathBuf::from("/fixtures/book.tb");
-        let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
-            let mut notebook = Notebook::unconnected(Some(path.clone()), cx);
-            let mut state = crate::notebook::tests::state(1, "reopened source");
-            state.path = Some(path.clone());
-            state.id = "reopened".into();
-            notebook.receive(state, window, cx);
-            notebook
-        });
-        window
-            .update(cx, |book, _, cx| {
-                for fragment in ["revision=1", "cell=cell&revision=2"] {
-                    let mut source = Attachment {
-                        uri: format!("file:///fixtures/book.tb#{fragment}"),
-                        title: "book.tb".into(),
-                        text: "captured source".into(),
-                        session: Some("old-session".into()),
-                    };
-                    assert!(
-                        book.attachment_label(&source, None, cx)
-                            .text()
-                            .ends_with("From a different Python session")
-                    );
-
-                    source.session = None;
-                    assert!(
-                        book.attachment_label(&source, None, cx)
-                            .text()
-                            .ends_with("Original Python session unknown")
-                    );
-                    let context = TurnContext {
-                        notebook: Some(path.clone()),
-                        session: Some("old-session".into()),
-                        ..Default::default()
-                    };
-                    assert!(
-                        book.attachment_label(&source, Some(&context), cx)
-                            .text()
-                            .ends_with("From a different Python session")
-                    );
-                }
-            })
-            .unwrap();
     }
 
     #[gpui_kit::test]
@@ -2196,8 +1882,10 @@ mod tests {
     #[gpui_kit::test]
     fn reconnect_action_stays_visible_after_cli_provider_progress(cx: &mut TestAppContext) {
         use crate::{
-            agent_runtime::{AgentThread, ProviderPhase},
-            agent_ui::{ConnectionState, LiveTurn},
+            agent_runtime::{AgentThread, ProviderPhase, TurnContext},
+            agent_ui::{
+                HostedTurnState, LiveTurn, ObserverConnection, ProviderProgress, ReconnectPolicy,
+            },
         };
         use gpui_kit::base::test_support::snapshots;
         use std::time::{Duration, SystemTime};
@@ -2242,12 +1930,18 @@ mod tests {
                 .unwrap()
         };
 
-        // 1. CLI provider progress event sets provider_started -> connected turn shows progress
+        // 1. CLI provider progress event sets provider -> connected turn shows progress
         // bar and hides Reconnect while connected.
         project.update(cx, |p, cx| {
-            let mut live = LiveTurn::fixture("turn-cli", "Analyze table");
-            live.provider_started = Some(SystemTime::now() - Duration::from_secs(42));
-            live.provider_phase = Some(ProviderPhase::Preparing { step: 1 });
+            let mut live = LiveTurn::new(
+                "turn-cli".into(),
+                "Analyze table".into(),
+                TurnContext::default(),
+            );
+            live.provider = Some(ProviderProgress {
+                started: SystemTime::now() - Duration::from_secs(42),
+                phase: Some(ProviderPhase::Preparing { step: 1 }),
+            });
             p.live.insert(target.clone(), live);
             p.turn_changed(&target, true, cx);
         });
@@ -2258,14 +1952,21 @@ mod tests {
             "connected turn must not show Reconnect"
         );
 
-        // 2. Host dies and manual_reconnect becomes true while provider_started is STILL Some:
+        // 2. Host dies and manual reconnect becomes required while provider is STILL Some:
         // the Reconnect action MUST be rendered independently of the progress footer condition!
         project.update(cx, |p, cx| {
             let live = p.live.get_mut(&target).unwrap();
-            live.connection_state = ConnectionState::Disconnected(
-                "The host agent is no longer running. Reconnect to check its status.".into(),
-            );
-            live.manual_reconnect = true;
+            live.state = HostedTurnState::Running {
+                connection: ObserverConnection::Disconnected {
+                    reason: "The host agent is no longer running. Reconnect to check its status."
+                        .into(),
+                    recovery: ReconnectPolicy::ManualRequired,
+                    reload_error: None,
+                },
+                permissions: Vec::new(),
+                cancel_requested: false,
+                handle: None,
+            };
             p.turn_changed(&target, true, cx);
         });
         let disconnected = labels(cx);

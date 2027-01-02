@@ -48,12 +48,16 @@ def _scalar(value: Any) -> tuple[str | float | int | bool | None, bool]:
     if isinstance(value, numbers.Real):
         number = float(value)
         return (number if math.isfinite(number) else None), False
+    decimal_mod = sys.modules.get("decimal")
+    if isinstance(value, getattr(decimal_mod, "Decimal", ())):
+        return _clip(str(value), MAX_VALUE_BYTES)
     if isinstance(value, (datetime.date, datetime.time)):
         return _clip(value.isoformat(), MAX_VALUE_BYTES)
-    if isinstance(value, bytes):
-        clipped = value[: MAX_VALUE_BYTES // 4]
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = value if isinstance(value, bytes) else bytes(value)
+        clipped = raw[: MAX_VALUE_BYTES // 4]
         text, truncated = _clip(repr(clipped), MAX_VALUE_BYTES)
-        return text, truncated or len(value) > len(clipped)
+        return text, truncated or len(raw) > len(clipped)
     return _clip(value if isinstance(value, str) else repr(value), MAX_VALUE_BYTES)
 
 

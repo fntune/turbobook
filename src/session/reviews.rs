@@ -14,14 +14,48 @@ const MAX_REVIEWS: usize = 128;
 const MAX_RETAINED_REVIEWS: usize = 1024;
 const MAX_REQUEST_SIZE: usize = 4 * 1024 * 1024;
 
+enum ReviewPhase {
+    Pending {
+        revision: u64,
+        variables: u64,
+        deletion: Option<Box<Result<branches::DeletionTarget>>>,
+    },
+    Resolving,
+    Decided(Decision),
+}
+
 struct Entry {
     review: Review,
-    revision: u64,
-    variables: u64,
-    deletion: Option<Result<branches::DeletionTarget>>,
+    phase: ReviewPhase,
     expires: Instant,
     turn_closed: bool,
-    resolving: Option<Decision>,
+}
+
+impl Entry {
+    fn is_pending(&self) -> bool {
+        matches!(self.phase, ReviewPhase::Pending { .. })
+    }
+
+    fn is_resolving(&self) -> bool {
+        matches!(self.phase, ReviewPhase::Resolving)
+    }
+
+    fn decided(&self) -> Option<Decision> {
+        match self.phase {
+            ReviewPhase::Decided(decision) => Some(decision),
+            ReviewPhase::Pending { .. } | ReviewPhase::Resolving => None,
+        }
+    }
+
+    fn set_decided(&mut self, decision: Decision) {
+        self.phase = ReviewPhase::Decided(decision);
+        self.review.decision = Some(decision);
+    }
+}
+
+enum ReviewLookup {
+    Found(Box<Review>),
+    NotFound,
 }
 
 struct IdempotencyOutcome {
@@ -171,7 +205,7 @@ impl AgentState {
 
     fn prune_expired(&mut self, now: Instant) {
         self.reviews
-            .retain(|entry| entry.expires > now || entry.resolving.is_some());
+            .retain(|entry| entry.expires > now || entry.is_resolving());
         self.data_receipts
             .retain(|_, receipt| receipt.expires > now);
     }
@@ -182,15 +216,13 @@ impl AgentState {
             .iter()
             .find(|e| e.review.id == id)
             .ok_or_else(|| Fault::missing("The review has expired or the kernel changed."))?;
-        if entry.review.decision.is_none()
-            && entry.resolving.is_none()
-            && entry.expires <= Instant::now()
-        {
+        if entry.is_pending() && entry.expires <= Instant::now() {
             return Err(Fault::conflict("This request expired. Ask again."));
         }
         Ok(entry)
     }
 
+    #[cfg(test)]
     pub(super) fn review(&self, id: &str) -> Result<&Review, Fault> {
         Ok(&self.review_entry(id)?.review)
     }
@@ -225,7 +257,7 @@ impl AgentState {
         let now = Instant::now();
         self.reviews
             .iter()
-            .filter(|e| e.review.decision.is_none() && e.resolving.is_none() && e.expires > now)
+            .filter(|e| e.is_pending() && e.expires > now)
             .map(|e| e.review.clone())
             .collect()
     }
@@ -277,7 +309,7 @@ impl Session {
         action: &ExploreOp,
         actor: &str,
     ) -> Result<(String, WorkerRpcKind), Fault> {
-        if self.recovery.is_some() || self.active.is_some() {
+        if self.recovery.pending.is_some() || self.queue.active.is_some() {
             return Err(Fault::conflict(
                 "Resolve recovery or wait for the current run before inspecting the runtime.",
             ));
@@ -315,12 +347,15 @@ impl Session {
         self.ensure_worker()?;
         let request_id = new_id();
         let mut payload = serde_json::to_value(action).context("encode exploration operation")?;
-        if matches!(self.backend, crate::colab::KernelBackend::Sandbox)
-            && matches!(action, ExploreOp::CreateExploration { .. })
+        if matches!(
+            self.supervisor.backend,
+            crate::colab::KernelBackend::Sandbox
+        ) && matches!(action, ExploreOp::CreateExploration { .. })
         {
             payload["sandbox"] = false.into(); // The parent is already in a restricted container.
         }
-        self.worker
+        self.supervisor
+            .worker
             .as_mut()
             .context("No Python worker")?
             .exploration_request(&request_id, &payload)?;
@@ -342,13 +377,13 @@ impl Session {
     }
 
     fn track_colab_kernel_request(&mut self, request_id: &str) {
-        if self.backend.is_colab() {
+        if self.supervisor.backend.is_colab() {
             self.guided.colab_kernel_requests.insert(request_id.into());
         }
     }
 
     pub(super) fn request_exploration_close(&mut self, id: &str) -> Result<()> {
-        if let Some(worker) = &self.worker {
+        if let Some(worker) = &self.supervisor.worker {
             let request_id = new_id();
             worker.exploration_request(
                 &request_id,
@@ -366,7 +401,7 @@ impl Session {
         actor: &str,
     ) -> Result<(), Fault> {
         let (request_id, kind) = self.dispatch_exploration(action, actor)?;
-        self.pending_worker_rpcs.insert(
+        self.supervisor.pending_worker_rpcs.insert(
             request_id,
             PendingWorkerRpc {
                 kind,
@@ -399,34 +434,13 @@ impl Session {
             return (false, Err(fault));
         }
         let action = match proposal {
-            BranchProposal::CreateCheckpoint { names } => {
-                if self.recovery.is_some() {
-                    return (
-                        false,
-                        Err(Fault::conflict("Resolve notebook recovery first.")),
-                    );
-                }
-                if let Err(fault) = self.require_not_reopen_required() {
-                    return (false, Err(fault));
-                }
-                if let Err(fault) = self.idle() {
-                    return (false, Err(fault));
-                }
-                return match self.capture_inputs(&names) {
-                    Ok(branches::checkpoints::CaptureCommitOutcome::Committed) => {
-                        let reply = self
-                            .branch_state(false)
-                            .map(|state| Reply::Branch(Box::new(state)))
-                            .map_err(Fault::from);
-                        (true, reply)
-                    }
-                    Ok(
-                        branches::checkpoints::CaptureCommitOutcome::CommittedWithDurabilityWarning(
-                            detail,
-                        ),
-                    ) => (true, Err(Fault::from(anyhow::anyhow!("{detail}")))),
-                    Err(fault) => (false, Err(fault)),
-                };
+            BranchProposal::CreateCheckpoint { .. } => {
+                return (
+                    false,
+                    Err(Fault::invalid(
+                        "checkpoint approval requires async session dispatch",
+                    )),
+                );
             }
             BranchProposal::CreateBranch { checkpoint, name } => {
                 BranchRequest::CreateBranch { checkpoint, name }
@@ -567,13 +581,12 @@ impl Session {
     pub(super) fn get_review(&mut self, id: &str) -> Response {
         let now = Instant::now();
         if let Some(entry) = self.guided.reviews.iter().find(|e| e.review.id == id) {
-            if entry.review.decision.is_none() && entry.resolving.is_none() && entry.expires <= now
-            {
+            if entry.is_pending() && entry.expires <= now {
                 self.guided.prune_expired(now);
                 self.review_outcomes.prune_expired(now);
                 return Err(Fault::conflict("This request expired. Ask again."));
             }
-            if entry.expires > now || entry.resolving.is_some() {
+            if entry.expires > now || entry.is_resolving() {
                 return Ok(Reply::Review(entry.review.clone()));
             }
         }
@@ -589,10 +602,14 @@ impl Session {
         })
     }
 
-    pub(super) fn find_review(&self, item: &Submission, actor: &str) -> Response {
-        let now = Instant::now();
+    fn lookup_review(
+        &self,
+        item: &Submission,
+        actor: &str,
+        now: Instant,
+    ) -> Result<ReviewLookup, Fault> {
         if let Some(previous) = self.guided.reviews.iter().find(|entry| {
-            (entry.expires > now || entry.resolving.is_some())
+            (entry.expires > now || entry.is_resolving())
                 && entry.review.actor == actor
                 && entry.review.item.turn == item.turn
                 && entry.review.item.request_id == item.request_id
@@ -602,7 +619,7 @@ impl Session {
                     "Request ID already used with different input.",
                 ));
             }
-            return Ok(Reply::Review(previous.review.clone()));
+            return Ok(ReviewLookup::Found(Box::new(previous.review.clone())));
         }
         let outcome_key = (actor.to_owned(), item.turn.clone(), item.request_id.clone());
         if let Some(outcome) = self.review_outcomes.get_by_request(&outcome_key, now) {
@@ -611,55 +628,35 @@ impl Session {
                     "Request ID already used with different input.",
                 ));
             }
-            return Ok(Reply::Review(Review {
+            return Ok(ReviewLookup::Found(Box::new(Review {
                 id: outcome.id.clone(),
                 actor: actor.to_owned(),
                 item: item.clone(),
                 decision: Some(outcome.decision),
                 runs: outcome.runs.clone(),
                 cells: outcome.cells.clone(),
-            }));
+            })));
         }
-        Err(Fault {
-            cause: Some(ErrorCause::NotFound),
-            code: "not_found",
-            message: "The review was not found or has expired.".into(),
-        })
+        Ok(ReviewLookup::NotFound)
+    }
+
+    pub(super) fn find_review(&self, item: &Submission, actor: &str) -> Response {
+        match self.lookup_review(item, actor, Instant::now())? {
+            ReviewLookup::Found(review) => Ok(Reply::Review(*review)),
+            ReviewLookup::NotFound => Err(Fault {
+                cause: Some(ErrorCause::NotFound),
+                code: "not_found",
+                message: "The review was not found or has expired.".into(),
+            }),
+        }
     }
 
     pub(super) fn submit_review(&mut self, item: Submission, actor: &str) -> Response {
         let now = Instant::now();
         self.guided.prune_expired(now);
         self.review_outcomes.prune_expired(now);
-        if let Some(previous) = self.guided.reviews.iter().find(|entry| {
-            entry.review.actor == actor
-                && entry.review.item.turn == item.turn
-                && entry.review.item.request_id == item.request_id
-        }) {
-            if previous.review.item != item {
-                return Err(Fault::conflict(
-                    "Request ID already used with different input.",
-                ));
-            }
-            return Ok(Reply::Review(
-                self.guided.review(&previous.review.id)?.clone(),
-            ));
-        }
-        let outcome_key = (actor.to_owned(), item.turn.clone(), item.request_id.clone());
-        if let Some(outcome) = self.review_outcomes.get_by_request(&outcome_key, now) {
-            if outcome.input_hash != submission_hash(&item) {
-                return Err(Fault::conflict(
-                    "Request ID already used with different input.",
-                ));
-            }
-            return Ok(Reply::Review(Review {
-                id: outcome.id.clone(),
-                actor: actor.to_owned(),
-                item,
-                decision: Some(outcome.decision),
-                runs: outcome.runs.clone(),
-                cells: outcome.cells.clone(),
-            }));
+        if let ReviewLookup::Found(review) = self.lookup_review(&item, actor, now)? {
+            return Ok(Reply::Review(*review));
         }
         self.validate_action(&item, actor)?;
         let decision = match &item.action {
@@ -675,7 +672,7 @@ impl Session {
             .guided
             .reviews
             .iter()
-            .filter(|entry| entry.review.decision.is_none() && entry.resolving.is_none())
+            .filter(|entry| entry.is_pending())
             .count();
         if decision.is_none() && pending_count >= MAX_REVIEWS {
             return Err(Fault::conflict(
@@ -686,7 +683,7 @@ impl Session {
             .guided
             .reviews
             .iter()
-            .filter(|entry| entry.review.decision.is_none())
+            .filter(|entry| entry.decided().is_none())
             .count();
         // Retain all compact idempotency outcomes for the full REVIEW_LIFETIME; reject new
         // submissions once capacity is exhausted instead of evicting and risking duplicate writes.
@@ -699,7 +696,7 @@ impl Session {
         let deletion = match &item.action {
             Action::Branch {
                 proposal: BranchProposal::DeleteBranch { branch },
-            } => Some(self.deletion_target(branch)),
+            } => Some(Box::new(self.deletion_target(branch))),
             _ => None,
         };
         let id = new_id();
@@ -713,12 +710,13 @@ impl Session {
         };
         self.guided.reviews.push_back(Entry {
             review: review.clone(),
-            revision: self.revision,
-            variables: self.vars_generation,
-            deletion,
+            phase: ReviewPhase::Pending {
+                revision: self.revision,
+                variables: self.vars_generation,
+                deletion,
+            },
             expires: now + REVIEW_LIFETIME,
             turn_closed: false,
-            resolving: None,
         });
         if let Some(decision) = decision {
             return self.resolve_review(&id, decision, actor);
@@ -730,17 +728,18 @@ impl Session {
     pub(super) fn end_agent_turn(&mut self, turn: &str, cancel: bool, actor: &str) -> Response {
         if cancel {
             let pending: Vec<_> = self
+                .queue
                 .pending
                 .iter()
-                .filter(|id| self.runs[*id].actor == actor)
+                .filter(|id| self.runs[*id].run.actor == actor)
                 .cloned()
                 .collect();
             for id in pending {
                 self.cancel(&id, actor)?;
             }
-            if let Some(id) = &self.active
-                && self.runs[id].actor == actor
-                && let Some(worker) = &self.worker
+            if let Some(id) = &self.queue.active
+                && self.runs[id].run.actor == actor
+                && let Some(worker) = &self.supervisor.worker
             {
                 worker.interrupt()?;
             }
@@ -763,12 +762,10 @@ impl Session {
         for (idx, entry) in self.guided.reviews.iter_mut().enumerate() {
             if entry.review.actor == actor && entry.review.item.turn == turn {
                 entry.turn_closed = true;
-                if entry.review.decision.is_none()
-                    && entry.resolving.is_none()
+                if entry.is_pending()
                     && (cancel || !matches!(entry.review.item.action, Action::Cells { .. }))
                 {
-                    entry.review.decision = Some(Decision::Reject);
-                    entry.deletion = None;
+                    entry.set_decided(Decision::Reject);
                     newly_decided.push(idx);
                 }
             }
@@ -788,7 +785,7 @@ impl Session {
     fn compact_closed_reviews(&mut self) {
         self.guided
             .reviews
-            .retain(|entry| !(entry.turn_closed && entry.review.decision.is_some()));
+            .retain(|entry| !(entry.turn_closed && entry.decided().is_some()));
     }
 
     pub(super) fn finalize_deferred_branch_review(
@@ -803,14 +800,11 @@ impl Session {
             .iter()
             .position(|entry| entry.review.id == id)
         {
-            if self.guided.reviews[index].review.decision.is_some() {
+            if self.guided.reviews[index].decided().is_some() {
                 // Single final decision invariant: never overwrite an already-decided review.
-                self.guided.reviews[index].resolving = None;
                 return;
             }
-            self.guided.reviews[index].resolving = None;
-            self.guided.reviews[index].deletion = None;
-            self.guided.reviews[index].review.decision = Some(if succeeded {
+            self.guided.reviews[index].set_decided(if succeeded {
                 Decision::Allow
             } else {
                 Decision::Reject
@@ -830,22 +824,30 @@ impl Session {
         deadline: Instant,
     ) -> Result<Option<branches::DeferredBranchOp>, Fault> {
         let entry = self.guided.review_entry(id)?;
-        if entry.resolving.is_some() {
-            return Err(Fault::conflict("This request is already being resolved."));
-        }
-        if decision != Decision::Allow || entry.review.decision.is_some() {
-            return Ok(None);
-        }
+        let (entry_revision, entry_variables) = match &entry.phase {
+            ReviewPhase::Resolving => {
+                return Err(Fault::conflict("This request is already being resolved."));
+            }
+            ReviewPhase::Decided(_) => return Ok(None),
+            ReviewPhase::Pending {
+                revision,
+                variables,
+                ..
+            } => {
+                if decision != Decision::Allow {
+                    return Ok(None);
+                }
+                (*revision, *variables)
+            }
+        };
         let review = entry.review.clone();
-        let entry_revision = entry.revision;
-        let entry_variables = entry.variables;
         let Action::Branch {
             proposal: BranchProposal::CreateCheckpoint { names },
         } = &review.item.action
         else {
             return Ok(None);
         };
-        if self.recovery.is_some() {
+        if self.recovery.pending.is_some() {
             return Err(Fault::conflict(
                 "resolve pending notebook recovery before making changes",
             ));
@@ -863,7 +865,7 @@ impl Session {
         // Reserve the review in an explicit in-progress state BEFORE dispatching async capture
         // so concurrent ResolveReview or EndAgentTurn cannot flip or duplicate its decision.
         if let Some(entry) = self.guided.reviews.iter_mut().find(|e| e.review.id == id) {
-            entry.resolving = Some(Decision::Allow);
+            entry.phase = ReviewPhase::Resolving;
         }
         match self.start_async_capture(
             names,
@@ -886,17 +888,24 @@ impl Session {
         reviewer: &str,
     ) -> Response {
         let entry = self.guided.review_entry(id)?;
-        if entry.resolving.is_some() {
-            return Err(Fault::conflict("This request is already being resolved."));
-        }
+        let (entry_revision, entry_variables) = match &entry.phase {
+            ReviewPhase::Resolving => {
+                return Err(Fault::conflict("This request is already being resolved."));
+            }
+            ReviewPhase::Decided(done) => {
+                return if *done == decision {
+                    Ok(Reply::Review(entry.review.clone()))
+                } else {
+                    Err(Fault::conflict("This request has already been decided."))
+                };
+            }
+            ReviewPhase::Pending {
+                revision,
+                variables,
+                ..
+            } => (*revision, *variables),
+        };
         let mut review = entry.review.clone();
-        if let Some(done) = review.decision {
-            return if done == decision {
-                Ok(Reply::Review(review))
-            } else {
-                Err(Fault::conflict("This request has already been decided."))
-            };
-        }
         if matches!(review.item.action, Action::Branch { .. })
             && (reviewer.starts_with("agent:") || reviewer == review.actor)
         {
@@ -918,8 +927,7 @@ impl Session {
             .expect("review exists");
         let mut data_operation = None;
         if decision != Decision::Reject {
-            let entry = &self.guided.reviews[index];
-            if entry.revision != self.revision || entry.variables != self.vars_generation {
+            if entry_revision != self.revision || entry_variables != self.vars_generation {
                 return Err(Fault::conflict(
                     "The notebook or runtime changed. Reject this request and ask again.",
                 ));
@@ -928,10 +936,13 @@ impl Session {
             match (&review.item.action, decision) {
                 (Action::Branch { proposal }, Decision::Allow) => {
                     // Only the reviewer receives the branch response. The agent gets the decision.
-                    let deletion = self.guided.reviews[index].deletion.take();
+                    let deletion = match &mut self.guided.reviews[index].phase {
+                        ReviewPhase::Pending { deletion, .. } => deletion.take().map(|b| *b),
+                        _ => None,
+                    };
                     let (committed, reply) =
                         self.approved_branch(proposal.clone(), reviewer, deletion);
-                    self.guided.reviews[index].review.decision = Some(if committed {
+                    self.guided.reviews[index].set_decided(if committed {
                         Decision::Allow
                     } else {
                         Decision::Reject
@@ -1001,9 +1012,9 @@ impl Session {
                 }
             }
         }
-        review.decision = Some(decision);
         self.guided.reviews[index].review = review.clone();
-        self.guided.reviews[index].deletion = None;
+        self.guided.reviews[index].set_decided(decision);
+        review.decision = Some(decision);
         let turn_closed = self.guided.reviews[index].turn_closed;
         let expires = self.guided.reviews[index].expires;
         let entry_ref = &self.guided.reviews[index];
@@ -1135,7 +1146,7 @@ impl Session {
         let saved = self.ensure_notebook_saved(actor).and_then(|()| {
             if self.config.path.is_none() {
                 self.checkpoint()?;
-                self.checkpoint_required = false;
+                self.recovery.checkpoint_required = false;
             }
             Ok(())
         });
@@ -1143,7 +1154,7 @@ impl Session {
             self.notebook.cells = before.cells;
             self.revisions = before.revisions;
             self.revision -= 1;
-            self.checkpoint_required = self.checkpoint().is_err();
+            self.recovery.checkpoint_required = self.checkpoint().is_err();
             return Err(error);
         }
         self.record_all_current_revisions();

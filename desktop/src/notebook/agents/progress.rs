@@ -2,39 +2,51 @@
 use super::*;
 use crate::{
     agent_runtime::ProviderPhase,
-    agent_ui::{ConnectionState, LiveTurn},
+    agent_ui::{HostedTurnState, LiveTurn, ObserverConnection, ReconnectPolicy},
 };
 use gpui_kit::{RenderOnce, Role, TestSupportExt as _};
 use std::time::{Duration, SystemTime};
 use turbobook::guided::Mode;
 
 fn caption(turn: &LiveTurn, pending_review: bool) -> String {
-    if turn.cancel_requested {
-        return "Stopping agent…".into();
-    }
-    match &turn.connection_state {
-        ConnectionState::Reconnecting => return "Reconnecting to agent…".into(),
-        ConnectionState::Disconnected(_) => {
-            return if turn.manual_reconnect {
-                "Connection lost — reconnect to check status".into()
-            } else {
-                "Connection lost — still running on host".into()
-            };
+    if let HostedTurnState::Running {
+        connection,
+        permissions,
+        cancel_requested,
+        ..
+    } = &turn.state
+    {
+        if *cancel_requested {
+            return "Stopping agent…".into();
         }
-        ConnectionState::Connected => {}
+        match connection {
+            ObserverConnection::Reconnecting { .. } => return "Reconnecting to agent…".into(),
+            ObserverConnection::Disconnected { recovery, .. } => {
+                return match recovery {
+                    ReconnectPolicy::ManualRequired => {
+                        "Connection lost — reconnect to check status".into()
+                    }
+                    ReconnectPolicy::AutoRetry { .. } => {
+                        "Connection lost — still running on host".into()
+                    }
+                };
+            }
+            ObserverConnection::Connected { .. } => {}
+        }
+        if !permissions.is_empty() {
+            return "Permission needed".into();
+        }
     }
-    if !turn.permissions.is_empty() {
-        return "Permission needed".into();
-    }
+    let phase = turn.provider.and_then(|progress| progress.phase);
     if pending_review {
         // Explore proposals leave the user free to review after the summary.
-        return if turn.provider_phase == Some(ProviderPhase::Summarizing) {
+        return if phase == Some(ProviderPhase::Summarizing) {
             "Writing reply · Review available".into()
         } else {
             "Waiting for your approval".into()
         };
     }
-    match turn.provider_phase {
+    match phase {
         Some(ProviderPhase::Preparing { step }) => {
             let mode = match turn.context.policy.map(|p| p.mode) {
                 Some(Mode::Explore) => "Explore",
@@ -60,8 +72,8 @@ pub(super) struct Progress {
 
 pub(super) fn bar(turn: &LiveTurn, pending_review: bool) -> Option<Progress> {
     Some(Progress {
-        started: turn.provider_started?,
-        key: turn.id.clone()?.into(),
+        started: turn.provider?.started,
+        key: turn.id.clone().into(),
         caption: caption(turn, pending_review),
     })
 }

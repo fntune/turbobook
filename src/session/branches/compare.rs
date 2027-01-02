@@ -14,7 +14,7 @@ fn review_column(mut cells: Vec<Cell>, notebook: &Notebook, outputs: bool) -> Re
                 continue;
             }
             if left > 0
-                && let Ok(bytes) = client::encoded_size(&stored.outputs, left)
+                && let Ok(bytes) = ipc::encoded_size(&stored.outputs, left)
             {
                 left -= bytes;
                 view.outputs = stored.outputs.clone();
@@ -27,7 +27,7 @@ fn review_column(mut cells: Vec<Cell>, notebook: &Notebook, outputs: bool) -> Re
             }
         }
     }
-    client::encoded_size(&cells, COLUMN_LIMIT)
+    ipc::encoded_size(&cells, COLUMN_LIMIT)
         .context("Too much source to compare in one view. Open the notebooks separately.")?;
     Ok(cells)
 }
@@ -230,7 +230,7 @@ pub(super) fn peer_snapshot(client: &client::Client, outputs: bool) -> Result<Re
     // Two tabs may ask for each other's view at the same time.
     let mut stream = client.stream()?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    client::send(
+    ipc::send(
         &mut stream,
         &Envelope {
             version: 1,
@@ -238,7 +238,7 @@ pub(super) fn peer_snapshot(client: &client::Client, outputs: bool) -> Result<Re
             request: Request::BranchSnapshot { outputs },
         },
     )?;
-    client::receive::<Reply>(&mut BufReader::new(stream))?
+    ipc::receive::<Reply>(&mut BufReader::new(stream))?
         .context("The branch closed during comparison.")?
         .checked()
 }

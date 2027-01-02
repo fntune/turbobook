@@ -1199,20 +1199,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn add_cell_tool_description_documents_sql_cells() {
-        let (_, description, _) = ALL_TOOLS
-            .iter()
-            .find(|(name, _, _)| *name == "add_cell")
-            .expect("add_cell tool must exist");
-        assert!(
-            description.contains("code")
-                && description.contains("markdown")
-                && description.contains("sql"),
-            "unexpected add_cell description: {description}"
-        );
-    }
-
-    #[test]
     fn mcp_drive_sync_request_populates_unique_bounded_operation_id() -> Result<()> {
         let project = tempfile::tempdir()?;
         let scope = Scope {

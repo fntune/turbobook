@@ -264,15 +264,8 @@ impl Session {
 }
 
 #[cfg(test)]
-fn queued_session() -> (Session, mpsc::Receiver<Capture>) {
-    let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
-    let (_, worker_done) = mpsc::sync_channel(0);
-    (Session::new(sender, worker_done), receiver)
-}
-
-#[cfg(test)]
 pub(crate) fn test_event_queue() -> (Session, impl Iterator<Item = serde_json::Value>) {
-    let (session, receiver) = queued_session();
+    let (session, receiver) = tests::queued_session();
     let events = receiver
         .into_iter()
         .map(|capture| serde_json::to_value(capture.event).expect("encode analytics event"));
@@ -284,6 +277,12 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    pub(super) fn queued_session() -> (Session, mpsc::Receiver<Capture>) {
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let (_, worker_done) = mpsc::sync_channel(0);
+        (Session::new(sender, worker_done), receiver)
+    }
 
     #[test]
     fn consent_is_off_by_default_and_do_not_track_overrides_it() -> Result<()> {
